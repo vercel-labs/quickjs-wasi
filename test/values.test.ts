@@ -88,12 +88,28 @@ describe('newBigInt / toBigInt', () => {
   });
 
   it('should create wide bigints without the eval intrinsic or a pristine BigInt', async () => {
-    using vm = await QuickJS.create(wasmBytes, {
+    // Guest code can't be parsed without EVAL, so precompile a checker
+    const fullVm = await QuickJS.create(wasmBytes);
+    const toStrBytecode = fullVm.compile('(x) => String(x)');
+    fullVm.dispose();
+
+    using vm = await QuickJS.create({
+      wasm: wasmBytes,
       intrinsics: Intrinsics.ALL & ~Intrinsics.EVAL,
     });
-    vm.evalCode('globalThis.BigInt = () => 0n').dispose();
-    using h = vm.newBigInt(2n ** 70n);
-    expect(h.toBigInt()).toBe(2n ** 70n);
+    // Make sure EVAL really is disabled
+    expect(() => vm.evalCode('1')).toThrow('eval is not supported');
+    // Replace the guest's BigInt so the host can't rely on it
+    using fakeBigInt = vm.newFunction('BigInt', () => vm.newBigInt(0n));
+    vm.setProp(vm.global, 'BigInt', fakeBigInt);
+
+    for (const value of [2n ** 70n, -(2n ** 70n), 2n ** 1000n - 1n]) {
+      using h = vm.newBigInt(value);
+      expect(h.toBigInt()).toBe(value);
+      using toStr = vm.evalBytecode(toStrBytecode);
+      using str = vm.callFunction(toStr, vm.undefined, h);
+      expect(str.toString()).toBe(String(value));
+    }
   });
 
   it('should throw a RangeError for bigints beyond the engine limit', async () => {
