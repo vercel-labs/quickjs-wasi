@@ -382,6 +382,8 @@ interface QuickJSExports {
   // BigInt
   qjs_new_big_int64(lo: number, hi: number): number;
   qjs_get_big_int64(valPtr: number, loOutPtr: number, hiOutPtr: number): number;
+  qjs_new_big_int_bytes(bytesPtr: number, len: number): number;
+  qjs_get_big_int_bytes(valPtr: number, lenOutPtr: number): number;
 
   // Value extraction
   qjs_get_float64(valPtr: number): number;
@@ -1482,10 +1484,21 @@ export class QuickJS {
    */
   newBigInt(val: bigint): JSValueHandle {
     this.assertNotDisposed();
-    // Split the bigint into lo/hi 32-bit halves
-    const lo = Number(val & 0xFFFFFFFFn);
-    const hi = Number((val >> 32n) & 0xFFFFFFFFn);
-    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_big_int64(lo, hi)));
+    if (val >= INT64_MIN && val <= INT64_MAX) {
+      // Fast path: split the bigint into lo/hi 32-bit halves
+      const lo = Number(val & 0xFFFFFFFFn);
+      const hi = Number((val >> 32n) & 0xFFFFFFFFn);
+      return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_big_int64(lo, hi)));
+    }
+    // Outside int64: transfer the exact two's complement bytes. Throws a
+    // `JSException` (RangeError) if the value exceeds QuickJS's BigInt limit.
+    const bytes = bigIntToBytes(val);
+    const ptr = this.exports.wasm_malloc(bytes.length);
+    if (ptr === 0) throw new Error('wasm_malloc failed');
+    new Uint8Array(this.exports.memory.buffer).set(bytes, ptr);
+    const resultPtr = this.exports.qjs_new_big_int_bytes(ptr, bytes.length);
+    this.exports.wasm_free(ptr);
+    return this.throwIfException(new JSValueHandle(this, resultPtr));
   }
 
   /**
@@ -2591,6 +2604,38 @@ export class QuickJS {
  * that encode emoji, are fine). Keys that don't survive are routed through length-aware
  * guest string values instead.
  */
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
+/** Encode a bigint as minimal little-endian two's complement bytes. */
+function bigIntToBytes(val: bigint): Uint8Array {
+  // Magnitude bits excluding the sign: for negatives, ~val = -val - 1 >= 0
+  const magnitude = val < 0n ? ~val : val;
+  const bits = magnitude === 0n ? 0 : magnitude.toString(2).length;
+  const len = Math.floor(bits / 8) + 1; // +1 bit of room for the sign
+  const unsigned = val < 0n ? (1n << BigInt(len * 8)) + val : val;
+  const hex = unsigned.toString(16).padStart(len * 2, '0');
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    const at = (len - 1 - i) * 2;
+    bytes[i] = parseInt(hex.slice(at, at + 2), 16);
+  }
+  return bytes;
+}
+
+/** Decode little-endian two's complement bytes into a bigint. */
+function bytesToBigInt(bytes: Uint8Array): bigint {
+  if (bytes.length === 0) return 0n;
+  let hex = '';
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  const unsigned = BigInt('0x' + hex);
+  return bytes[bytes.length - 1] & 0x80
+    ? unsigned - (1n << BigInt(bytes.length * 8))
+    : unsigned;
+}
+
 function stringKeyNeedsValuePath(key: string): boolean {
   return key.includes('\u0000') || LONE_SURROGATE_RE.test(key);
 }
@@ -3328,9 +3373,23 @@ export class JSValueHandle {
 
   /**
    * Extract the value as a BigInt.
+   *
+   * BigInt values are read exactly, whatever their size. Other values are
+   * converted with the engine's `ToBigInt` semantics and truncated to a
+   * signed 64-bit integer.
    */
   toBigInt(): bigint {
     const e = this.vm._getExports();
+    if (e.qjs_is_big_int(this.ptr)) {
+      const lenOutPtr = e.wasm_malloc(4);
+      const bufPtr = e.qjs_get_big_int_bytes(this.ptr, lenOutPtr);
+      const len = new DataView(e.memory.buffer).getUint32(lenOutPtr, true);
+      e.wasm_free(lenOutPtr);
+      if (bufPtr === 0) throw new JSException(this.vm.getException());
+      const bytes = new Uint8Array(e.memory.buffer, bufPtr, len).slice();
+      e.wasm_free(bufPtr);
+      return bytesToBigInt(bytes);
+    }
     const loPtr = e.wasm_malloc(4);
     const hiPtr = e.wasm_malloc(4);
     const ret = e.qjs_get_big_int64(this.ptr, loPtr, hiPtr);
