@@ -1409,13 +1409,152 @@ int qjs_get_big_int64(JSValue *val, int *lo_out, int *hi_out) {
 }
 
 /*
+ * Arbitrary-precision BigInt transfer.
+ *
+ * quickjs-ng has no public API to build a BigInt wider than 64 bits (or to
+ * read one back), so we go through its binary object format, which encodes
+ * a BigInt exactly:
+ *
+ *   u8      BC_VERSION
+ *   u32     checksum (UINT32_MAX = skip verification)
+ *   leb128  atom count (0)
+ *   u8      BC_TAG_BIG_INT
+ *   leb128  byte length (0 for 0n)
+ *   bytes   little-endian two's complement value
+ *
+ * This avoids JS_Eval (which fails when the EVAL intrinsic is omitted) and
+ * the BigInt constructor (which guest code can replace). BC_VERSION and
+ * BC_TAG_BIG_INT are internal to quickjs.c, so they are read at runtime
+ * from the serialization of 0n rather than hard-coded.
+ */
+
+static size_t read_leb128(const uint8_t *p, const uint8_t *end, uint32_t *out) {
+    uint32_t v = 0;
+    size_t i;
+    for (i = 0; i < 5 && p + i < end; i++) {
+        v |= (uint32_t)(p[i] & 0x7f) << (i * 7);
+        if (!(p[i] & 0x80)) {
+            *out = v;
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* Parse a JS_WriteObject() serialization of a single BigInt, returning a
+   pointer to its two's complement payload and writing its length. */
+static const uint8_t *bigint_payload(const uint8_t *buf, size_t size,
+                                     uint8_t *version_out, uint8_t *tag_out,
+                                     uint32_t *len_out) {
+    const uint8_t *p = buf, *end = buf + size;
+    uint32_t atom_count;
+    size_t n;
+    if (size < 5) return NULL;
+    if (version_out) *version_out = p[0];
+    p += 5; /* version + checksum */
+    n = read_leb128(p, end, &atom_count);
+    if (!n || atom_count != 0) return NULL;
+    p += n;
+    if (p >= end) return NULL;
+    if (tag_out) *tag_out = *p;
+    p++;
+    n = read_leb128(p, end, len_out);
+    if (!n) return NULL;
+    p += n;
+    if ((size_t)(end - p) < *len_out) return NULL;
+    return p;
+}
+
+/*
+ * Create a BigInt of any size from its little-endian two's complement
+ * bytes. Returns an exception value (e.g. RangeError for a BigInt that is
+ * too large) on failure.
+ */
+__attribute__((export_name("qjs_new_big_int_bytes")))
+JSValue *qjs_new_big_int_bytes(const uint8_t *bytes, size_t len) {
+    uint8_t version, tag;
+    uint32_t zero_len;
+    size_t size;
+    JSValue zero = JS_NewBigInt64(ctx, 0);
+    uint8_t *tmpl = JS_WriteObject(ctx, &size, zero, 0);
+    JS_FreeValue(ctx, zero);
+    if (!tmpl) return jsvalue_to_heap(JS_EXCEPTION);
+    const uint8_t *ok = bigint_payload(tmpl, size, &version, &tag, &zero_len);
+    js_free(ctx, tmpl);
+    if (!ok || len > UINT32_MAX) {
+        return jsvalue_to_heap(JS_ThrowInternalError(ctx, "unsupported BigInt serialization"));
+    }
+
+    /* header (1 + 4 + 1 + 1) + leb128 length (<= 5) + payload */
+    uint8_t *buf = malloc(12 + len);
+    if (!buf) return jsvalue_to_heap(JS_ThrowOutOfMemory(ctx));
+    size_t pos = 0;
+    buf[pos++] = version;
+    memset(buf + pos, 0xff, 4); /* checksum: UINT32_MAX skips verification */
+    pos += 4;
+    buf[pos++] = 0; /* no atoms */
+    buf[pos++] = tag;
+    uint32_t v = (uint32_t)len;
+    do {
+        uint8_t b = v & 0x7f;
+        v >>= 7;
+        buf[pos++] = v ? (b | 0x80) : b;
+    } while (v);
+    if (len) memcpy(buf + pos, bytes, len);
+    pos += len;
+
+    JSValue result = JS_ReadObject(ctx, buf, pos, 0);
+    free(buf);
+    if (!JS_IsException(result) && !JS_IsBigInt(result)) {
+        JS_FreeValue(ctx, result);
+        result = JS_ThrowInternalError(ctx, "unsupported BigInt serialization");
+    }
+    return jsvalue_to_heap(result);
+}
+
+/*
+ * Read a BigInt of any size as little-endian two's complement bytes.
+ * Returns a malloc'd buffer (free with wasm_free) and writes its length to
+ * *len_out (0 for 0n). Returns NULL if the value is not a BigInt or on
+ * failure (with an exception pending on failure).
+ */
+__attribute__((export_name("qjs_get_big_int_bytes")))
+uint8_t *qjs_get_big_int_bytes(JSValue *val, size_t *len_out) {
+    size_t size;
+    uint32_t len;
+    *len_out = 0;
+    if (!JS_IsBigInt(*val)) return NULL;
+    uint8_t *buf = JS_WriteObject(ctx, &size, *val, 0);
+    if (!buf) return NULL;
+    const uint8_t *payload = bigint_payload(buf, size, NULL, NULL, &len);
+    if (!payload) {
+        js_free(ctx, buf);
+        JS_ThrowInternalError(ctx, "unsupported BigInt serialization");
+        return NULL;
+    }
+    /* js_malloc'd memory is arena-backed; hand the host a plain-malloc copy */
+    uint8_t *copy = malloc(len ? len : 1);
+    if (copy) {
+        if (len) memcpy(copy, payload, len);
+        *len_out = len;
+    } else {
+        JS_ThrowOutOfMemory(ctx);
+    }
+    js_free(ctx, buf);
+    return copy;
+}
+
+/*
  * Get the underlying object pointer from a JSValue.
  * Returns 0 for non-object/non-string values.
  * This is used for identity comparison (cycle detection in dump()).
  */
 __attribute__((export_name("qjs_get_value_ptr")))
 void *qjs_get_value_ptr(JSValue *val) {
-    if (JS_VALUE_GET_TAG(*val) >= 0) return NULL; /* not a pointer type */
+    /* Use the normalized tag: with NaN boxing (wasm32) a float64's raw tag
+       is derived from its high word and can be negative, which would make
+       a double look like a pointer. JS_TAG_FLOAT64 is non-negative. */
+    if (JS_VALUE_GET_NORM_TAG(*val) >= 0) return NULL; /* not a pointer type */
     return JS_VALUE_GET_PTR(*val);
 }
 

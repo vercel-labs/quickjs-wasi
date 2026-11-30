@@ -180,6 +180,24 @@ describe('identity', () => {
     }
   });
 
+  it('is 0 for doubles across the exponent range', async () => {
+    using vm = await QuickJS.create(wasmBytes);
+    const expressions = [
+      '0.1', '0.2', '8104.4', '30925.6', '2**31', '2**53', '-1.5', '-0',
+      '1e-300', '1e300', '-1e300', 'Number.MIN_VALUE', 'Number.MAX_VALUE',
+      'Infinity', '-Infinity', 'NaN',
+    ];
+    for (const expression of expressions) {
+      using handle = vm.evalCode(expression);
+      expect(handle.isNumber).toBe(true);
+      expect(handle.identity, expression).toBe(0);
+    }
+    for (const value of [0.1, 0.2, 8104.4, 30925.6, 2 ** 31, -1.5, 1e300]) {
+      using handle = vm.newNumber(value);
+      expect(handle.identity, String(value)).toBe(0);
+    }
+  });
+
   it('survives being read through a proxy without unwrapping', async () => {
     using vm = await QuickJS.create(wasmBytes);
     using proxy = vm.evalCode('new Proxy({}, {})');
