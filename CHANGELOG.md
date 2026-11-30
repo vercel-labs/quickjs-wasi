@@ -1,5 +1,13 @@
 # quickjs-wasi
 
+## 3.7.1
+
+### Patch Changes
+
+- [#69](https://github.com/vercel-labs/quickjs-wasi/pull/69) [`c65c5a3`](https://github.com/vercel-labs/quickjs-wasi/commit/c65c5a3a8b85665db5b86de99a36169f6878df49) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Make `vm.newBigInt()` and `handle.toBigInt()` exact for values outside the signed 64-bit range instead of silently wrapping.
+
+- [#69](https://github.com/vercel-labs/quickjs-wasi/pull/69) [`c65c5a3`](https://github.com/vercel-labs/quickjs-wasi/commit/c65c5a3a8b85665db5b86de99a36169f6878df49) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix `handle.identity` returning a non-zero value for doubles.
+
 ## 3.7.0
 
 ### Minor Changes
