@@ -1348,13 +1348,36 @@ export class QuickJS {
   }
 
   /**
-   * Execute all pending microtask jobs (promise reactions, etc.)
-   * Returns the number of jobs executed.
+   * Whether at least one microtask job (promise reaction, etc.) is queued
+   * in the runtime.
    */
-  executePendingJobs(): number {
+  hasPendingJob(): boolean {
     this.assertNotDisposed();
+    return this.exports.qjs_is_job_pending() !== 0;
+  }
+
+  /**
+   * Execute a single pending microtask job (promise reaction, etc.).
+   * Returns `true` if a job was executed, or `false` if the job queue was
+   * empty. Throws if the executed job raised an uncaught exception.
+   */
+  executePendingJob(): boolean {
+    this.assertNotDisposed();
+    const result = this.exports.qjs_execute_pending_job();
+    if (result < 0) this.throwPendingException();
+    return result > 0;
+  }
+
+  /**
+   * Execute pending microtask jobs (promise reactions, etc.), draining the
+   * entire queue by default or stopping after at most `maxJobs` jobs when
+   * specified. Returns the number of jobs executed.
+   */
+  executePendingJobs(maxJobs?: number): number {
+    this.assertNotDisposed();
+    const limit = maxJobs ?? Number.POSITIVE_INFINITY;
     let count = 0;
-    while (this.exports.qjs_is_job_pending()) {
+    while (count < limit && this.exports.qjs_is_job_pending()) {
       const result = this.exports.qjs_execute_pending_job();
       if (result < 0) this.throwPendingException();
       count++;
