@@ -1,5 +1,15 @@
 # quickjs-wasi
 
+## 3.8.0
+
+### Minor Changes
+
+- [#75](https://github.com/vercel-labs/quickjs-wasi/pull/75) [`5a1177d`](https://github.com/vercel-labs/quickjs-wasi/commit/5a1177d3901ea832ef8411e5d79d3286e4af6556) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `hasPendingJob()`, `executePendingJob()`, and an optional `maxJobs` limit to `executePendingJobs(maxJobs?)` so hosts can step microtask jobs one at a time
+
+### Patch Changes
+
+- [#72](https://github.com/vercel-labs/quickjs-wasi/pull/72) [`02eab06`](https://github.com/vercel-labs/quickjs-wasi/commit/02eab063c215f405734efe08458d0198f6143742) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Use native `String.prototype.isWellFormed()` in `encodeWtf8` and `stringKeyNeedsValuePath`, and `Uint8Array.prototype.indexOf(0xed)` in `decodeWtf8`, for faster host↔guest string conversion
+
 ## 3.7.1
 
 ### Patch Changes
