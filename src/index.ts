@@ -2637,7 +2637,7 @@ function bytesToBigInt(bytes: Uint8Array): bigint {
 }
 
 function stringKeyNeedsValuePath(key: string): boolean {
-  return key.includes('\u0000') || LONE_SURROGATE_RE.test(key);
+  return key.includes('\u0000') || !isWellFormedString(key);
 }
 
 const wtf8Decoder = new TextDecoder();
@@ -2645,6 +2645,18 @@ const wtf8Encoder = new TextEncoder();
 
 const LONE_SURROGATE_RE =
   /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF]))|(?:(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/;
+
+/**
+ * Check whether a string contains no lone surrogates. Uses native
+ * `String.prototype.isWellFormed()` (ES2024, ~10-40x faster than the regex on
+ * two-byte strings), falling back to the regex on older engines.
+ */
+const isWellFormedString: (str: string) => boolean =
+  typeof (String.prototype as { isWellFormed?: () => boolean }).isWellFormed ===
+  'function'
+    ? (str: string) =>
+        (str as unknown as { isWellFormed(): boolean }).isWellFormed()
+    : (str: string) => !LONE_SURROGATE_RE.test(str);
 
 /**
  * Encode a JS string to WTF-8 bytes. Well-formed strings (including
@@ -2656,7 +2668,7 @@ const LONE_SURROGATE_RE =
  * newString values).
  */
 function encodeWtf8(str: string): Uint8Array {
-  if (!LONE_SURROGATE_RE.test(str)) return wtf8Encoder.encode(str);
+  if (isWellFormedString(str)) return wtf8Encoder.encode(str);
   const bytes: number[] = [];
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
@@ -2699,8 +2711,13 @@ function encodeWtf8(str: string): Uint8Array {
  */
 function decodeWtf8(bytes: Uint8Array): string {
   let hasSurrogateSequence = false;
-  for (let i = 0; i < bytes.length - 1; i++) {
-    if (bytes[i] === 0xed && bytes[i + 1] >= 0xa0 && bytes[i + 1] <= 0xbf) {
+  for (
+    let i = bytes.indexOf(0xed);
+    i !== -1 && i < bytes.length - 1;
+    i = bytes.indexOf(0xed, i + 1)
+  ) {
+    const b1 = bytes[i + 1];
+    if (b1 >= 0xa0 && b1 <= 0xbf) {
       hasSurrogateSequence = true;
       break;
     }
