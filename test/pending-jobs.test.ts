@@ -34,31 +34,72 @@ describe('pending job stepping', () => {
   });
 
   it('stops exactly at top-level promise settlement before trailing queued jobs mutate the result (#71)', async () => {
-    using vm = await QuickJS.create(wasmBytes);
-    using promise = vm.evalCode(`
+    const script = `
       (async () => {
         await null;
         const obj = { n: 1 };
         Promise.resolve().then(() => { obj.n = 2; });
         return obj;
       })()
-    `);
+    `;
 
-    // 0 = pending, 1 = fulfilled, 2 = rejected
-    expect(promise.promiseState).toBe(0);
-    while (promise.promiseState === 0 && vm.executePendingJob()) {
-      // step one job at a time until top-level promise settles
+    // Stepping with executePendingJob() stops at settlement: { n: 1 }.
+    {
+      using vm = await QuickJS.create(wasmBytes);
+      using promise = vm.evalCode(script);
+
+      // 0 = pending, 1 = fulfilled, 2 = rejected
+      expect(promise.promiseState).toBe(0);
+      while (promise.promiseState === 0 && vm.executePendingJob()) {
+        // step one job at a time until top-level promise settles
+      }
+
+      expect(promise.promiseState).toBe(1);
+      // The trailing mutation job is still queued and has not run.
+      expect(vm.hasPendingJob()).toBe(true);
+
+      const settled = await vm.resolvePromise(promise);
+      expect('value' in settled).toBe(true);
+      if ('value' in settled) {
+        using value = settled.value;
+        expect(vm.dump(value)).toEqual({ n: 1 });
+      }
     }
 
-    expect(promise.promiseState).toBe(1);
-    // The trailing mutation job is still queued and has not run.
-    expect(vm.hasPendingJob()).toBe(true);
+    // Stepping with executePendingJobs(1) also stops at settlement: { n: 1 }.
+    {
+      using vm = await QuickJS.create(wasmBytes);
+      using promise = vm.evalCode(script);
 
-    const settled = await vm.resolvePromise(promise);
-    expect('value' in settled).toBe(true);
-    if ('value' in settled) {
-      using value = settled.value;
-      expect(vm.dump(value)).toEqual({ n: 1 });
+      while (promise.promiseState === 0 && vm.executePendingJobs(1) > 0) {
+        // step one job at a time until top-level promise settles
+      }
+
+      expect(promise.promiseState).toBe(1);
+      expect(vm.hasPendingJob()).toBe(true);
+
+      const settled = await vm.resolvePromise(promise);
+      expect('value' in settled).toBe(true);
+      if ('value' in settled) {
+        using value = settled.value;
+        expect(vm.dump(value)).toEqual({ n: 1 });
+      }
+    }
+
+    // By contrast, a full drain runs the trailing job and mutates obj to { n: 2 }.
+    {
+      using vm = await QuickJS.create(wasmBytes);
+      using promise = vm.evalCode(script);
+      vm.executePendingJobs();
+      expect(promise.promiseState).toBe(1);
+      expect(vm.hasPendingJob()).toBe(false);
+
+      const settled = await vm.resolvePromise(promise);
+      expect('value' in settled).toBe(true);
+      if ('value' in settled) {
+        using value = settled.value;
+        expect(vm.dump(value)).toEqual({ n: 2 });
+      }
     }
   });
 
