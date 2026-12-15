@@ -248,9 +248,9 @@ describe('existing fallback results remain compatible with construction', () => 
   });
 
   it.each([
-    ['ordinary object', '({})', 'Value is not an ArrayBuffer or typed array'],
-    ['detached buffer', '(() => { const b = new ArrayBuffer(8); b.transfer(); return b; })()', 'Failed to get ArrayBuffer data'],
-    ['detached view', '(() => { const b = new ArrayBuffer(8), v = new Uint8Array(b); b.transfer(); return v; })()', 'Value is not an ArrayBuffer or typed array'],
+    ['ordinary object', '({})', 'Value is not an ArrayBuffer, typed array or DataView'],
+    ['detached buffer', '(() => { const b = new ArrayBuffer(8); b.transfer(); return b; })()', 'Cannot read a detached ArrayBuffer'],
+    ['detached view', '(() => { const b = new ArrayBuffer(8), v = new Uint8Array(b); b.transfer(); return v; })()', 'Cannot read a detached ArrayBuffer'],
   ] as const)('preserves the %s conversion error and permits the next function', async (_kind, source, message) => {
     using vm = await QuickJS.create(wasmBytes);
     using value = vm.evalCode(source);

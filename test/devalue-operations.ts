@@ -366,6 +366,8 @@ export function createDevalueOperations(vm: QuickJS): DevalueOperations {
     valuesOf: (handle: JSValueHandle) => collect(i.setForEach, handle, 1),
     entriesOf: (handle: JSValueHandle) => collect(i.mapForEach, handle, 2),
 
+    // toUint8Array() alone copies a typed array or DataView window. Devalue
+    // also needs the original buffer and offset to preserve shared references.
     viewInfo: (handle: JSValueHandle) =>
       // Every intermediate here is a number read through a captured getter;
       // only the buffer handle needs to outlive the scope.

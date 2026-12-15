@@ -432,9 +432,9 @@ interface QuickJSExports {
 
   // ArrayBuffer / TypedArray
   qjs_new_array_buffer(dataPtr: number, len: number): number;
-  qjs_get_array_buffer(valPtr: number, lenOutPtr: number): number;
+  qjs_get_bytes(valPtr: number, lenOutPtr: number, errOutPtr: number): number;
   qjs_new_uint8_array(dataPtr: number, len: number): number;
-  qjs_get_typed_array_buffer(valPtr: number, byteOffsetOutPtr: number, byteLengthOutPtr: number, bytesPerElementOutPtr: number): number;
+  qjs_get_typed_array_type(valPtr: number): number;
 
   // Value management
   qjs_dup_value(valPtr: number): number;
@@ -553,6 +553,15 @@ const SNAPSHOT_VERSION = 2;
  * Version 1 (legacy): no extension metadata, memory starts at offset 24.
  */
 const SNAPSHOT_HEADER_SIZE = 24;
+
+// JSTypedArrayEnum order in quickjs-ng/quickjs.h. Preserve Float16 bits on
+// hosts that don't yet have a Float16Array constructor.
+const typedArrayConstructors = [
+  Uint8ClampedArray, Int8Array, Uint8Array, Int16Array, Uint16Array,
+  Int32Array, Uint32Array, BigInt64Array, BigUint64Array,
+  (globalThis as { Float16Array?: Uint16ArrayConstructor }).Float16Array ?? Uint16Array,
+  Float32Array, Float64Array,
+];
 
 // ---- Deferred promise type ----
 
@@ -2164,7 +2173,7 @@ export class QuickJS {
   }
 
   /**
-   * Get the current exception, if any.
+   * Take the current exception, or return a handle to undefined if none is pending.
    */
   getException(): JSValueHandle {
     this.assertNotDisposed();
@@ -2280,46 +2289,9 @@ export class QuickJS {
       }
     }
 
-    // Check for typed arrays (before the regular array check; typed arrays are not Array.isArray)
-    if (e.qjs_is_object(handle.ptr)) {
-      const byteOffsetPtr = e.wasm_malloc(4);
-      const byteLengthPtr = e.wasm_malloc(4);
-      const bytesPerElemPtr = e.wasm_malloc(4);
-      const abPtr = e.qjs_get_typed_array_buffer(handle.ptr, byteOffsetPtr, byteLengthPtr, bytesPerElemPtr);
-      const abHandle = new JSValueHandle(this, abPtr);
-
-      if (e.qjs_is_exception(abHandle.ptr) === 0) {
-        const view = new DataView(e.memory.buffer);
-        const byteOffset = view.getUint32(byteOffsetPtr, true);
-        const byteLength = view.getUint32(byteLengthPtr, true);
-        const bytesPerElement = view.getUint32(bytesPerElemPtr, true);
-        e.wasm_free(byteOffsetPtr);
-        e.wasm_free(byteLengthPtr);
-        e.wasm_free(bytesPerElemPtr);
-
-        const abLenPtr = e.wasm_malloc(4);
-        const abDataPtr = e.qjs_get_array_buffer(abHandle.ptr, abLenPtr);
-        e.wasm_free(abLenPtr);
-        abHandle.dispose();
-
-        if (abDataPtr !== 0) {
-          const rawBytes = new Uint8Array(e.memory.buffer, abDataPtr + byteOffset, byteLength).slice();
-
-          switch (bytesPerElement) {
-            case 1: return rawBytes;
-            case 2: return new Uint16Array(rawBytes.buffer);
-            case 4: return new Uint32Array(rawBytes.buffer);
-            case 8: return new Float64Array(rawBytes.buffer);
-            default: return rawBytes;
-          }
-        }
-      } else {
-        abHandle.dispose();
-        e.wasm_free(byteOffsetPtr);
-        e.wasm_free(byteLengthPtr);
-        e.wasm_free(bytesPerElemPtr);
-      }
-    }
+    const type = e.qjs_get_typed_array_type(handle.ptr);
+    if (type >= 0) return new typedArrayConstructors[type](handle.toArrayBuffer());
+    if (handle.isDataView) return new DataView(handle.toArrayBuffer());
 
     if (e.qjs_is_array(handle.ptr)) {
       const lenHandle = handle.getProp('length');
@@ -3452,66 +3424,30 @@ export class JSValueHandle {
   }
 
   /**
-   * Extract the value as an ArrayBuffer (copies from WASM memory).
-   * Works on ArrayBuffer values. For typed arrays, gets the underlying buffer.
+   * Copy an ArrayBuffer or SharedArrayBuffer from WASM memory. For a typed
+   * array or DataView, copy only the bytes within the view.
    */
   toArrayBuffer(): ArrayBuffer {
     const e = this.vm._getExports();
-    const lenOutPtr = e.wasm_malloc(4);
-
-    if (e.qjs_is_array_buffer(this.ptr)) {
-      const dataPtr = e.qjs_get_array_buffer(this.ptr, lenOutPtr);
-      if (dataPtr === 0) {
-        e.wasm_free(lenOutPtr);
-        throw new Error('Failed to get ArrayBuffer data');
-      }
+    const out = e.wasm_malloc(8);
+    try {
+      const dataPtr = e.qjs_get_bytes(this.ptr, out, out + 4) >>> 0;
       const view = new DataView(e.memory.buffer);
-      const len = view.getUint32(lenOutPtr, true);
-      e.wasm_free(lenOutPtr);
-      // Copy out of WASM memory
-      return new Uint8Array(e.memory.buffer, dataPtr, len).slice().buffer;
+      switch (view.getUint32(out + 4, true)) {
+        case 1: throw new Error('Value is not an ArrayBuffer, typed array or DataView');
+        case 2: throw new Error('Cannot read a detached ArrayBuffer');
+        case 3: throw new Error('Typed array or DataView is out of bounds');
+      }
+      const len = view.getUint32(out, true);
+      return e.memory.buffer.slice(dataPtr, dataPtr + len);
+    } finally {
+      e.wasm_free(out);
     }
-
-    // Try typed array → underlying ArrayBuffer
-    e.wasm_free(lenOutPtr);
-    const byteOffsetPtr = e.wasm_malloc(4);
-    const byteLengthPtr = e.wasm_malloc(4);
-    const bytesPerElemPtr = e.wasm_malloc(4);
-    const abPtr = e.qjs_get_typed_array_buffer(this.ptr, byteOffsetPtr, byteLengthPtr, bytesPerElemPtr);
-    const abHandle = new JSValueHandle(this.vm, abPtr);
-
-    if (this.vm._getExports().qjs_is_exception(abHandle.ptr) !== 0) {
-      abHandle.dispose();
-      e.wasm_free(byteOffsetPtr);
-      e.wasm_free(byteLengthPtr);
-      e.wasm_free(bytesPerElemPtr);
-      throw new Error('Value is not an ArrayBuffer or typed array');
-    }
-
-    const view = new DataView(e.memory.buffer);
-    const byteOffset = view.getUint32(byteOffsetPtr, true);
-    const byteLength = view.getUint32(byteLengthPtr, true);
-    e.wasm_free(byteOffsetPtr);
-    e.wasm_free(byteLengthPtr);
-    e.wasm_free(bytesPerElemPtr);
-
-    // Get the raw data from the underlying ArrayBuffer
-    const abLenPtr = e.wasm_malloc(4);
-    const abDataPtr = e.qjs_get_array_buffer(abHandle.ptr, abLenPtr);
-    e.wasm_free(abLenPtr);
-    abHandle.dispose();
-
-    if (abDataPtr === 0) {
-      throw new Error('Failed to get ArrayBuffer data from typed array');
-    }
-
-    // Copy the relevant slice out of WASM memory
-    return new Uint8Array(e.memory.buffer, abDataPtr + byteOffset, byteLength).slice().buffer;
   }
 
   /**
-   * Extract the value as a Uint8Array (copies from WASM memory).
-   * Works on Uint8Array, ArrayBuffer, and other typed array values.
+   * Copy an ArrayBuffer or SharedArrayBuffer into a Uint8Array. For a typed
+   * array or DataView, copy only the bytes within the view.
    */
   toUint8Array(): Uint8Array {
     return new Uint8Array(this.toArrayBuffer());
