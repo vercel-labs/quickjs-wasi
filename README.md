@@ -415,8 +415,10 @@ The `timezoneOffset` option accepts:
 
 The key differentiator: snapshot the entire VM state and restore it later.
 
+Use `vm.snapshotBytes()` for storage. It produces the same bytes as `QuickJS.serializeSnapshot(vm.snapshot())` without an intermediate heap copy. `vm.getLinearMemorySize()` gives a lower bound on the serialized size without capturing the heap.
+
 ```typescript
-let snapshot: Snapshot;
+let bytes: Uint8Array;
 
 {
   using vm = await QuickJS.create(wasmBytes);
@@ -435,12 +437,10 @@ let snapshot: Snapshot;
   `).dispose();
   vm.executePendingJobs();
 
-  // Take a snapshot
-  snapshot = vm.snapshot();
+  bytes = vm.snapshotBytes();
 }
 
-// Serialize to a binary buffer for storage (apply gzip on top for best compression)
-const bytes = QuickJS.serializeSnapshot(snapshot);
+// Apply gzip on top for best compression
 await storage.put('snapshots/run-123', bytes);
 
 // ... time passes, maybe a different process entirely ...
@@ -583,6 +583,8 @@ See [EXTENSIONS.md](./EXTENSIONS.md) for how to build your own extensions, how d
 | `vm.dump(handle)` | Convert a QuickJS value to a host value |
 | `vm.hostToHandle(value)` | Convert a host value to a QuickJS handle |
 | `vm.snapshot()` | Capture the entire VM state (including extension metadata) |
+| `vm.snapshotBytes()` | Capture a serialized snapshot with one linear memory copy |
+| `vm.getLinearMemorySize()` | Get the current linear memory size in bytes, excluding snapshot metadata |
 | `vm.registerHostCallback(name, fn)` | Re-register a host callback by name after restore |
 | `vm.dispose()` | Free the VM |
 | `vm[Symbol.dispose]()` | Same as `dispose()`, enables `using vm = ...` |

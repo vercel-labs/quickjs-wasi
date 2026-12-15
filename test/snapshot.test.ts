@@ -69,6 +69,21 @@ describe('snapshot and restore', () => {
 });
 
 describe('serializeSnapshot / deserializeSnapshot', () => {
+  it('captures independent serialized bytes directly from a grown VM', async () => {
+    const vm = await QuickJS.create(wasmBytes);
+    vm.evalCode('globalThis.data = new Uint8Array(2 ** 20); data[0] = 42').dispose();
+    const bytes = vm.snapshotBytes();
+    const snapshot = vm.snapshot();
+    expect(vm.getLinearMemorySize()).toBe(snapshot.memory.byteLength);
+    expect(Buffer.compare(bytes, QuickJS.serializeSnapshot(snapshot))).toBe(0);
+    vm.evalCode('data[0] = 0').dispose();
+    vm.dispose();
+    expect(() => vm.snapshotBytes()).toThrow();
+    expect(() => vm.getLinearMemorySize()).toThrow();
+    using restored = await QuickJS.restore(QuickJS.deserializeSnapshot(bytes), wasmBytes);
+    expect(restored.evalCode('data[0]').consume(h => h.toNumber())).toBe(42);
+  });
+
   it('should round-trip a snapshot through serialize/deserialize', async () => {
     const vm1 = await QuickJS.create(wasmBytes);
     vm1.evalCode('globalThis.x = 42').dispose();

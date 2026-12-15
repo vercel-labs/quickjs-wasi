@@ -473,10 +473,11 @@ describe('extension snapshot/restore', () => {
     `).dispose();
 
     const snapshot = vm1.snapshot();
+    const bytes = vm1.snapshotBytes();
     vm1.dispose();
 
     // Serialize and deserialize
-    const bytes = QuickJS.serializeSnapshot(snapshot);
+    expect(Buffer.compare(bytes, QuickJS.serializeSnapshot(snapshot))).toBe(0);
     const restored = QuickJS.deserializeSnapshot(bytes);
 
     // Verify extension metadata survived round-trip
