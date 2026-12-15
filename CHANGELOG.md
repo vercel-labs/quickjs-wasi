@@ -1,5 +1,11 @@
 # quickjs-wasi
 
+## 3.9.0
+
+### Minor Changes
+
+- [#76](https://github.com/vercel-labs/quickjs-wasi/pull/76) [`a8945cf`](https://github.com/vercel-labs/quickjs-wasi/commit/a8945cfbb4e2b66da1c9a9ea6718a8b119ac4739) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `vm.snapshotBytes()` for single-copy snapshot serialization and `vm.getLinearMemorySize()` to check the heap size before capture.
+
 ## 3.8.0
 
 ### Minor Changes
