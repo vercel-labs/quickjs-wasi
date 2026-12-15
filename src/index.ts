@@ -797,21 +797,23 @@ export class QuickJS {
   /**
    * Serialize a snapshot to a binary buffer for persistent storage.
    *
-   * The format includes a versioned header followed by the raw memory.
+   * The format includes a versioned header, extension metadata and the raw memory.
    * Apply your own compression (gzip, zstd, etc.) on top for smaller
    * storage. The memory compresses well due to its large zero regions.
    *
-   * Format (version 1):
+   * Format (version 2):
    * ```
    * Offset  Size  Field
    * 0       4     Magic: "QJSS" (0x514A5353, big-endian)
-   * 4       1     Version: 1
+   * 4       1     Version: 2
    * 5       3     Reserved (zero)
    * 8       4     Memory size in bytes (u32 little-endian)
    * 12      4     Stack pointer (u32 little-endian)
    * 16      4     Runtime pointer (u32 little-endian)
    * 20      4     Context pointer (u32 little-endian)
-   * 24      N     Memory data (N = memory size from offset 8)
+   * 24      4     Extension count (u32 little-endian)
+   * 28      M     Extension records
+   * 28+M    N     Memory data (N = memory size from offset 8)
    * ```
    */
   static serializeSnapshot(snapshot: Snapshot): Uint8Array {
@@ -2516,15 +2518,33 @@ export class QuickJS {
   /**
    * Snapshot the entire VM state.
    *
-   * Returns a snapshot containing the full WASM linear memory. Use
-   * `QuickJS.serializeSnapshot()` to convert to a versioned binary
-   * buffer for persistent storage.
+   * Returns an independent copy of the full WASM linear memory and metadata.
+   * Use `snapshotBytes()` instead when only the serialized form is needed.
    */
   snapshot(): Snapshot {
     this.assertNotDisposed();
+    return this.snapshotWithMemory(new Uint8Array(this.exports.memory.buffer).slice());
+  }
 
+  /**
+   * Equivalent to `QuickJS.serializeSnapshot(vm.snapshot())`, but copies
+   * linear memory directly into the returned buffer. The bytes remain
+   * valid after the VM is mutated or disposed.
+   */
+  snapshotBytes(): Uint8Array {
+    this.assertNotDisposed();
+    return QuickJS.serializeSnapshot(this.snapshotWithMemory(new Uint8Array(this.exports.memory.buffer)));
+  }
+
+  /** Linear memory bytes a snapshot must copy, excluding its header and extensions. */
+  getLinearMemorySize(): number {
+    this.assertNotDisposed();
+    return this.exports.memory.buffer.byteLength;
+  }
+
+  private snapshotWithMemory(memory: Uint8Array): Snapshot {
     return {
-      memory: new Uint8Array(this.exports.memory.buffer).slice(),
+      memory,
       stackPointer: this.exports.__stack_pointer.value as number,
       runtimePtr: this.exports.qjs_get_runtime_ptr(),
       contextPtr: this.exports.qjs_get_context_ptr(),
