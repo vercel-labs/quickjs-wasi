@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { QuickJS } from '../src/index.ts';
+import { Intrinsics, QuickJS } from '../src/index.ts';
 import { wasmBytes } from './helpers.ts';
 
 describe('ArrayBuffer', () => {
@@ -51,6 +51,114 @@ describe('ArrayBuffer', () => {
     const dumped = vm.dump(ab);
     expect(dumped).toBeInstanceOf(ArrayBuffer);
     expect((dumped as ArrayBuffer).byteLength).toBe(3);
+  });
+});
+
+function expectNoException(vm: QuickJS) {
+  using exception = vm.getException();
+  expect(exception.isUndefined || exception.isNull).toBe(true);
+}
+
+describe('binary views', () => {
+  it.each([
+    ['buf, 1, 2', [8, 7]],
+    ['buf', [9, 8, 7, 6]],
+    ['buf, 4, 0', []],
+  ] as const)('copies only the window of new DataView(%s)', async (args, bytes) => {
+    using vm = await QuickJS.create(wasmBytes);
+    using view = vm.evalCode(`const buf = new Uint8Array([9,8,7,6]).buffer; new DataView(${args})`);
+    expect([...view.toUint8Array()]).toEqual(bytes);
+    expect(view.toArrayBuffer().byteLength).toBe(bytes.length);
+    const dumped = vm.dump(view) as DataView;
+    expect(dumped).toBeInstanceOf(DataView);
+    expect([...new Uint8Array(dumped.buffer)]).toEqual(bytes);
+    expectNoException(vm);
+  });
+
+  it.each(['DataView', 'Uint16Array'])('tracks %s length after resizing', async type => {
+    using vm = await QuickJS.create(wasmBytes);
+    using view = vm.evalCode(`const buf = new ArrayBuffer(6, { maxByteLength: 12 }); new ${type}(buf, 2)`);
+    vm.evalCode('buf.resize(4)').dispose();
+    expect(view.toArrayBuffer().byteLength).toBe(2);
+    vm.evalCode('buf.resize(10)').dispose();
+    expect(view.toArrayBuffer().byteLength).toBe(8);
+  });
+
+  it('reads shared buffers and their views', async () => {
+    using vm = await QuickJS.create(wasmBytes);
+    using buffer = vm.evalCode('const b = new SharedArrayBuffer(3); new Uint8Array(b).set([1,2,3]); b');
+    expect([...buffer.toUint8Array()]).toEqual([1, 2, 3]);
+    using view = vm.evalCode('new DataView(b, 1)');
+    expect([...view.toUint8Array()]).toEqual([2, 3]);
+  });
+
+  it.each(['({ a: 1 })', '[1, 2]'])('does not leave an exception after dumping %s', async code => {
+    using vm = await QuickJS.create(wasmBytes);
+    using value = vm.evalCode(code);
+    vm.dump(value);
+    expectNoException(vm);
+    expect(() => value.toUint8Array()).toThrow('Value is not an ArrayBuffer, typed array or DataView');
+    expectNoException(vm);
+  });
+
+  it.each(['b', 'new Uint8Array(b)', 'new DataView(b)'])('reports detachment of %s', async source => {
+    using vm = await QuickJS.create(wasmBytes);
+    using value = vm.evalCode(`const b = new ArrayBuffer(4); const v = ${source}; b.transfer(); v`);
+    expect(() => value.toUint8Array()).toThrow('Cannot read a detached ArrayBuffer');
+    expectNoException(vm);
+  });
+
+  it.each(['Uint8Array', 'DataView'])('reports an out-of-bounds %s', async type => {
+    using vm = await QuickJS.create(wasmBytes);
+    using view = vm.evalCode(`
+      const b = new ArrayBuffer(8, { maxByteLength: 16 });
+      const v = new ${type}(b, 2, 4);
+      b.resize(4);
+      v
+    `);
+    expect(() => view.toUint8Array()).toThrow('Typed array or DataView is out of bounds');
+    expectNoException(vm);
+  });
+
+  it('ignores guest replacements of native accessors, including after restore', async () => {
+    using vm = await QuickJS.create(wasmBytes);
+    vm.evalCode(`
+      const b = new Uint8Array([9, 8, 7, 6]).buffer;
+      const dv = new DataView(b, 1, 2);
+      const ta = new Uint16Array(b).subarray(1);
+      let calls = 0;
+      for (const proto of [DataView.prototype, Object.getPrototypeOf(Uint16Array.prototype)]) {
+        for (const key of ['buffer', 'byteOffset', 'byteLength']) {
+          Object.defineProperty(proto, key, { get() { calls++; throw new Error(key); } });
+        }
+      }
+    `).dispose();
+    using restored = await QuickJS.restore(vm.snapshot(), wasmBytes);
+    for (const runtime of [vm, restored]) {
+      using dv = runtime.evalCode('dv');
+      using ta = runtime.evalCode('ta');
+      expect([...dv.toUint8Array()]).toEqual([8, 7]);
+      expect([...ta.toUint8Array()]).toEqual([7, 6]);
+      expect(runtime.evalCode('calls').consume(h => runtime.dump(h))).toBe(0);
+    }
+  });
+
+  it('reads host-created buffers without typed array intrinsics', async () => {
+    using vm = await QuickJS.create({ wasm: wasmBytes, intrinsics: Intrinsics.ALL & ~Intrinsics.TYPED_ARRAYS });
+    using buffer = vm.newArrayBuffer(new Uint8Array([1, 2]));
+    expect([...new Uint8Array(buffer.toArrayBuffer())]).toEqual([1, 2]);
+    expectNoException(vm);
+  });
+
+  it.each([
+    ['Int8Array', '-1', new Int8Array([-1])],
+    ['Uint8ClampedArray', '300', new Uint8ClampedArray([255])],
+    ['Float32Array', '1.5', new Float32Array([1.5])],
+    ['BigInt64Array', '-1n', new BigInt64Array([-1n])],
+  ] as const)('preserves %s when dumping', async (type, value, expected) => {
+    using vm = await QuickJS.create(wasmBytes);
+    using view = vm.evalCode(`new ${type}([${value}])`);
+    expect(vm.dump(view)).toStrictEqual(expected);
   });
 });
 

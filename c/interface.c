@@ -425,22 +425,61 @@ static JSRuntime *qjs_new_runtime(void) {
     return JS_NewRuntime2(&qjs_wasi_malloc_funcs, NULL);
 }
 
-__attribute__((export_name("qjs_init")))
-int qjs_init(void) {
-    if (rt) return -1; /* already initialized */
+/* Keep native accessors in snapshot memory, independent of guest mutations. */
+static JSValue dv_buffer = JS_UNDEFINED, dv_offset = JS_UNDEFINED, dv_length = JS_UNDEFINED;
+static JSValue ta_buffer = JS_UNDEFINED, ta_length = JS_UNDEFINED;
+static JSClassID shared_buffer_class;
 
-    rt = qjs_new_runtime();
-    if (!rt) return -1;
-
-    ctx = JS_NewContext(rt);
-    if (!ctx) {
-        JS_FreeRuntime(rt);
-        rt = NULL;
-        return -1;
-    }
-
-    return 0;
+static JSValue get_native_getter(JSValue proto, const char *name) {
+    JSPropertyDescriptor desc;
+    JSAtom key = JS_NewAtom(ctx, name);
+    if (key == JS_ATOM_NULL) return JS_EXCEPTION;
+    int found = JS_GetOwnProperty(ctx, &desc, proto, key);
+    JS_FreeAtom(ctx, key);
+    if (found != 1) return JS_EXCEPTION;
+    JS_FreeValue(ctx, desc.value);
+    JS_FreeValue(ctx, desc.setter);
+    return desc.getter; /* JS_GetOwnProperty already duplicated the getter */
 }
+
+static JSValue builtin_prototype(const char *name) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, global, name);
+    JS_FreeValue(ctx, global);
+    if (JS_IsException(ctor)) return JS_EXCEPTION;
+    JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+    JS_FreeValue(ctx, ctor);
+    return proto;
+}
+
+static bool capture_binary_intrinsics(void) {
+    JSValue dv = builtin_prototype("DataView");
+    if (JS_IsException(dv)) return false;
+    dv_buffer = get_native_getter(dv, "buffer");
+    dv_offset = get_native_getter(dv, "byteOffset");
+    dv_length = get_native_getter(dv, "byteLength");
+    JS_FreeValue(ctx, dv);
+
+    JSValue u8 = builtin_prototype("Uint8Array");
+    if (JS_IsException(u8)) return false;
+    JSValue ta = JS_GetPrototype(ctx, u8);
+    JS_FreeValue(ctx, u8);
+    if (JS_IsException(ta)) return false;
+    ta_buffer = get_native_getter(ta, "buffer");
+    ta_length = get_native_getter(ta, "byteLength");
+    JS_FreeValue(ctx, ta);
+
+    /* JS_IsArrayBuffer excludes shared buffers, but JS_GetArrayBuffer accepts both. */
+    JSValue shared = JS_NewArrayBuffer(ctx, NULL, 0, 0, NULL, NULL, true);
+    if (JS_IsException(shared)) return false;
+    shared_buffer_class = JS_GetClassID(shared);
+    JS_FreeValue(ctx, shared);
+    return JS_IsFunction(ctx, dv_buffer) && JS_IsFunction(ctx, dv_offset) &&
+           JS_IsFunction(ctx, dv_length) && JS_IsFunction(ctx, ta_buffer) &&
+           JS_IsFunction(ctx, ta_length);
+}
+
+void qjs_destroy(void);
 
 /*
  * Initialize with selective intrinsics. Pass QJS_INTRINSIC_ALL for all
@@ -493,7 +532,16 @@ int qjs_init2(unsigned int intrinsics) {
         return -1;
     }
 
+    if ((intrinsics & QJS_INTRINSIC_TYPED_ARRAYS) && !capture_binary_intrinsics()) {
+        qjs_destroy();
+        return -1;
+    }
     return 0;
+}
+
+__attribute__((export_name("qjs_init")))
+int qjs_init(void) {
+    return qjs_init2(QJS_INTRINSIC_ALL);
 }
 
 /* ---- Runtime Limits ---- */
@@ -633,6 +681,13 @@ void qjs_compute_memory_usage(int64_t *out) {
 __attribute__((export_name("qjs_destroy")))
 void qjs_destroy(void) {
     if (ctx) {
+        JS_FreeValue(ctx, dv_buffer);
+        JS_FreeValue(ctx, dv_offset);
+        JS_FreeValue(ctx, dv_length);
+        JS_FreeValue(ctx, ta_buffer);
+        JS_FreeValue(ctx, ta_length);
+        dv_buffer = dv_offset = dv_length = ta_buffer = ta_length = JS_UNDEFINED;
+        shared_buffer_class = 0;
         /* Run GC to collect any cycles before freeing the context */
         if (rt) JS_RunGC(rt);
         JS_FreeContext(ctx);
@@ -914,7 +969,7 @@ double qjs_get_float64(JSValue *val) {
 __attribute__((export_name("qjs_get_string")))
 const char *qjs_get_string(JSValue *val) {
     /* Returns a pointer into WASM memory. Caller must call qjs_free_cstring. */
-    return JS_ToCString(ctx, *val);
+    return JS_ToCString(ctx, JS_IsUninitialized(*val) ? JS_UNDEFINED : *val);
 }
 
 /*
@@ -929,7 +984,7 @@ const char *qjs_get_string(JSValue *val) {
 __attribute__((export_name("qjs_get_string_len")))
 const char *qjs_get_string_len(JSValue *val, size_t *plen) {
     if (!ctx) return NULL;
-    return JS_ToCStringLen2(ctx, plen, *val, false);
+    return JS_ToCStringLen2(ctx, plen, JS_IsUninitialized(*val) ? JS_UNDEFINED : *val, false);
 }
 
 __attribute__((export_name("qjs_free_cstring")))
@@ -956,7 +1011,9 @@ int qjs_is_uncatchable_error(JSValue *val) {
 
 __attribute__((export_name("qjs_is_undefined")))
 int qjs_is_undefined(JSValue *val) {
-    return JS_IsUndefined(*val);
+    /* Expose "no exception" as undefined while preserving the raw tag for
+     * callers that distinguish it from an explicit `throw undefined`. */
+    return JS_IsUndefined(*val) || JS_IsUninitialized(*val);
 }
 
 __attribute__((export_name("qjs_is_null")))
@@ -1813,6 +1870,91 @@ int qjs_is_array_buffer(JSValue *val) {
     return JS_IsArrayBuffer(*val);
 }
 
+__attribute__((export_name("qjs_get_typed_array_type")))
+int qjs_get_typed_array_type(JSValue *val) {
+    return JS_GetTypedArrayType(*val);
+}
+
+static bool read_view_size(JSValue getter, JSValue view, size_t *out) {
+    JSValue result = JS_Call(ctx, getter, view, 0, NULL);
+    if (JS_IsException(result)) return false;
+    uint32_t size;
+    int status = JS_ToUint32(ctx, &size, result);
+    JS_FreeValue(ctx, result);
+    if (status < 0) return false;
+    *out = size;
+    return true;
+}
+
+enum { NOT_BINARY = 1, DETACHED, OUT_OF_BOUNDS };
+
+/* Both view checks throw the same TypeError for detached and out-of-bounds
+ * views. The native buffer getters still work in either case. */
+static int view_error(JSValue getter, JSValue view) {
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JSValue buffer = JS_Call(ctx, getter, view, 0, NULL);
+    size_t len;
+    if (!JS_IsException(buffer)) {
+        JS_GetArrayBuffer(ctx, &len, buffer);
+        JS_FreeValue(ctx, buffer);
+        if (!JS_HasException(ctx)) return OUT_OF_BOUNDS;
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return DETACHED;
+}
+
+/* Borrow the bytes of a buffer or view until the next VM call. Copy immediately.
+ * On failure return NULL and set err_out, consuming any exception we raised. */
+__attribute__((export_name("qjs_get_bytes")))
+uint8_t *qjs_get_bytes(JSValue *val, size_t *len_out, int *err_out) {
+    JSValue buffer;
+    size_t offset = 0, size;
+    *err_out = 0;
+    *len_out = 0;
+    if (JS_IsArrayBuffer(*val) ||
+        (shared_buffer_class && JS_GetClassID(*val) == shared_buffer_class)) {
+        uint8_t *data = JS_GetArrayBuffer(ctx, len_out, *val);
+        if (!data && JS_HasException(ctx)) goto failed;
+        return data;
+    } else if (JS_GetTypedArrayType(*val) >= 0) {
+        buffer = JS_GetTypedArrayBuffer(ctx, *val, &offset, len_out, NULL);
+        if (JS_IsException(buffer)) {
+            *err_out = view_error(ta_buffer, *val);
+            return NULL;
+        }
+        /* QuickJS returns the initial length for length-tracking typed arrays. */
+        if (!JS_IsUndefined(ta_length) && !read_view_size(ta_length, *val, len_out)) {
+            JS_FreeValue(ctx, buffer);
+            goto failed;
+        }
+    } else if (JS_IsDataView(*val)) {
+        if (!read_view_size(dv_length, *val, len_out) ||
+            !read_view_size(dv_offset, *val, &offset)) {
+            *err_out = view_error(dv_buffer, *val);
+            return NULL;
+        }
+        buffer = JS_Call(ctx, dv_buffer, *val, 0, NULL);
+        if (JS_IsException(buffer)) goto failed;
+    } else {
+        *err_out = NOT_BINARY;
+        return NULL;
+    }
+
+    uint8_t *data = JS_GetArrayBuffer(ctx, &size, buffer);
+    JS_FreeValue(ctx, buffer);
+    if (!data && JS_HasException(ctx)) goto failed;
+    if (offset > size || *len_out > size - offset) {
+        *err_out = OUT_OF_BOUNDS;
+        return NULL;
+    }
+    return data ? data + offset : NULL;
+
+failed:
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    *err_out = DETACHED;
+    return NULL;
+}
+
 /*
  * Create a new Uint8Array by copying data from the given pointer.
  */
@@ -1870,5 +2012,3 @@ __attribute__((export_name("wasm_free")))
 void wasm_free(void *ptr) {
     free(ptr);
 }
-
-
