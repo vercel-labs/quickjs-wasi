@@ -346,6 +346,26 @@ int qjs_ext_myext_init(JSContext *ctx, JSRuntime *rt) {
 }
 ```
 
+### Compact checkpoints for native classes
+
+Full snapshots copy the extension's linear memory. Compact checkpoints need a way to recreate opaque C state in a different instance. For each class, call `JS_RegisterContinuationClass` after `JS_NewClass` in the extension's init function. Compile against the patched `quickjs.h` in `build/quickjs-ng` (put `-Ibuild/quickjs-ng` before `-Iquickjs-ng`).
+
+```c
+static JSValue write_state(JSContext *ctx, JSValueConst obj);
+static int read_state(JSContext *ctx, JSValueConst obj, JSValueConst state);
+
+// In qjs_ext_myext_init:
+if (JS_RegisterContinuationClass(ctx, "myext:MyClass:v1", my_class_id,
+                                  write_state, read_state) < 0)
+    return -1;
+```
+
+- `write_state` returns an owned guest value describing the native state, or `JS_EXCEPTION`. Save data, not pointers. The engine handles JavaScript properties and shared references.
+- `read_state` receives the allocated instance and borrowed state after the graph has been rebuilt. Reconstruct the native payload, attach it with `JS_SetOpaque`, and return `0`. On failure, throw a QuickJS exception and return `-1`. The finalizer must tolerate a partially initialized object.
+- Use a stable, versioned name in both VMs. Change the version if the representation becomes incompatible. A reachable unregistered native class prevents checkpointing.
+
+See [encoding.c](./extensions/encoding/encoding.c) for a `TextDecoder` that preserves a partially decoded character, and [url.c](./extensions/url/url.c) for `URL` and `URLSearchParams`.
+
 ### Compiler flags
 
 | Flag | Purpose |

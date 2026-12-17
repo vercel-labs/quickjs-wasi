@@ -17,6 +17,7 @@ import {
   type WasiImports,
 } from './extensions.js';
 import { VERSION } from './version.js';
+import { checkpointContext, prepareRealm, type CheckpointContext, type CheckpointOptions } from './checkpoint.js';
 
 // ---- Public types ----
 
@@ -75,6 +76,7 @@ export interface JSOwnPropertyDescriptor {
 }
 
 export type { WasiOptions };
+export type { CheckpointContext, CheckpointOptions } from './checkpoint.js';
 export type { ExtensionDescriptor, LoadedExtension, DylinkInfo, WasiImports } from './extensions.js';
 
 /**
@@ -430,7 +432,9 @@ interface QuickJSExports {
   qjs_get_prop_value(objPtr: number, keyPtr: number): number;
   qjs_set_prop_value(objPtr: number, keyPtr: number, valPtr: number): number;
 
-  // ArrayBuffer / TypedArray
+  // Compact checkpoints (optional for older or custom reactors)
+  qjs_get_checkpoint_helper?(): number;
+  qjs_set_checkpoint_helper?(helperPtr: number): void;
   qjs_get_global_lexical_object?(): number;
   qjs_set_continuation_realm_references?(valuesPtr: number): number;
   qjs_get_changed_continuation_realm_references?(): number;
@@ -439,6 +443,8 @@ interface QuickJSExports {
   qjs_restore_global_lexical_object?(valuePtr: number): number;
   qjs_write_continuation?(rootPtr: number): number;
   qjs_read_continuation?(bufferPtr: number): number;
+
+  // ArrayBuffer / TypedArray
   qjs_new_array_buffer(dataPtr: number, len: number): number;
   qjs_get_bytes(valPtr: number, lenOutPtr: number, errOutPtr: number): number;
   qjs_new_uint8_array(dataPtr: number, len: number): number;
@@ -1574,7 +1580,34 @@ export class QuickJS {
     }
   }
 
-  /** Whether this reactor supports compact continuation checkpoints. */
+  // ---- Compact checkpoints ----
+
+  /**
+   * Prepare a pristine VM for compact checkpoints, before running user code.
+   * Pass the same options in a fresh VM to restore, or snapshot the prepared
+   * VM and call `prepareCheckpoint()` without arguments on each clone.
+   * Dispose the context when finished. The baseline belongs to the VM.
+   */
+  prepareCheckpoint(options?: CheckpointOptions): CheckpointContext {
+    this.assertNotDisposed();
+    const { qjs_get_checkpoint_helper: get, qjs_set_checkpoint_helper: set } = this.exports;
+    if (!get || !set) throw new Error('This QuickJS build does not support prepared checkpoints');
+
+    let helper = new JSValueHandle(this, get());
+    if (helper.isUndefined) {
+      helper.dispose();
+      helper = prepareRealm(this, options);
+      set(helper.ptr);
+    } else if (options !== undefined) {
+      helper.dispose();
+      throw new Error('Checkpoint already prepared; omit options to reuse it');
+    }
+    // The context owns its reference even if created inside withScope().
+    this._activeScope?.delete(helper);
+    return checkpointContext(this, helper);
+  }
+
+  /** Whether this reactor supports the low-level continuation codec. */
   get supportsContinuations(): boolean {
     this.assertNotDisposed();
     return typeof this.exports.qjs_write_continuation === 'function' &&
@@ -1612,11 +1645,17 @@ export class QuickJS {
     const load = this.exports.qjs_load_continuation_code;
     if (!load) throw new Error('This QuickJS build does not support checkpoint code references');
     const codeStr = this.writeString(code);
-    const fnStr = this.writeString(filename);
-    const resultPtr = load(codeStr.ptr, codeStr.len, fnStr.ptr);
-    this.exports.wasm_free(codeStr.ptr);
-    this.exports.wasm_free(fnStr.ptr);
-    this.throwIfException(new JSValueHandle(this, resultPtr)).dispose();
+    try {
+      const fnStr = this.writeString(filename);
+      try {
+        const resultPtr = load(codeStr.ptr, codeStr.len, fnStr.ptr);
+        this.throwIfException(new JSValueHandle(this, resultPtr)).dispose();
+      } finally {
+        this.exports.wasm_free(fnStr.ptr);
+      }
+    } finally {
+      this.exports.wasm_free(codeStr.ptr);
+    }
   }
 
   /** Evaluate the script from `loadContinuationCode()`. */

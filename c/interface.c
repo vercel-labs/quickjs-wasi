@@ -433,6 +433,9 @@ static JSRuntime *qjs_new_runtime(void) {
 /* Keep native accessors in snapshot memory, independent of guest mutations. */
 static JSValue dv_buffer = JS_UNDEFINED, dv_offset = JS_UNDEFINED, dv_length = JS_UNDEFINED;
 static JSValue ta_buffer = JS_UNDEFINED, ta_length = JS_UNDEFINED;
+/* Private to the embedding. A snapshot of a prepared VM carries the
+ * helper and its pristine references along with the compiled script. */
+static JSValue checkpoint_helper = JS_UNDEFINED;
 static JSClassID shared_buffer_class;
 
 static JSValue get_native_getter(JSValue proto, const char *name) {
@@ -494,8 +497,6 @@ static bool capture_binary_intrinsics(void) {
            JS_IsFunction(ctx, dv_length) && JS_IsFunction(ctx, ta_buffer) &&
            JS_IsFunction(ctx, ta_length);
 }
-
-void qjs_destroy(void);
 
 /*
  * Initialize with selective intrinsics. Pass QJS_INTRINSIC_ALL for all
@@ -702,6 +703,8 @@ void qjs_destroy(void) {
         JS_FreeValue(ctx, dv_length);
         JS_FreeValue(ctx, ta_buffer);
         JS_FreeValue(ctx, ta_length);
+        JS_FreeValue(ctx, checkpoint_helper);
+        checkpoint_helper = JS_UNDEFINED;
         dv_buffer = dv_offset = dv_length = ta_buffer = ta_length = JS_UNDEFINED;
         shared_buffer_class = 0;
         /* Run GC to collect any cycles before freeing the context */
@@ -2030,11 +2033,27 @@ __attribute__((export_name("wasm_free")))
 void wasm_free(void *ptr) {
     free(ptr);
 }
+
 /* Checkpoints contain trusted executable bytecode. The caller is responsible
  * for authenticating persisted bytes and selecting the matching engine build. */
+__attribute__((export_name("qjs_get_checkpoint_helper")))
+JSValue *qjs_get_checkpoint_helper(void)
+{
+    return jsvalue_to_heap(JS_DupValue(ctx, checkpoint_helper));
+}
+
+__attribute__((export_name("qjs_set_checkpoint_helper")))
+void qjs_set_checkpoint_helper(JSValue *helper)
+{
+    JS_FreeValue(ctx, checkpoint_helper);
+    checkpoint_helper = JS_DupValue(ctx, *helper);
+}
+
 __attribute__((export_name("qjs_set_continuation_realm_references")))
 JSValue *qjs_set_continuation_realm_references(JSValue *values)
 {
+    if (!JS_IsUndefined(checkpoint_helper))
+        return jsvalue_to_heap(JS_ThrowTypeError(ctx, "checkpoint already prepared"));
     if (JS_SetContinuationRealmReferences(ctx, *values) < 0)
         return jsvalue_to_heap(JS_EXCEPTION);
     return jsvalue_to_heap(JS_UNDEFINED);
@@ -2049,6 +2068,8 @@ JSValue *qjs_get_changed_continuation_realm_references(void)
 __attribute__((export_name("qjs_load_continuation_code")))
 JSValue *qjs_load_continuation_code(const char *code, size_t len, const char *filename)
 {
+    if (!JS_IsUndefined(checkpoint_helper))
+        return jsvalue_to_heap(JS_ThrowTypeError(ctx, "checkpoint already prepared"));
     if (JS_LoadContinuationCode(ctx, code, len, filename) < 0)
         return jsvalue_to_heap(JS_EXCEPTION);
     return jsvalue_to_heap(JS_UNDEFINED);
