@@ -1,19 +1,33 @@
 import type { JSValueHandle, QuickJS } from './index.js';
 
+/** @experimental */
 export interface CheckpointOptions {
   /** Optional classic script to compile once and reference by position. */
   code?: string;
   /** Part of the script's identity. Defaults to `<checkpoint>`. */
   filename?: string;
-  /** Guest array of additional stable objects shared by every copy of this realm. */
+  /** Additional stable references created by the host, in the same order in every VM. */
   references?: JSValueHandle;
 }
 
+/** @experimental Only unsupported guest state is eligible for a heap fallback. */
+export class UnsupportedCheckpointError extends Error {
+  override name = 'UnsupportedCheckpointError';
+}
+
+/** @experimental Keep the heap token and bytes together when persisting this value. */
+export type SavedCheckpoint =
+  | { type: 'compact'; data: Uint8Array }
+  | { type: 'heap'; data: Uint8Array; rootToken: number };
+
+/** @experimental */
 export interface CheckpointContext extends Disposable {
   /** Evaluate the prepared script once, returning its completion value. */
   run(): JSValueHandle;
   /** Save the root, suspended frames, queued jobs and changes to the realm. */
   capture(root: JSValueHandle): Uint8Array;
+  /** Fall back to a full VM image only when the codec cannot represent the graph. */
+  captureOrSnapshot(root: JSValueHandle): SavedCheckpoint;
   /** Restore trusted bytes into a fresh, identically prepared VM instead of calling run(). */
   restore(bytes: Uint8Array): JSValueHandle;
   /** Release this handle. The prepared baseline lives as long as the VM. */
@@ -38,11 +52,26 @@ export function prepareRealm(vm: QuickJS, options: CheckpointOptions = {}): JSVa
 }
 
 /** @internal */
-export function checkpointContext(vm: QuickJS, helper: JSValueHandle): CheckpointContext {
+export function checkpointContext(
+  vm: QuickJS,
+  helper: JSValueHandle,
+  assertHostIdle: () => void,
+): CheckpointContext {
   function call(name: string, ...args: JSValueHandle[]): JSValueHandle {
     if (helper.disposed || !vm._getExports()) throw new Error('Checkpoint context has been disposed');
     using fn = helper.getProp(name);
     return vm.callFunction(fn, helper, ...args);
+  }
+
+  function capture(root: JSValueHandle): Uint8Array {
+    if (helper.disposed) throw new Error('Checkpoint context has been disposed');
+    if (root.vm !== vm || root.disposed) throw new Error('Invalid checkpoint root handle');
+    assertHostIdle();
+    using changed = vm.getChangedContinuationRealmReferences();
+    using lexical = vm.getGlobalLexicalObject();
+    // One graph preserves aliases between the root, globals and lexical bindings.
+    using state = call('capture', root, changed, lexical);
+    return vm.writeContinuation(state);
   }
 
   return {
@@ -50,13 +79,15 @@ export function checkpointContext(vm: QuickJS, helper: JSValueHandle): Checkpoin
       call('start').dispose();
       return vm.runContinuationCode();
     },
-    capture(root) {
-      if (root.vm !== vm || root.disposed) throw new Error('Invalid checkpoint root handle');
-      using changed = vm.getChangedContinuationRealmReferences();
-      using lexical = vm.getGlobalLexicalObject();
-      // One graph preserves aliases between the root, globals and lexical bindings.
-      using state = call('capture', root, changed, lexical);
-      return vm.writeContinuation(state);
+    capture,
+    captureOrSnapshot(root) {
+      try {
+        return { type: 'compact', data: capture(root) };
+      } catch (error) {
+        if (!(error instanceof UnsupportedCheckpointError)) throw error;
+        const rootToken = vm.exportHandle(root);
+        return { type: 'heap', data: vm.snapshotBytes(), rootToken };
+      }
     },
     restore(bytes) {
       call('start').dispose();

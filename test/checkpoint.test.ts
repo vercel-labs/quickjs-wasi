@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { Intrinsics, QuickJS, type JSValueHandle } from '../src/index.ts';
+import {
+  Intrinsics,
+  QuickJS,
+  UnsupportedCheckpointError,
+  type JSValueHandle,
+  type SavedCheckpoint,
+  type Snapshot,
+} from '../src/index.ts';
 import { wasmBytes } from './helpers.ts';
 
 const wasm = new WebAssembly.Module(wasmBytes);
@@ -11,7 +18,7 @@ const extensions = ['url', 'headers', 'encoding'].map(name => ({
 
 // Only the original VM executes the application script. A fresh VM receives
 // the same input through the same guest function after either kind of restore.
-async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint', script: string) {
+async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint' | 'clone', script: string) {
   const filename = 'example.js';
   const code = `
     const gate = Promise.withResolvers();
@@ -19,7 +26,16 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint', scrip
     ${script}
     state
   `;
-  const options = { wasm, extensions };
+  let clock = 1_000_000;
+  const options = {
+    wasm, extensions,
+    wasi: (memory: WebAssembly.Memory) => ({
+      clock_time_get(_id: number, _precision: bigint, ptr: number) {
+        new DataView(memory.buffer).setBigUint64(ptr, BigInt(clock) * 1_000_000n, true);
+        return 0;
+      },
+    }),
+  };
   const calls: unknown[] = [];
   function record(this: JSValueHandle, value: JSValueHandle) {
     calls.push(value.vm.dump(value));
@@ -36,13 +52,17 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint', scrip
 
   let bytes: Uint8Array;
   let token: number;
+  let baseline: Snapshot | undefined;
   {
     using vm = await QuickJS.create(options);
-    using checkpoint = mode === 'checkpoint' ? vm.prepareCheckpoint({ code, filename }) : undefined;
+    using checkpoint = mode === 'checkpoint' || mode === 'clone' ? vm.prepareCheckpoint({ code, filename }) : undefined;
+    if (mode === 'clone') baseline = vm.snapshot();
+    clock += 2_000;
     using callback = vm.newFunction('record', record);
     vm.global.setProp('record', callback);
     using root = checkpoint ? checkpoint.run() : vm.evalCode(code, filename);
     vm.executePendingJobs();
+    clock += 7_000;
     if (mode === 'uninterrupted') return finish(vm, root);
     if (checkpoint) {
       bytes = checkpoint.capture(root);
@@ -57,15 +77,61 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint', scrip
     using root = vm.importHandle(token!);
     return finish(vm, root);
   }
-  using vm = await QuickJS.create(options);
+  using vm = baseline ? await QuickJS.restore(baseline, options) : await QuickJS.create(options);
   vm.registerHostCallback('record', record);
-  using checkpoint = vm.prepareCheckpoint({ code, filename });
+  using checkpoint = vm.prepareCheckpoint(baseline ? undefined : { code, filename });
   using root = checkpoint.restore(bytes);
   return finish(vm, root);
 }
 
 describe('checkpoint parity with uninterrupted execution and full snapshots', () => {
   it.each([
+    {
+      name: 'error settings, closure identity and private fields on shared objects',
+      script: `
+        const value = 'x'.repeat(97);
+        class Marker extends class { constructor(obj) { return obj; } } {
+          #value = value;
+          static read(obj) { return obj.#value; }
+        }
+        new Marker(globalThis);
+        new Marker(Math);
+        Error.stackTraceLimit = 1;
+        const format = () => 'formatted';
+        Error.prepareStackTrace = format;
+        gate.promise.then(() => {
+          state.result = [Error.stackTraceLimit, Error.prepareStackTrace === format,
+            new Error('x').stack, Marker.read(globalThis) === value, Marker.read(Math) === value];
+        });
+      `,
+      expected: { calls: [], result: [1, true, 'formatted', true, true] },
+    },
+    {
+      name: 'time origin and elapsed time after moving to another VM',
+      script: `
+        const start = performance.now();
+        const perf = performance;
+        gate.promise.then(() => {
+          state.result = [perf === performance, performance.timeOrigin, perf.now() - start];
+        });
+      `,
+      expected: { calls: [], result: [true, 1_000_000, 7_000] },
+    },
+    {
+      name: 'a concat iterator closed by abrupt completion with inputs remaining',
+      script: `
+        let calls = 0;
+        const iterator = Iterator.concat({
+          [Symbol.iterator]() {
+            if (!calls++) throw new Error('first');
+            return [42].values();
+          }
+        });
+        try { iterator.next(); } catch (err) { record(err.message); }
+        gate.promise.then(() => { state.result = [iterator.next().done, calls]; });
+      `,
+      expected: { calls: ['first'], result: [true, 1] },
+    },
     {
       name: 'private fields, shared mutable captures and global identity',
       script: `
@@ -174,7 +240,21 @@ describe('checkpoint parity with uninterrupted execution and full snapshots', ()
     expect(original).toEqual(expected);
     expect(await exercise('snapshot', script)).toEqual(original);
     expect(await exercise('checkpoint', script)).toEqual(original);
+    expect(await exercise('clone', script)).toEqual(original);
   });
+});
+
+it('continues the same random stream across both compact restore paths', async () => {
+  const code = `
+    record(Math.random());
+    gate.promise.then(() => { state.result = [Math.random(), Math.random()]; });
+  `;
+  const live = await exercise('uninterrupted', code);
+  expect(live.result).toEqual([expect.any(Number), expect.any(Number)]);
+  expect(live.result).not.toContain(live.calls[0]);
+  for (const mode of ['snapshot', 'checkpoint', 'clone'] as const) {
+    expect(await exercise(mode, code)).toEqual(live);
+  }
 });
 
 it('shares a prepared image across independent runs and multiple checkpoints', async () => {
@@ -229,17 +309,112 @@ it('resolves extra references by identity in a VM with optional intrinsics disab
   let bytes: Uint8Array;
   {
     using vm = await QuickJS.create(options);
-    using references = vm.evalCode('[{ marker: 1 }]');
+    using references = vm.hostToHandle([{ marker: 1 }]);
     using context = vm.prepareCheckpoint({ references });
     using original = references.getProp('0');
     bytes = context.capture(original);
   }
   using vm = await QuickJS.create(options);
-  using references = vm.evalCode('[{ marker: 1 }]');
+  using references = vm.hostToHandle([{ marker: 1 }]);
   using context = vm.prepareCheckpoint({ references });
   using expected = references.getProp('0');
   using restored = context.restore(bytes);
   expect(restored.identity).toBe(expected.identity);
+});
+
+it('rejects late preparation and preserves mutable globals created after preparation', async () => {
+  const setup = `
+    globalThis.cache = new Map();
+    globalThis.inc = (() => { let count = 0; return () => ++count; })();
+  `;
+  using late = await QuickJS.create(wasm);
+  late.evalCode(setup).dispose();
+  expect(() => late.prepareCheckpoint()).toThrow('before running guest code');
+  using copy = await QuickJS.restore(late.snapshot(), wasm);
+  expect(() => copy.prepareCheckpoint()).toThrow('before running guest code');
+
+  const script = `${setup}
+    cache.set('key', 42);
+    record(inc());
+    gate.promise.then(() => { state.result = [inc(), cache.get('key')]; });
+  `;
+  for (const mode of ['uninterrupted', 'snapshot', 'checkpoint', 'clone'] as const) {
+    expect(await exercise(mode, script)).toEqual({ calls: [1], result: [2, 42] });
+  }
+});
+
+it('offers heap fallback for unsupported state, not programmer errors', async () => {
+  let saved: SavedCheckpoint;
+  {
+    using vm = await QuickJS.create(wasm);
+    using checkpoint = vm.prepareCheckpoint();
+    using plain = vm.newObject();
+    expect(checkpoint.captureOrSnapshot(plain).type).toBe('compact');
+    using root = vm.evalCode(`(() => {
+      const bytes = new Uint8Array(new SharedArrayBuffer(8));
+      bytes[0] = 41;
+      return () => ++bytes[0];
+    })()`);
+    expect(() => checkpoint.capture(root)).toThrow(UnsupportedCheckpointError);
+    saved = checkpoint.captureOrSnapshot(root);
+    root.dispose();
+    expect(() => checkpoint.captureOrSnapshot(root)).toThrow('root handle');
+  }
+  if (saved.type !== 'heap') throw new Error('Expected heap fallback');
+  using vm = await QuickJS.restore(QuickJS.deserializeSnapshot(saved.data), wasm);
+  using root = vm.importHandle(saved.rootToken);
+  using result = vm.callFunction(root, vm.undefined);
+  expect(result.toNumber()).toBe(42);
+});
+
+it('never silently shares a host-installed mutable buffer across runs', async () => {
+  using vm = await QuickJS.create(wasm);
+  using buffer = vm.newArrayBuffer(new Uint8Array([0]));
+  vm.global.setProp('shared', buffer);
+  using checkpoint = vm.prepareCheckpoint({ code: 'new Uint8Array(shared)[0] = 42; shared' });
+  using root = checkpoint.run();
+  const saved = checkpoint.captureOrSnapshot(root);
+  if (saved.type !== 'heap') throw new Error('Expected heap fallback');
+  using reader = await QuickJS.restore(QuickJS.deserializeSnapshot(saved.data), wasm);
+  using restored = reader.importHandle(saved.rootToken);
+  expect(restored.toUint8Array()).toEqual(new Uint8Array([42]));
+});
+
+it('refuses to snapshot host-owned promise bridges until they settle', async () => {
+  using vm = await QuickJS.create(wasm);
+  using checkpoint = vm.prepareCheckpoint();
+  const deferred = vm.newPromise();
+  using root = deferred.handle;
+  expect(() => checkpoint.captureOrSnapshot(root)).toThrow('host promise');
+  const observer = vm.resolvePromise(root);
+  deferred.resolve(vm.true);
+  expect(() => checkpoint.captureOrSnapshot(root)).toThrow('host promise');
+  vm.executePendingJobs();
+  const result = await observer;
+  if ('error' in result) throw result.error;
+  result.value.dispose();
+  expect(checkpoint.captureOrSnapshot(root).type).toBe('compact');
+});
+
+it('does not attempt heap fallback from a running host callback', async () => {
+  using vm = await QuickJS.create(wasm);
+  using checkpoint = vm.prepareCheckpoint();
+  using callback = vm.newFunction('capture', () => {
+    checkpoint.captureOrSnapshot(vm.global);
+    return vm.undefined;
+  });
+  vm.global.setProp('capture', callback);
+  expect(() => vm.evalCode('capture()')).toThrow('between guest calls');
+});
+
+it('rejects previous checkpoint formats instead of silently losing context state', async () => {
+  using writer = await QuickJS.create(wasm);
+  using source = writer.prepareCheckpoint();
+  const bytes = source.capture(writer.global);
+  bytes[1] = 1;
+  using reader = await QuickJS.create(wasm);
+  using destination = reader.prepareCheckpoint();
+  expect(() => destination.restore(bytes)).toThrow('invalid continuation');
 });
 
 it('rejects incompatible code, foreign and disposed handles, and stale contexts', async () => {

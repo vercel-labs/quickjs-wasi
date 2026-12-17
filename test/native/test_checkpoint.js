@@ -476,6 +476,27 @@ test("built-in objects and functions", () => ({
     same(s.count(), 2);
 });
 
+test("private stamps and error hooks share the restored graph", () => {
+    const payload = { text: "field".repeat(40) };
+    class Stamp extends class { constructor(target) { return target; } } {
+        #value = payload;
+        #read() { return this.#value; }
+        static read(target) { return target.#read(); }
+    }
+    new Stamp(Math);
+    new Stamp(globalThis);
+    const format = () => payload.text;
+    Error.stackTraceLimit = 1;
+    Error.prepareStackTrace = format;
+    return { Stamp, payload, format };
+}, s => {
+    same(s.Stamp.read(Math), s.payload);
+    same(s.Stamp.read(globalThis), s.payload);
+    same(Error.stackTraceLimit, 1);
+    same(Error.prepareStackTrace, s.format);
+    same(new Error().stack, s.payload.text);
+});
+
 /* suspended code */
 
 test("async functions", () => {

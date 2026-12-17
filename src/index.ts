@@ -17,7 +17,13 @@ import {
   type WasiImports,
 } from './extensions.js';
 import { VERSION } from './version.js';
-import { checkpointContext, prepareRealm, type CheckpointContext, type CheckpointOptions } from './checkpoint.js';
+import {
+  checkpointContext,
+  prepareRealm,
+  UnsupportedCheckpointError,
+  type CheckpointContext,
+  type CheckpointOptions,
+} from './checkpoint.js';
 
 // ---- Public types ----
 
@@ -76,7 +82,7 @@ export interface JSOwnPropertyDescriptor {
 }
 
 export type { WasiOptions };
-export type { CheckpointContext, CheckpointOptions } from './checkpoint.js';
+export { UnsupportedCheckpointError, type CheckpointContext, type CheckpointOptions, type SavedCheckpoint } from './checkpoint.js';
 export type { ExtensionDescriptor, LoadedExtension, DylinkInfo, WasiImports } from './extensions.js';
 
 /**
@@ -435,6 +441,7 @@ interface QuickJSExports {
   // Compact checkpoints (optional for older or custom reactors)
   qjs_get_checkpoint_helper?(): number;
   qjs_set_checkpoint_helper?(helperPtr: number): void;
+  qjs_continuation_unsupported?(): number;
   qjs_get_global_lexical_object?(): number;
   qjs_set_continuation_realm_references?(valuesPtr: number): number;
   qjs_get_changed_continuation_realm_references?(): number;
@@ -604,6 +611,7 @@ export class QuickJS {
   private disposed = false;
   private asyncFailure: { error: unknown } | undefined;
   private hostSettlementDepth = 0;
+  private pendingHostResolvers = 0;
   private promiseWaiters = new Set<(error: unknown) => void>();
 
   /** Registry of host callbacks, keyed by function name */
@@ -1587,13 +1595,14 @@ export class QuickJS {
    * Pass the same options in a fresh VM to restore, or snapshot the prepared
    * VM and call `prepareCheckpoint()` without arguments on each clone.
    * Dispose the context when finished. The baseline belongs to the VM.
+   * @experimental
    */
   prepareCheckpoint(options?: CheckpointOptions): CheckpointContext {
     this.assertNotDisposed();
     const { qjs_get_checkpoint_helper: get, qjs_set_checkpoint_helper: set } = this.exports;
     if (!get || !set) throw new Error('This QuickJS build does not support prepared checkpoints');
 
-    let helper = new JSValueHandle(this, get());
+    let helper = this.throwIfException(new JSValueHandle(this, get()));
     if (helper.isUndefined) {
       helper.dispose();
       helper = prepareRealm(this, options);
@@ -1604,7 +1613,23 @@ export class QuickJS {
     }
     // The context owns its reference even if created inside withScope().
     this._activeScope?.delete(helper);
-    return checkpointContext(this, helper);
+    return checkpointContext(this, helper, () => {
+      // The host's resolver and observer closures are outside both formats.
+      if (this.pendingHostResolvers || this.hostSettlementDepth || this.promiseWaiters.size) {
+        throw new Error('Cannot checkpoint while a host promise is pending');
+      }
+    });
+  }
+
+  private checkpointResult(ptr: number): JSValueHandle {
+    const result = new JSValueHandle(this, ptr);
+    if (this.exports.qjs_is_exception(ptr) && this.exports.qjs_continuation_unsupported?.()) {
+      result.dispose();
+      using exception = this.getException();
+      using message = exception.getProp('message');
+      throw new UnsupportedCheckpointError(message.toString());
+    }
+    return this.throwIfException(result);
   }
 
   /** Whether this reactor supports the low-level continuation codec. */
@@ -1632,7 +1657,7 @@ export class QuickJS {
     this.assertNotDisposed();
     const get = this.exports.qjs_get_changed_continuation_realm_references;
     if (!get) throw new Error('This QuickJS build does not support realm checkpoints');
-    return this.throwIfException(new JSValueHandle(this, get()));
+    return this.checkpointResult(get());
   }
 
   /**
@@ -1690,7 +1715,7 @@ export class QuickJS {
     if (!write) throw new Error('This QuickJS build does not support compact continuations');
     if (root.vm !== this) throw new Error('writeContinuation: handle belongs to a different VM');
     if (root.disposed) throw new Error('writeContinuation: handle has been disposed');
-    using buffer = this.throwIfException(new JSValueHandle(this, write(root.ptr)));
+    using buffer = this.checkpointResult(write(root.ptr));
     return new Uint8Array(buffer.toArrayBuffer());
   }
 
@@ -1999,6 +2024,7 @@ export class QuickJS {
     vm._activeScope?.delete(rejectHandle);
     vm._ownedHandles.add(resolveHandle);
     vm._ownedHandles.add(rejectHandle);
+    vm.pendingHostResolvers++;
 
     let resolved = false;
     const settle = (resolver: JSValueHandle, value: JSValueHandle): void => {
@@ -2015,6 +2041,7 @@ export class QuickJS {
         // fails; the one-shot transition still forbids retrying this pair.
         vm._ownedHandles.delete(resolveHandle);
         vm._ownedHandles.delete(rejectHandle);
+        vm.pendingHostResolvers--;
         resolveHandle.dispose();
         rejectHandle.dispose();
       }

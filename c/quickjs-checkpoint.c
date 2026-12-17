@@ -16,7 +16,8 @@
  * allocates every node and then fills them in, so neither side recurses over
  * the graph. The sections are:
  *
- *   header, atoms, node definitions, shapes, node contents, weak entries
+ *   header, atoms, node definitions, shapes, node contents, weak entries,
+ *   context state
  *
  * What the destination realm already has is not saved: built-in objects,
  * symbols and compiled functions are referred to by their number in the
@@ -28,7 +29,7 @@
  */
 
 #define CK_MAGIC   0x51
-#define CK_VERSION 1
+#define CK_VERSION 2
 
 #define BOOL  bool
 #define TRUE  true
@@ -124,7 +125,15 @@ struct JSCheckpointContext {
     JSRealmBaseline *baseline;
     JSContinuationFunction *functions;
     JSContinuationClass *classes;
+    bool unsupported;
 };
+
+/* Distinguish an unsupported graph from a failed allocation or a bad API
+   call. In particular, a running guest is not a safe heap snapshot point. */
+bool JS_ContinuationUnsupported(JSContext *ctx)
+{
+    return ctx->checkpoint && ctx->checkpoint->unsupported && !ctx->rt->current_stack_frame;
+}
 
 /* Pointer tables */
 
@@ -734,14 +743,31 @@ JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx)
 
     if (!r)
         return JS_EXCEPTION;
+    ctx->checkpoint->unsupported = false;
+    if (ctx->rt->current_stack_frame)
+        return JS_ThrowTypeError(ctx, "capture checkpoints between guest calls");
     ret = JS_NewArray(ctx);
     if (JS_IsException(ret))
         return ret;
     for(i = 0; i < r->objects.count; i++) {
+        /* An embedder can install a mutable object even without evaluating
+           a script. Its internal slots are not property descriptor changes. */
+        JSObject *obj = r->objects.items[i];
+        if (obj->class_id == JS_CLASS_ARRAY_BUFFER ||
+            obj->class_id == JS_CLASS_SHARED_ARRAY_BUFFER ||
+            is_typed_array(obj->class_id) || obj->class_id == JS_CLASS_DATAVIEW ||
+            obj->class_id == JS_CLASS_PROMISE || obj->class_id == JS_CLASS_DATE ||
+            (obj->class_id >= JS_CLASS_MAP && obj->class_id <= JS_CLASS_WEAKSET) ||
+            obj->class_id >= JS_CLASS_INIT_COUNT) {
+            JS_FreeValue(ctx, ret);
+            ctx->checkpoint->unsupported = true;
+            return JS_ThrowTypeError(ctx, "cannot checkpoint a mutable realm reference");
+        }
         if (js_realm_object_is_unchanged(r, i))
             continue;
         if (i >= r->reference_count) {
             JS_FreeValue(ctx, ret);
+            ctx->checkpoint->unsupported = true;
             return JS_ThrowTypeError(ctx, "continuation realm references do not include "
                                      "a built-in object that was modified");
         }
@@ -942,7 +968,7 @@ typedef struct JSCheckpoint {
     int last_node; /* last node referenced in the current section */
 
     /* writing: sections which are not the current one */
-    CKSection shapes_out, weak_out;
+    CKSection shapes_out, weak_out, context_out;
     JSPointerTable weak_objects;
     JSPointerTable weak_done; /* weak entries already written */
 
@@ -963,6 +989,7 @@ static int ck_invalid(JSCheckpoint *s)
 
 static int ck_unsupported(JSCheckpoint *s, const char *what)
 {
+    s->ctx->checkpoint->unsupported = true;
     JS_ThrowTypeError(s->ctx, "cannot save %s in a continuation", what);
     return -1;
 }
@@ -1228,6 +1255,16 @@ static int ck_put_value(JSCheckpoint *s, JSValueConst val)
     default:
         return JS_WriteObjectRec(&s->w, val);
     }
+}
+
+/* Weak entries and context data are discovered early but decoded after all
+   nodes. A shared string defined there could be referenced before its first
+   occurrence. Write those strings inline instead. */
+static int ck_put_late_value(JSCheckpoint *s, JSValueConst value)
+{
+    if (JS_IsString(value))
+        return JS_WriteObjectRec(&s->w, value);
+    return ck_put_value(s, value);
 }
 
 static void *ck_get_item(JSCheckpoint *s, const JSPointerTable *t)
@@ -1914,6 +1951,8 @@ static int ck_iterator_concat(JSCheckpoint *s, JSObject *p)
         return -1;
     if (s->reading)
         it->count = n;
+    /* An abrupt completion closes the iterator even if inputs remain. */
+    CK_FIELD(s, it->done);
     CK(ck_value(s, &it->iter));
     CK(ck_value(s, &it->next));
     return ck_values(s, &it->values[it->index], n);
@@ -2184,6 +2223,7 @@ static int ck_unsupported_object(JSCheckpoint *s, JSObject *p)
     const char *name = NULL;
 
     if (p->class_id == JS_CLASS_C_FUNCTION) {
+        s->ctx->checkpoint->unsupported = true;
         JSValue v = JS_GetProperty(s->ctx, JS_MKPTR(JS_TAG_OBJECT, p), JS_ATOM_name);
         if (!JS_IsException(v))
             name = JS_ToCString(s->ctx, v);
@@ -2617,7 +2657,7 @@ static int ck_put_weak_entry(JSCheckpoint *s, void *entry, JSObject *owner,
     idx = js_pointer_find(&s->nodes, owner);
     ck_swap_section(s, &s->weak_out);
     ret = ck_node_index(s, &idx) || ck_count(s, &finrec_idx, INT32_MAX) ||
-        ck_put_value(s, key) || ck_put_value(s, value);
+        ck_put_value(s, key) || ck_put_late_value(s, value);
     ck_swap_section(s, &s->weak_out);
     return ret ? -1 : 0;
 }
@@ -3305,6 +3345,7 @@ static void ck_end(JSCheckpoint *s)
         dbuf_free(&s->w.dbuf);
         dbuf_free(&s->shapes_out.buf);
         dbuf_free(&s->weak_out.buf);
+        dbuf_free(&s->context_out.buf);
     }
     js_free(ctx, s->infos);
     js_pointer_free(rt, &s->nodes);
@@ -3315,6 +3356,112 @@ static void ck_end(JSCheckpoint *s)
     js_pointer_free(rt, &s->weak_done);
 }
 
+/* A realm reference is normally restored by index. Reflect.ownKeys cannot
+   see private names stamped onto these objects (or the global object).
+   Include their atoms and values in the same graph as the user's closures. */
+static int ck_put_context(JSCheckpoint *s)
+{
+    JSContext *ctx = s->ctx;
+    JSFloat64Union origin = { .d = ctx->time_origin };
+    int64_t end = -1;
+
+    bc_put_u64(&s->w, ctx->random_state);
+    bc_put_u64(&s->w, origin.u64);
+    CK(ck_put_late_value(s, ctx->error_stack_trace_limit));
+    CK(ck_put_late_value(s, ctx->error_prepare_stack));
+
+    for (int i = 0; i <= s->realm->objects.count; i++) {
+        JSObject *p = i ? s->realm->objects.items[i - 1] : JS_VALUE_GET_OBJ(ctx->global_obj);
+        JSShapeProperty *props = get_shape_prop(p->shape);
+        for (int j = 0; j < p->shape->prop_count; j++) {
+            JSAtom atom = props[j].atom;
+            if (atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_PRIVATE)
+                continue;
+            if ((props[j].flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+                return ck_unsupported(s, "an exotic private field");
+            int64_t index = i;
+            CK(ck_int(s, &index));
+            CK(ck_atom(s, &atom));
+            CK(ck_put_late_value(s, p->prop[j].u.value));
+        }
+    }
+    return ck_int(s, &end);
+}
+
+/* performance.timeOrigin is a non-writable, non-configurable data property.
+   Restore its backing value before applying guest changes to the global.
+   A custom performance implementation has its own lifetime and clock. */
+static int ck_restore_time_origin(JSContext *ctx, double origin)
+{
+    JSProperty *pr;
+    JSShapeProperty *prop;
+    JSAtom name = JS_NewAtom(ctx, "performance");
+    if (name == JS_ATOM_NULL)
+        return -1;
+    prop = find_own_property(&pr, JS_VALUE_GET_OBJ(ctx->global_obj), name);
+    JS_FreeAtom(ctx, name);
+    if (prop && (prop->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_IsObject(pr->u.value)) {
+        JSObject *perf = JS_VALUE_GET_OBJ(pr->u.value);
+        name = JS_NewAtom(ctx, "timeOrigin");
+        if (name == JS_ATOM_NULL)
+            return -1;
+        prop = find_own_property(&pr, perf, name);
+        JS_FreeAtom(ctx, name);
+        if (prop && (prop->flags & (JS_PROP_TMASK | JS_PROP_C_W_E)) == JS_PROP_ENUMERABLE &&
+            JS_IsNumber(pr->u.value) && js_same_value(ctx, pr->u.value, js_float64(ctx->time_origin)))
+            set_value(ctx, &pr->u.value, js_float64(origin));
+    }
+    ctx->time_origin = origin;
+    return 0;
+}
+
+static int ck_get_context(JSCheckpoint *s)
+{
+    JSContext *ctx = s->ctx;
+    JSFloat64Union origin;
+    uint64_t random;
+    JSValue value;
+
+    CK(bc_get_u64(&s->r, &random));
+    CK(bc_get_u64(&s->r, &origin.u64));
+    if (!random || !isfinite(origin.d))
+        return ck_invalid(s);
+    CK(ck_value(s, &value));
+    set_value(ctx, &ctx->error_stack_trace_limit, value);
+    CK(ck_value(s, &value));
+    set_value(ctx, &ctx->error_prepare_stack, value);
+    for (;;) {
+        int64_t index;
+        JSAtom atom;
+        CK(ck_int(s, &index));
+        if (index == -1)
+            break;
+        if (index < 0 || index > s->realm->objects.count)
+            return ck_invalid(s);
+        JSObject *p = index ? s->realm->objects.items[index - 1] : JS_VALUE_GET_OBJ(ctx->global_obj);
+        CK(ck_atom(s, &atom));
+        if (atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_PRIVATE) {
+            JS_FreeAtom(ctx, atom);
+            return ck_invalid(s);
+        }
+        JSValue key = JS_AtomToValue(ctx, atom);
+        JS_FreeAtom(ctx, atom);
+        if (ck_value(s, &value)) {
+            JS_FreeValue(ctx, key);
+            return -1;
+        }
+        JSValueConst target = JS_MKPTR(JS_TAG_OBJECT, p);
+        JSProperty *pr;
+        int ret = find_own_property(&pr, p, js_symbol_to_atom(ctx, key))
+            ? JS_SetPrivateField(ctx, target, key, value)
+            : JS_DefinePrivateField(ctx, target, key, value);
+        JS_FreeValue(ctx, key);
+        CK(ret);
+    }
+    ctx->random_state = random;
+    return ck_restore_time_origin(ctx, origin.d);
+}
+
 static int ck_write(JSCheckpoint *s, JSValueConst obj, DynBuf *out)
 {
     BCWriterState *w = &s->w;
@@ -3323,6 +3470,12 @@ static int ck_write(JSCheckpoint *s, JSValueConst obj, DynBuf *out)
 
     CK(ck_put_value(s, obj));
     CK(ck_jobs(s));
+    /* Discover context-only references before numbering nodes, but restore
+       them last, once the graph and native payloads are fully initialized. */
+    ck_swap_section(s, &s->context_out);
+    ret = ck_put_context(s);
+    ck_swap_section(s, &s->context_out);
+    CK(ret);
     i = 0;
     do {
         for(; i < s->nodes.count; i++) {
@@ -3357,8 +3510,10 @@ static int ck_write(JSCheckpoint *s, JSValueConst obj, DynBuf *out)
         dbuf_put(out, s->shapes_out.buf.buf, s->shapes_out.buf.size);
         dbuf_put(out, w->dbuf.buf, w->dbuf.size);
         dbuf_put(out, s->weak_out.buf.buf, s->weak_out.buf.size);
+        dbuf_put(out, s->context_out.buf.buf, s->context_out.buf.size);
         if (dbuf_error(out) || dbuf_error(&defs.buf) || dbuf_error(&w->dbuf) ||
-            dbuf_error(&s->shapes_out.buf) || dbuf_error(&s->weak_out.buf)) {
+            dbuf_error(&s->shapes_out.buf) || dbuf_error(&s->weak_out.buf) ||
+            dbuf_error(&s->context_out.buf)) {
             JS_ThrowOutOfMemory(s->ctx);
             ret = -1;
         }
@@ -3381,6 +3536,7 @@ uint8_t *JS_WriteContinuation(JSContext *ctx, size_t *psize, JSValueConst obj)
     s->realm = js_get_realm_baseline(ctx);
     if (!s->realm)
         return NULL;
+    ctx->checkpoint->unsupported = false;
     s->w.ctx = ctx;
     s->w.allow_bytecode = TRUE;
     s->w.allow_debug = TRUE;
@@ -3390,6 +3546,7 @@ uint8_t *JS_WriteContinuation(JSContext *ctx, size_t *psize, JSValueConst obj)
     js_dbuf_init(ctx, &s->w.dbuf);
     js_dbuf_init(ctx, &s->shapes_out.buf);
     js_dbuf_init(ctx, &s->weak_out.buf);
+    js_dbuf_init(ctx, &s->context_out.buf);
     js_dbuf_init(ctx, &out);
     /* the garbage collector could free the targets of the weak references */
     gc_threshold = rt->malloc_gc_threshold;
@@ -3431,8 +3588,6 @@ static int ck_read(JSCheckpoint *s, JSValue *pobj)
         CK(ck_node_data(s, i));
     s->last_node = 0;
     CK(ck_get_weak_entries(s));
-    if (s->r.ptr != s->r.buf_end)
-        return ck_invalid(s);
     for(i = 0; i < s->nodes.count; i++) {
         if (s->infos[i].kind == CK_NODE_OBJECT + JS_CLASS_ARRAY_BUFFER)
             js_array_buffer_update_typed_arrays(((JSObject *)s->nodes.items[i])->u.array_buffer);
@@ -3459,6 +3614,10 @@ static int ck_read(JSCheckpoint *s, JSValue *pobj)
         if (ck_find_class(s, JS_GetClassID(obj))->read(s->ctx, obj, s->host_states[i + 1]) < 0)
             return -1;
     }
+    s->last_node = 0;
+    CK(ck_get_context(s));
+    if (s->r.ptr != s->r.buf_end)
+        return ck_invalid(s);
     return 0;
 }
 

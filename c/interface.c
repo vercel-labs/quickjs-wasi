@@ -436,6 +436,10 @@ static JSValue ta_buffer = JS_UNDEFINED, ta_length = JS_UNDEFINED;
 /* Private to the embedding. A snapshot of a prepared VM carries the
  * helper and its pristine references along with the compiled script. */
 static JSValue checkpoint_helper = JS_UNDEFINED;
+/* A heap clone must obey the same preparation boundary as its original.
+ * After guest execution, a global may hold e.g. a Map or a closure whose
+ * mutable slots would be mistaken for immutable baseline references. */
+static bool guest_started;
 static JSClassID shared_buffer_class;
 
 static JSValue get_native_getter(JSValue proto, const char *name) {
@@ -705,6 +709,7 @@ void qjs_destroy(void) {
         JS_FreeValue(ctx, ta_length);
         JS_FreeValue(ctx, checkpoint_helper);
         checkpoint_helper = JS_UNDEFINED;
+        guest_started = false;
         dv_buffer = dv_offset = dv_length = ta_buffer = ta_length = JS_UNDEFINED;
         shared_buffer_class = 0;
         /* Run GC to collect any cycles before freeing the context */
@@ -803,6 +808,8 @@ static JSValue eval_module_to_namespace(JSValue func_obj)
 
 __attribute__((export_name("qjs_eval")))
 JSValue *qjs_eval(const char *code, size_t len, const char *filename, int eval_flags) {
+    if (!(eval_flags & JS_EVAL_FLAG_COMPILE_ONLY))
+        guest_started = true;
     /* For module evaluation (without COMPILE_ONLY), compile first so we
        can access the JSModuleDef, then evaluate and return a promise that
        resolves to the module namespace (the module's exports) rather than
@@ -874,6 +881,7 @@ uint8_t *qjs_compile(const char *code, size_t code_len, const char *filename,
  */
 __attribute__((export_name("qjs_eval_bytecode")))
 JSValue *qjs_eval_bytecode(const uint8_t *buf, size_t buf_len) {
+    guest_started = true;
     JSValue obj = JS_ReadObject(ctx, buf, buf_len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj)) {
         return jsvalue_to_heap(obj);
@@ -1303,6 +1311,7 @@ int qjs_set_prop_uint32(JSValue *obj, unsigned int idx, JSValue *val) {
  */
 __attribute__((export_name("qjs_call_constructor")))
 JSValue *qjs_call_constructor(JSValue *func, int argc, JSValue **argv) {
+    guest_started = true;
     /* Convert pointer-to-pointer argv to array of JSValues */
     JSValue *args = NULL;
     if (argc > 0) {
@@ -1318,6 +1327,7 @@ JSValue *qjs_call_constructor(JSValue *func, int argc, JSValue **argv) {
 
 __attribute__((export_name("qjs_call")))
 JSValue *qjs_call(JSValue *func, JSValue *this_val, int argc, JSValue **argv) {
+    guest_started = true;
     /* Convert pointer-to-pointer argv to array of JSValues */
     JSValue *args = NULL;
     if (argc > 0) {
@@ -2039,7 +2049,15 @@ void wasm_free(void *ptr) {
 __attribute__((export_name("qjs_get_checkpoint_helper")))
 JSValue *qjs_get_checkpoint_helper(void)
 {
+    if (guest_started && JS_IsUndefined(checkpoint_helper))
+        return jsvalue_to_heap(JS_ThrowTypeError(ctx, "prepare checkpoints before running guest code"));
     return jsvalue_to_heap(JS_DupValue(ctx, checkpoint_helper));
+}
+
+__attribute__((export_name("qjs_continuation_unsupported")))
+int qjs_continuation_unsupported(void)
+{
+    return JS_ContinuationUnsupported(ctx);
 }
 
 __attribute__((export_name("qjs_set_checkpoint_helper")))
@@ -2078,6 +2096,7 @@ JSValue *qjs_load_continuation_code(const char *code, size_t len, const char *fi
 __attribute__((export_name("qjs_run_continuation_code")))
 JSValue *qjs_run_continuation_code(void)
 {
+    guest_started = true;
     return jsvalue_to_heap(JS_RunContinuationCode(ctx));
 }
 
@@ -2110,6 +2129,7 @@ JSValue *qjs_write_continuation(JSValue *root)
 __attribute__((export_name("qjs_read_continuation")))
 JSValue *qjs_read_continuation(JSValue *buffer)
 {
+    guest_started = true;
     size_t size;
     uint8_t *bytes = JS_GetArrayBuffer(ctx, &size, *buffer);
     if (!bytes)
