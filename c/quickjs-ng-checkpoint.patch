@@ -78,7 +78,7 @@
  #undef realloc
 --- a/quickjs.h
 +++ b/quickjs.h
-@@ -1506,6 +1506,27 @@
+@@ -1506,6 +1506,26 @@
  
  /* Integration point for quickjs-libc.c, not for public use. */
  JS_EXTERN uintptr_t js_std_cmd(int cmd, ...);
@@ -88,7 +88,6 @@
 +   runtime. */
 +JS_EXTERN int JS_SetContinuationRealmReferences(JSContext *ctx, JSValueConst values);
 +JS_EXTERN JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx);
-+JS_EXTERN bool JS_ContinuationUnsupported(JSContext *ctx);
 +JS_EXTERN uint8_t *JS_WriteContinuation(JSContext *ctx, size_t *psize, JSValueConst obj);
 +JS_EXTERN JSValue JS_ReadContinuation(JSContext *ctx, const uint8_t *buf, size_t buf_len);
 +JS_EXTERN int JS_LoadContinuationCode(JSContext *ctx, const char *input, size_t input_len,

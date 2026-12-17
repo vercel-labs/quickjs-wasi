@@ -756,6 +756,26 @@ test("explicit resource management", () => {
     same(s.log.indexOf("await using") < s.log.indexOf("using"), true);
 });
 
+test("shared buffer aliases and overlapping views", () => {
+    const buffer = new SharedArrayBuffer(12);
+    const words = new Int32Array(buffer, 4, 2);
+    const bytes = new Uint8Array(buffer);
+    const view = new DataView(buffer, 4, 4);
+    words[0] = 41;
+    return { buffer, words, bytes, view, empty: new SharedArrayBuffer(0) };
+}, s => {
+    same(s.buffer instanceof SharedArrayBuffer, true);
+    same(s.empty.byteLength, 0);
+    same(s.buffer, s.words.buffer);
+    same(s.buffer, s.view.buffer);
+    same(s.buffer, s.bytes.buffer);
+    same(s.words.byteOffset, 4);
+    same(s.words[0], 41);
+    s.view.setUint8(2, 42);
+    same(s.bytes[6], 42);
+    throws(() => ArrayBuffer.prototype.transfer.call(s.buffer), TypeError);
+});
+
 /* what cannot be saved */
 
 test("running functions", () => ({ tryWrite: 1 }), async () => {
@@ -777,7 +797,5 @@ test("running functions", () => ({ tryWrite: 1 }), async () => {
     [3, 1, 2].sort((a, b) => { same(tryWrite({ a, b }), undefined); return a - b; });
 });
 
-testError("shared buffers", () => new SharedArrayBuffer(8), "cannot save SharedArrayBuffer");
-testError("shared buffers behind a typed array", () => new Uint8Array(new SharedArrayBuffer(8)), "cannot save SharedArrayBuffer");
 testError("unregistered host functions", () => [newUnsavedFunction()], "native function which is not registered");
 testError("unfinished built-in state", () => new Proxy({}, { get: newUnsavedFunction() }), "native function which is not registered");

@@ -3,9 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   Intrinsics,
   QuickJS,
-  UnsupportedCheckpointError,
   type JSValueHandle,
-  type SavedCheckpoint,
   type Snapshot,
 } from '../src/index.ts';
 import { wasmBytes } from './helpers.ts';
@@ -86,6 +84,22 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint' | 'clo
 
 describe('checkpoint parity with uninterrupted execution and full snapshots', () => {
   it.each([
+    {
+      name: 'SharedArrayBuffer keeps its brand and overlapping views across an await',
+      script: `
+        (async () => {
+          const buffer = new SharedArrayBuffer(16);
+          const bytes = new Uint8Array(buffer, 2, 8);
+          const view = new DataView(buffer, 4, 4);
+          bytes[2] = 40;
+          const n = await gate.promise;
+          view.setUint8(0, view.getUint8(0) + n);
+          state.result = [buffer instanceof SharedArrayBuffer, buffer === bytes.buffer,
+            buffer === view.buffer, bytes.byteOffset, view.byteOffset, bytes[2]];
+        })();
+      `,
+      expected: { calls: [], result: [true, true, true, 2, 4, 42] },
+    },
     {
       name: 'error settings, closure identity and private fields on shared objects',
       script: `
@@ -343,41 +357,66 @@ it('rejects late preparation and preserves mutable globals created after prepara
   }
 });
 
-it('offers heap fallback for unsupported state, not programmer errors', async () => {
-  let saved: SavedCheckpoint;
-  {
+it('copies a shared backing store once per VM, including when only a view is reachable', async () => {
+  using source = await QuickJS.create(wasm);
+  using checkpoint = source.prepareCheckpoint();
+  using root = source.evalCode('new Uint8Array(new SharedArrayBuffer(8)).fill(41)');
+  const bytes = checkpoint.capture(root);
+  for (let i = 0; i < 2; i++) {
     using vm = await QuickJS.create(wasm);
-    using checkpoint = vm.prepareCheckpoint();
-    using plain = vm.newObject();
-    expect(checkpoint.captureOrSnapshot(plain).type).toBe('compact');
-    using root = vm.evalCode(`(() => {
-      const bytes = new Uint8Array(new SharedArrayBuffer(8));
-      bytes[0] = 41;
-      return () => ++bytes[0];
-    })()`);
-    expect(() => checkpoint.capture(root)).toThrow(UnsupportedCheckpointError);
-    saved = checkpoint.captureOrSnapshot(root);
-    root.dispose();
-    expect(() => checkpoint.captureOrSnapshot(root)).toThrow('root handle');
+    using reader = vm.prepareCheckpoint();
+    using view = reader.restore(bytes);
+    vm.global.setProp('view', view);
+    using result = vm.evalCode('view.buffer instanceof SharedArrayBuffer && ++view[0]');
+    expect(result.toNumber()).toBe(42);
   }
-  if (saved.type !== 'heap') throw new Error('Expected heap fallback');
-  using vm = await QuickJS.restore(QuickJS.deserializeSnapshot(saved.data), wasm);
-  using root = vm.importHandle(saved.rootToken);
-  using result = vm.callFunction(root, vm.undefined);
-  expect(result.toNumber()).toBe(42);
+  expect(root.toUint8Array()[0]).toBe(41);
 });
 
-it('never silently shares a host-installed mutable buffer across runs', async () => {
+it('restores a preinstalled buffer in place and reconnects guest views', async () => {
   using vm = await QuickJS.create(wasm);
-  using buffer = vm.newArrayBuffer(new Uint8Array([0]));
-  vm.global.setProp('shared', buffer);
-  using checkpoint = vm.prepareCheckpoint({ code: 'new Uint8Array(shared)[0] = 42; shared' });
+  using buffer = vm.newArrayBuffer(new Uint8Array([0, 0]));
+  vm.global.setProp('input', buffer);
+  const code = `const view = new Uint8Array(input); view[1] = 42; ({ view, input })`;
+  using checkpoint = vm.prepareCheckpoint({ code });
   using root = checkpoint.run();
-  const saved = checkpoint.captureOrSnapshot(root);
-  if (saved.type !== 'heap') throw new Error('Expected heap fallback');
-  using reader = await QuickJS.restore(QuickJS.deserializeSnapshot(saved.data), wasm);
-  using restored = reader.importHandle(saved.rootToken);
-  expect(restored.toUint8Array()).toEqual(new Uint8Array([42]));
+  const bytes = checkpoint.capture(root);
+  using reader = await QuickJS.create(wasm);
+  using original = reader.newArrayBuffer(new Uint8Array([0, 0]));
+  reader.global.setProp('input', original);
+  using dest = reader.prepareCheckpoint({ code });
+  using restored = dest.restore(bytes);
+  using input = restored.getProp('input');
+  using view = restored.getProp('view');
+  expect(input.identity).toBe(original.identity);
+  expect(view.toUint8Array()).toEqual(new Uint8Array([0, 42]));
+  using value = reader.newNumber(99);
+  view.setProp('1', value);
+  expect(original.toUint8Array()).toEqual(new Uint8Array([0, 99]));
+});
+
+it('tracks the backing buffer of a preinstalled view across multiple restores', async () => {
+  using vm = await QuickJS.create(wasm);
+  using input = vm.newUint8Array(new Uint8Array([1, 2, 3]));
+  vm.global.setProp('input', input);
+  using checkpoint = vm.prepareCheckpoint({
+    code: `input[1] = 42; input.buffer.owner = input; new DataView(input.buffer, 1)`,
+  });
+  const image = vm.snapshot();
+  using root = checkpoint.run();
+  let bytes = checkpoint.capture(root);
+  for (let n = 42; n <= 43; n++) {
+    using clone = await QuickJS.restore(image, wasm);
+    using reader = clone.prepareCheckpoint();
+    using view = reader.restore(bytes);
+    using buffer = view.getProp('buffer');
+    using owner = buffer.getProp('owner');
+    using installed = clone.global.getProp('input');
+    expect(owner.identity).toBe(installed.identity);
+    expect(view.toUint8Array()[0]).toBe(n);
+    clone.evalCode('input[1]++').dispose();
+    bytes = reader.capture(view);
+  }
 });
 
 it('refuses to snapshot host-owned promise bridges until they settle', async () => {
@@ -385,22 +424,22 @@ it('refuses to snapshot host-owned promise bridges until they settle', async () 
   using checkpoint = vm.prepareCheckpoint();
   const deferred = vm.newPromise();
   using root = deferred.handle;
-  expect(() => checkpoint.captureOrSnapshot(root)).toThrow('host promise');
+  expect(() => checkpoint.capture(root)).toThrow('host promise');
   const observer = vm.resolvePromise(root);
   deferred.resolve(vm.true);
-  expect(() => checkpoint.captureOrSnapshot(root)).toThrow('host promise');
+  expect(() => checkpoint.capture(root)).toThrow('host promise');
   vm.executePendingJobs();
   const result = await observer;
   if ('error' in result) throw result.error;
   result.value.dispose();
-  expect(checkpoint.captureOrSnapshot(root).type).toBe('compact');
+  expect(checkpoint.capture(root)).toBeInstanceOf(Uint8Array);
 });
 
-it('does not attempt heap fallback from a running host callback', async () => {
+it('requires the running host callback to return before capturing', async () => {
   using vm = await QuickJS.create(wasm);
   using checkpoint = vm.prepareCheckpoint();
   using callback = vm.newFunction('capture', () => {
-    checkpoint.captureOrSnapshot(vm.global);
+    checkpoint.capture(vm.global);
     return vm.undefined;
   });
   vm.global.setProp('capture', callback);
@@ -411,9 +450,9 @@ it('rejects previous checkpoint formats instead of silently losing context state
   using writer = await QuickJS.create(wasm);
   using source = writer.prepareCheckpoint();
   const bytes = source.capture(writer.global);
-  bytes[1] = 1;
   using reader = await QuickJS.create(wasm);
   using destination = reader.prepareCheckpoint();
+  bytes[1] = 2;
   expect(() => destination.restore(bytes)).toThrow('invalid continuation');
 });
 

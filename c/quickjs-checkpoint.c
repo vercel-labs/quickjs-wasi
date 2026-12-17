@@ -29,7 +29,7 @@
  */
 
 #define CK_MAGIC   0x51
-#define CK_VERSION 2
+#define CK_VERSION 3
 
 #define BOOL  bool
 #define TRUE  true
@@ -125,15 +125,7 @@ struct JSCheckpointContext {
     JSRealmBaseline *baseline;
     JSContinuationFunction *functions;
     JSContinuationClass *classes;
-    bool unsupported;
 };
-
-/* Distinguish an unsupported graph from a failed allocation or a bad API
-   call. In particular, a running guest is not a safe heap snapshot point. */
-bool JS_ContinuationUnsupported(JSContext *ctx)
-{
-    return ctx->checkpoint && ctx->checkpoint->unsupported && !ctx->rt->current_stack_frame;
-}
 
 /* Pointer tables */
 
@@ -388,6 +380,11 @@ static int js_realm_add_properties(JSContext *ctx, JSRealmBaseline *r,
     int i, ret;
 
     if (js_realm_add_value(ctx, r, queue, owned, js_object_or_undefined(p->shape->proto)))
+        return -1;
+    /* A view's buffer is an internal slot, not an own property. Give it one
+       realm index even when several preinstalled views share it. */
+    if ((is_typed_array(p->class_id) || p->class_id == JS_CLASS_DATAVIEW) &&
+        js_realm_add_value(ctx, r, queue, owned, JS_MKPTR(JS_TAG_OBJECT, p->u.typed_array->buffer)))
         return -1;
     if (p->class_id == JS_CLASS_ARRAY && p->fast_array) {
         for(i = 0; i < p->u.array.count; i++) {
@@ -743,7 +740,6 @@ JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx)
 
     if (!r)
         return JS_EXCEPTION;
-    ctx->checkpoint->unsupported = false;
     if (ctx->rt->current_stack_frame)
         return JS_ThrowTypeError(ctx, "capture checkpoints between guest calls");
     ret = JS_NewArray(ctx);
@@ -753,21 +749,16 @@ JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx)
         /* An embedder can install a mutable object even without evaluating
            a script. Its internal slots are not property descriptor changes. */
         JSObject *obj = r->objects.items[i];
-        if (obj->class_id == JS_CLASS_ARRAY_BUFFER ||
-            obj->class_id == JS_CLASS_SHARED_ARRAY_BUFFER ||
-            is_typed_array(obj->class_id) || obj->class_id == JS_CLASS_DATAVIEW ||
-            obj->class_id == JS_CLASS_PROMISE || obj->class_id == JS_CLASS_DATE ||
+        if (obj->class_id == JS_CLASS_PROMISE || obj->class_id == JS_CLASS_DATE ||
             (obj->class_id >= JS_CLASS_MAP && obj->class_id <= JS_CLASS_WEAKSET) ||
             obj->class_id >= JS_CLASS_INIT_COUNT) {
             JS_FreeValue(ctx, ret);
-            ctx->checkpoint->unsupported = true;
             return JS_ThrowTypeError(ctx, "cannot checkpoint a mutable realm reference");
         }
         if (js_realm_object_is_unchanged(r, i))
             continue;
         if (i >= r->reference_count) {
             JS_FreeValue(ctx, ret);
-            ctx->checkpoint->unsupported = true;
             return JS_ThrowTypeError(ctx, "continuation realm references do not include "
                                      "a built-in object that was modified");
         }
@@ -989,7 +980,6 @@ static int ck_invalid(JSCheckpoint *s)
 
 static int ck_unsupported(JSCheckpoint *s, const char *what)
 {
-    s->ctx->checkpoint->unsupported = true;
     JS_ThrowTypeError(s->ctx, "cannot save %s in a continuation", what);
     return -1;
 }
@@ -1809,22 +1799,48 @@ static int ck_for_in_iterator(JSCheckpoint *s, JSObject *p)
     return 0;
 }
 
+static bool ck_buffer_class(JSClassID id)
+{
+    return id == JS_CLASS_ARRAY_BUFFER || id == JS_CLASS_SHARED_ARRAY_BUFFER;
+}
+
+/* Both kinds of buffer live inside the WASI instance. Preserve the shared
+   brand and aliasing within that instance, never a pointer into another VM. */
 static int ck_array_buffer(JSCheckpoint *s, JSObject *p)
 {
     JSArrayBuffer *abuf = p->u.array_buffer;
+    JSRuntime *rt = s->ctx->rt;
     int len = abuf->byte_length;
 
+    if (abuf->shared && (rt->sab_funcs.sab_alloc || rt->sab_funcs.sab_free ||
+                         rt->sab_funcs.sab_dup || (abuf->data && abuf->realloc_func != js_array_buffer_realloc)))
+        return ck_unsupported(s, "an externally shared backing store");
     CK(ck_length(s, &len));
     CK_FIELD(s, abuf->max_byte_length);
     CK_FIELD(s, abuf->immutable);
     CK_FIELD(s, abuf->detached);
-    if (s->reading && !abuf->detached) {
-        abuf->data = js_mallocz(s->ctx, max_int(len, 1));
-        if (!abuf->data)
-            return -1;
-        abuf->byte_length = len;
+    if (!s->reading)
+        return ck_bytes(s, abuf->data, len);
+    if ((abuf->detached && len) || (abuf->shared && (abuf->detached ||
+        abuf->max_byte_length > len)))
+        return ck_invalid(s);
+
+    /* A prepared buffer may already have live host handles and guest views.
+       Replace its storage, not the JSObject or its list of views. */
+    uint8_t *data = abuf->detached ? NULL : js_malloc(s->ctx, max_int(len, 1));
+    if (!abuf->detached && !data)
+        return -1;
+    if (len && ck_bytes(s, data, len)) {
+        js_free(s->ctx, data);
+        return -1;
     }
-    return ck_bytes(s, abuf->data, abuf->byte_length);
+    if (abuf->data && abuf->realloc_func)
+        abuf->realloc_func(rt, abuf->opaque, abuf->data, 0);
+    abuf->data = data;
+    abuf->byte_length = len;
+    abuf->opaque = NULL;
+    abuf->realloc_func = data ? js_array_buffer_realloc : NULL;
+    return 0;
 }
 
 static int ck_typed_array(JSCheckpoint *s, JSObject *p)
@@ -1832,9 +1848,12 @@ static int ck_typed_array(JSCheckpoint *s, JSObject *p)
     JSTypedArray *ta = s->reading ? NULL : p->u.typed_array;
     JSValue buffer = ta ? JS_MKPTR(JS_TAG_OBJECT, ta->buffer) : JS_UNDEFINED;
 
-    /* SharedArrayBuffer is rejected when its object is saved */
-    CK(ck_object_of_class(s, &buffer, JS_CLASS_ARRAY_BUFFER, FALSE));
+    CK(ck_value(s, &buffer));
     if (s->reading) {
+        if (!ck_buffer_class(JS_GetClassID(buffer))) {
+            JS_FreeValue(s->ctx, buffer);
+            return ck_invalid(s);
+        }
         ta = js_mallocz(s->ctx, sizeof(*ta));
         if (!ta) {
             JS_FreeValue(s->ctx, buffer);
@@ -2223,7 +2242,6 @@ static int ck_unsupported_object(JSCheckpoint *s, JSObject *p)
     const char *name = NULL;
 
     if (p->class_id == JS_CLASS_C_FUNCTION) {
-        s->ctx->checkpoint->unsupported = true;
         JSValue v = JS_GetProperty(s->ctx, JS_MKPTR(JS_TAG_OBJECT, p), JS_ATOM_name);
         if (!JS_IsException(v))
             name = JS_ToCString(s->ctx, v);
@@ -2285,6 +2303,7 @@ static int ck_object_data(JSCheckpoint *s, JSObject *p)
         CK(ck_string(s, &p->u.regexp.pattern));
         return ck_string(s, &p->u.regexp.bytecode);
     case JS_CLASS_ARRAY_BUFFER:
+    case JS_CLASS_SHARED_ARRAY_BUFFER:
         return ck_array_buffer(s, p);
     case JS_CLASS_UINT8C_ARRAY ... JS_CLASS_DATAVIEW:
         return ck_typed_array(s, p);
@@ -3021,12 +3040,12 @@ static JSObject *ck_new_object(JSCheckpoint *s, JSShape *empty_shape, JSClassID 
     if (js_class_has_bytecode(class_id))
         memset(&p->u.func, 0, sizeof(p->u.func));
     /* other objects are linked to these ones */
-    if (class_id == JS_CLASS_ARRAY_BUFFER) {
+    if (ck_buffer_class(class_id)) {
         JSArrayBuffer *abuf = ck_payload(s, p, sizeof(*abuf));
         if (!abuf)
             goto fail;
         init_list_head(&abuf->array_list);
-        abuf->realloc_func = js_array_buffer_realloc;
+        abuf->shared = class_id == JS_CLASS_SHARED_ARRAY_BUFFER;
     } else if (class_id >= JS_CLASS_MAP && class_id <= JS_CLASS_WEAKSET) {
         /* same as js_map_constructor() */
         JSMapState *map = ck_payload(s, p, sizeof(*map));
@@ -3356,6 +3375,21 @@ static void ck_end(JSCheckpoint *s)
     js_pointer_free(rt, &s->weak_done);
 }
 
+/* Realm references keep their identity, but not their initial bytes. Both
+   sides have the same ordered table, so each backing store occurs once. */
+static int ck_realm_buffers(JSCheckpoint *s)
+{
+    for (int i = 0; i < s->realm->objects.count; i++) {
+        JSObject *p = s->realm->objects.items[i];
+        if (!ck_buffer_class(p->class_id))
+            continue;
+        CK(ck_array_buffer(s, p));
+        if (s->reading)
+            js_array_buffer_update_typed_arrays(p->u.array_buffer);
+    }
+    return 0;
+}
+
 /* A realm reference is normally restored by index. Reflect.ownKeys cannot
    see private names stamped onto these objects (or the global object).
    Include their atoms and values in the same graph as the user's closures. */
@@ -3367,6 +3401,7 @@ static int ck_put_context(JSCheckpoint *s)
 
     bc_put_u64(&s->w, ctx->random_state);
     bc_put_u64(&s->w, origin.u64);
+    CK(ck_realm_buffers(s));
     CK(ck_put_late_value(s, ctx->error_stack_trace_limit));
     CK(ck_put_late_value(s, ctx->error_prepare_stack));
 
@@ -3426,6 +3461,7 @@ static int ck_get_context(JSCheckpoint *s)
     CK(bc_get_u64(&s->r, &origin.u64));
     if (!random || !isfinite(origin.d))
         return ck_invalid(s);
+    CK(ck_realm_buffers(s));
     CK(ck_value(s, &value));
     set_value(ctx, &ctx->error_stack_trace_limit, value);
     CK(ck_value(s, &value));
@@ -3536,7 +3572,6 @@ uint8_t *JS_WriteContinuation(JSContext *ctx, size_t *psize, JSValueConst obj)
     s->realm = js_get_realm_baseline(ctx);
     if (!s->realm)
         return NULL;
-    ctx->checkpoint->unsupported = false;
     s->w.ctx = ctx;
     s->w.allow_bytecode = TRUE;
     s->w.allow_debug = TRUE;
@@ -3589,7 +3624,8 @@ static int ck_read(JSCheckpoint *s, JSValue *pobj)
     s->last_node = 0;
     CK(ck_get_weak_entries(s));
     for(i = 0; i < s->nodes.count; i++) {
-        if (s->infos[i].kind == CK_NODE_OBJECT + JS_CLASS_ARRAY_BUFFER)
+        if (s->infos[i].kind == CK_NODE_OBJECT + JS_CLASS_ARRAY_BUFFER ||
+            s->infos[i].kind == CK_NODE_OBJECT + JS_CLASS_SHARED_ARRAY_BUFFER)
             js_array_buffer_update_typed_arrays(((JSObject *)s->nodes.items[i])->u.array_buffer);
     }
     for(i = 0; i < s->map_iter_count; i++) {

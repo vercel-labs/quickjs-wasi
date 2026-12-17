@@ -53,7 +53,7 @@ save         byte_length: int
 save         max_byte_length: int
 save         detached: uint8_t
 save         immutable: uint8_t
-unsupported  shared: uint8_t
+rebuild      shared: uint8_t
 save         data: uint8_t *
 rebuild      array_list: struct list_head
 rebuild      opaque: void *

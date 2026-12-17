@@ -20,7 +20,6 @@ import { VERSION } from './version.js';
 import {
   checkpointContext,
   prepareRealm,
-  UnsupportedCheckpointError,
   type CheckpointContext,
   type CheckpointOptions,
 } from './checkpoint.js';
@@ -82,7 +81,7 @@ export interface JSOwnPropertyDescriptor {
 }
 
 export type { WasiOptions };
-export { UnsupportedCheckpointError, type CheckpointContext, type CheckpointOptions, type SavedCheckpoint } from './checkpoint.js';
+export type { CheckpointContext, CheckpointOptions } from './checkpoint.js';
 export type { ExtensionDescriptor, LoadedExtension, DylinkInfo, WasiImports } from './extensions.js';
 
 /**
@@ -441,7 +440,6 @@ interface QuickJSExports {
   // Compact checkpoints (optional for older or custom reactors)
   qjs_get_checkpoint_helper?(): number;
   qjs_set_checkpoint_helper?(helperPtr: number): void;
-  qjs_continuation_unsupported?(): number;
   qjs_get_global_lexical_object?(): number;
   qjs_set_continuation_realm_references?(valuesPtr: number): number;
   qjs_get_changed_continuation_realm_references?(): number;
@@ -1614,22 +1612,11 @@ export class QuickJS {
     // The context owns its reference even if created inside withScope().
     this._activeScope?.delete(helper);
     return checkpointContext(this, helper, () => {
-      // The host's resolver and observer closures are outside both formats.
+      // Resolver and observer closures belong to the host.
       if (this.pendingHostResolvers || this.hostSettlementDepth || this.promiseWaiters.size) {
         throw new Error('Cannot checkpoint while a host promise is pending');
       }
     });
-  }
-
-  private checkpointResult(ptr: number): JSValueHandle {
-    const result = new JSValueHandle(this, ptr);
-    if (this.exports.qjs_is_exception(ptr) && this.exports.qjs_continuation_unsupported?.()) {
-      result.dispose();
-      using exception = this.getException();
-      using message = exception.getProp('message');
-      throw new UnsupportedCheckpointError(message.toString());
-    }
-    return this.throwIfException(result);
   }
 
   /** Whether this reactor supports the low-level continuation codec. */
@@ -1657,7 +1644,7 @@ export class QuickJS {
     this.assertNotDisposed();
     const get = this.exports.qjs_get_changed_continuation_realm_references;
     if (!get) throw new Error('This QuickJS build does not support realm checkpoints');
-    return this.checkpointResult(get());
+    return this.throwIfException(new JSValueHandle(this, get()));
   }
 
   /**
@@ -1715,7 +1702,7 @@ export class QuickJS {
     if (!write) throw new Error('This QuickJS build does not support compact continuations');
     if (root.vm !== this) throw new Error('writeContinuation: handle belongs to a different VM');
     if (root.disposed) throw new Error('writeContinuation: handle has been disposed');
-    using buffer = this.checkpointResult(write(root.ptr));
+    using buffer = this.throwIfException(new JSValueHandle(this, write(root.ptr)));
     return new Uint8Array(buffer.toArrayBuffer());
   }
 

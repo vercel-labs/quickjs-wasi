@@ -2054,12 +2054,6 @@ JSValue *qjs_get_checkpoint_helper(void)
     return jsvalue_to_heap(JS_DupValue(ctx, checkpoint_helper));
 }
 
-__attribute__((export_name("qjs_continuation_unsupported")))
-int qjs_continuation_unsupported(void)
-{
-    return JS_ContinuationUnsupported(ctx);
-}
-
 __attribute__((export_name("qjs_set_checkpoint_helper")))
 void qjs_set_checkpoint_helper(JSValue *helper)
 {

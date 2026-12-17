@@ -14,6 +14,7 @@ const suites = [
   'ArrayIteratorPrototype', 'MapIteratorPrototype', 'SetIteratorPrototype',
   'StringIteratorPrototype', 'GeneratorPrototype', 'Iterator/prototype',
   'Array/prototype/entries', 'Array/prototype/values', 'ArrayBuffer/prototype/resize',
+  'SharedArrayBuffer/prototype/byteLength', 'SharedArrayBuffer/prototype/slice',
   'Map/prototype', 'Set/prototype', 'WeakMap/prototype', 'WeakSet/prototype',
   'RegExp/prototype/exec', 'Symbol', 'Proxy/revocable', 'Object/freeze',
 ];
@@ -23,7 +24,7 @@ function suspend(file, source) {
   // Only self-contained synchronous, positive, classic-script tests that
   // can run with function-local bindings and the standard assertion harness.
   if (!header || /^(negative|flags|includes):/m.test(header) ||
-      /\$262|\$DONE|\b(?:SharedArrayBuffer|eval|arguments)\b/.test(source)) return;
+      /\$262|\$DONE|\b(?:eval|arguments)\b/.test(source)) return;
   const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const points = [];
   let initialized = false;

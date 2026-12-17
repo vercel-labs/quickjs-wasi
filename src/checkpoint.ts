@@ -10,24 +10,12 @@ export interface CheckpointOptions {
   references?: JSValueHandle;
 }
 
-/** @experimental Only unsupported guest state is eligible for a heap fallback. */
-export class UnsupportedCheckpointError extends Error {
-  override name = 'UnsupportedCheckpointError';
-}
-
-/** @experimental Keep the heap token and bytes together when persisting this value. */
-export type SavedCheckpoint =
-  | { type: 'compact'; data: Uint8Array }
-  | { type: 'heap'; data: Uint8Array; rootToken: number };
-
 /** @experimental */
 export interface CheckpointContext extends Disposable {
   /** Evaluate the prepared script once, returning its completion value. */
   run(): JSValueHandle;
   /** Save the root, suspended frames, queued jobs and changes to the realm. */
   capture(root: JSValueHandle): Uint8Array;
-  /** Fall back to a full VM image only when the codec cannot represent the graph. */
-  captureOrSnapshot(root: JSValueHandle): SavedCheckpoint;
   /** Restore trusted bytes into a fresh, identically prepared VM instead of calling run(). */
   restore(bytes: Uint8Array): JSValueHandle;
   /** Release this handle. The prepared baseline lives as long as the VM. */
@@ -63,31 +51,20 @@ export function checkpointContext(
     return vm.callFunction(fn, helper, ...args);
   }
 
-  function capture(root: JSValueHandle): Uint8Array {
-    if (helper.disposed) throw new Error('Checkpoint context has been disposed');
-    if (root.vm !== vm || root.disposed) throw new Error('Invalid checkpoint root handle');
-    assertHostIdle();
-    using changed = vm.getChangedContinuationRealmReferences();
-    using lexical = vm.getGlobalLexicalObject();
-    // One graph preserves aliases between the root, globals and lexical bindings.
-    using state = call('capture', root, changed, lexical);
-    return vm.writeContinuation(state);
-  }
-
   return {
     run() {
       call('start').dispose();
       return vm.runContinuationCode();
     },
-    capture,
-    captureOrSnapshot(root) {
-      try {
-        return { type: 'compact', data: capture(root) };
-      } catch (error) {
-        if (!(error instanceof UnsupportedCheckpointError)) throw error;
-        const rootToken = vm.exportHandle(root);
-        return { type: 'heap', data: vm.snapshotBytes(), rootToken };
-      }
+    capture(root) {
+      if (helper.disposed) throw new Error('Checkpoint context has been disposed');
+      if (root.vm !== vm || root.disposed) throw new Error('Invalid checkpoint root handle');
+      assertHostIdle();
+      using changed = vm.getChangedContinuationRealmReferences();
+      using lexical = vm.getGlobalLexicalObject();
+      // One graph preserves aliases between the root, globals and lexical bindings.
+      using state = call('capture', root, changed, lexical);
+      return vm.writeContinuation(state);
     },
     restore(bytes) {
       call('start').dispose();
@@ -135,14 +112,26 @@ const PREPARE_REALM = `((extra = []) => {
     for (let i = 0; i < s.length; i++)
       layout = Math.imul(layout ^ s.charCodeAt(i), 16777619);
   }
+  // Backing bytes travel once in the native codec. Track only expando
+  // properties on a view, and register its actual buffer even if the guest
+  // has shadowed the 'buffer' property.
+  const isView = typeof ArrayBuffer === 'function' && ArrayBuffer.isView;
+  const typedBuffer = isView && getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), 'buffer').get;
+  const dataBuffer = isView && getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
+  function isIndex(key) {
+    return typeof key === 'string' && (key >>> 0) !== 0xffffffff && text(key >>> 0) === key;
+  }
   function remember(object) {
     const proto = getPrototypeOf(object);
     const props = create(null);
     const keys = ownKeys(object);
+    const indexed = isView && isView(object) && !(object instanceof DataView);
+    if (isView && isView(object)) visit((indexed ? typedBuffer : dataBuffer).call(object));
     visit(proto);
     note(keys.length);
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
+      if (indexed && isIndex(key)) continue;
       note(key);
       const desc = getOwnPropertyDescriptor(object, key);
       props[key] = { desc, index: i };
@@ -150,7 +139,7 @@ const PREPARE_REALM = `((extra = []) => {
       visit(desc.get);
       visit(desc.set);
     }
-    return { object, proto, props, keys, extensible: isExtensible(object) };
+    return { object, proto, props, keys, indexed, extensible: isExtensible(object) };
   }
 
   const globals = remember(global);
@@ -179,7 +168,7 @@ const PREPARE_REALM = `((extra = []) => {
       : a.get === b.get && a.set === b.set;
   }
 
-  function diff({ object, props, keys, proto, extensible }) {
+  function diff({ object, props, keys, indexed, proto, extensible }) {
     const now = ownKeys(object);
     const nextProto = getPrototypeOf(object);
     const nextExtensible = isExtensible(object);
@@ -187,6 +176,7 @@ const PREPARE_REALM = `((extra = []) => {
     const remove = create(null);
     const define = create(null);
     for (let i = 0; i < keys.length; i++) {
+      if (indexed && isIndex(keys[i])) continue;
       if (!getOwnPropertyDescriptor(object, keys[i])) {
         remove[keys[i]] = true;
         changed = true;
@@ -197,6 +187,7 @@ const PREPARE_REALM = `((extra = []) => {
     let lastString = -1, lastSymbol = -1;
     for (let i = 0; i < now.length; i++) {
       const key = now[i];
+      if (indexed && isIndex(key)) continue;
       const old = props[key];
       const desc = getOwnPropertyDescriptor(object, key);
       let moved = false;
@@ -204,7 +195,7 @@ const PREPARE_REALM = `((extra = []) => {
       if (typeof key === 'symbol') {
         moved = index < lastSymbol;
         lastSymbol = moved ? keys.length : index;
-      } else if ((key >>> 0) === 0xffffffff || text(key >>> 0) !== key) {
+      } else if (!isIndex(key)) {
         moved = index < lastString;
         lastString = moved ? keys.length : index;
       }

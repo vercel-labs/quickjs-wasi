@@ -526,33 +526,17 @@ using checkpoint = vm.prepareCheckpoint(); // Reuse the restored baseline.
 using state = checkpoint.restore(bytes);   // Or checkpoint.run() for a new run.
 ```
 
-Checkpoint bytes can contain executable code. Only restore trusted, authenticated bytes with the same engine build, extensions, intrinsics, source and filename. The compatibility check is not authentication. The experimental format can change between builds. Version 2 rejects version 1 data, which lacks context state. Use a fresh VM after a failed restore.
+Checkpoint bytes can contain executable code. Only restore trusted, authenticated bytes with the same engine build, extensions, intrinsics, source and filename. The compatibility check is not authentication. The experimental format can change between builds. Version 3 rejects earlier checkpoints. Use a fresh VM after a failed restore.
 
 The checkpoint preserves the guest's `Math.random()` position, `performance.timeOrigin`, `Error.stackTraceLimit` and `Error.prepareStackTrace`. Use compatible WASI clocks on both sides: the origin is saved, but the current time still comes from the host. Restoring the same checkpoint twice also repeats the same random sequence.
 
-#### Choosing a fallback
+#### What capture preserves
 
-`capture(root)` throws `UnsupportedCheckpointError` if the compact format cannot represent a value, for example a shared buffer. `captureOrSnapshot(root)` instead returns a tagged `SavedCheckpoint`. The `heap` case stores the whole VM, including unrelated handles. Persist its `rootToken` together with its bytes.
+`capture(root)` returns compact bytes for `restore(bytes)`. Each VM owns its memory. A guest `SharedArrayBuffer` and all of its views share one backing store in the restored VM, independent of the original and other restores. For buffers installed by the host before preparation, supply the same bindings in the reader. Restore updates their bytes in place, preserving existing handles.
 
-```typescript
-const saved = checkpoint.captureOrSnapshot(root);
+Capture between guest calls. The job queue belongs to the VM, so a checkpoint can include work outside the supplied root. ES module bindings and unregistered native state can prevent capture. If the codec cannot represent the state, `capture()` throws.
 
-// Later, on the receiving host:
-if (saved.type === 'heap') {
-  using vm = await QuickJS.restore(QuickJS.deserializeSnapshot(saved.data), wasmBytes);
-  using root = vm.importHandle(saved.rootToken);
-  // Continue with root. vm.prepareCheckpoint() reopens the restored context.
-} else {
-  using vm = await QuickJS.create(wasmBytes);
-  using reader = vm.prepareCheckpoint(options);
-  using root = reader.restore(saved.data);
-  // Continue with root.
-}
-```
-
-Capture between guest calls. The job queue belongs to the VM, so a checkpoint can include work outside the supplied root. ES module bindings and unregistered native state can also prevent compact capture. The fallback handles **detected** unsupported state only. It cannot repair a later restore error or detect every semantic difference.
-
-Neither format stores host I/O or host closures. Re-register [host callbacks](#host-callbacks-after-restore) by name. The high-level API refuses capture during a guest call or while `newPromise()`, a bridged host promise or a host observer is pending. For a portable wait, keep a guest-created resolver on the root as in the example above. Invalid handles and unexpected runtime errors also propagate instead of producing a heap fallback.
+Host I/O and host closures live outside the VM. Re-register [host callbacks](#host-callbacks-after-restore) by name. The high-level API refuses capture during a guest call or while `newPromise()`, a bridged host promise or a host observer is pending. For a portable wait, keep a guest-created resolver on the root as in the example above.
 
 ### Host callbacks after restore
 
@@ -689,7 +673,6 @@ See [EXTENSIONS.md](./EXTENSIONS.md) for how to build your own extensions, how d
 |--------|---------|---------|
 | `checkpoint.run()` | `JSValueHandle` | Execute the prepared script and get its completion value |
 | `checkpoint.capture(root)` | `Uint8Array` | Save the guest root and execution state |
-| `checkpoint.captureOrSnapshot(root)` | `SavedCheckpoint` | Return compact bytes or a [heap fallback](#choosing-a-fallback) with a root token |
 | `checkpoint.restore(bytes)` | `JSValueHandle` | Recover the root in an identically prepared VM |
 | `checkpoint.dispose()` | `void` | Release this context handle; also supports `using` |
 
