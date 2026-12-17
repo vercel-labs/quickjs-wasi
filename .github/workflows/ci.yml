@@ -35,6 +35,9 @@ jobs:
       - name: Setup wasi-sdk
         run: make setup
 
+      - name: Verify QuickJS-NG checkpoint field inventory
+        run: make check-checkpoint-fields
+
       - name: Build WASM
         run: pnpm run build:wasm
 
@@ -43,3 +46,8 @@ jobs:
 
       - name: Run WASM tests including checkpoint parity
         run: pnpm test
+
+      - name: Run checkpoint cases from QuickJS-NG's pinned Test262 revision
+        run: |
+          git -C quickjs-ng submodule update --init --checkout --depth 1 test262
+          pnpm test:checkpoint:test262

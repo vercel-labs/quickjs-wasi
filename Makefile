@@ -412,7 +412,10 @@ $(BUILD_DIR)/%.o: $(QJS_DIR)/%.c $(QJS_PATCHED_DIR)/quickjs.h | $(BUILD_DIR)
 $(BUILD_DIR)/interface.o: $(INTERFACE_SRC) $(QJS_PATCHED_DIR)/quickjs.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-.PHONY: test-checkpoint-native
+.PHONY: test-checkpoint-native check-checkpoint-fields print-checkpoint-fields
+check-checkpoint-fields print-checkpoint-fields: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.h
+	@node test/checkpoint-fields.mjs $@ $(CC) $(CFLAGS) $<
+
 test-checkpoint-native: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.h $(QJS_CHECKPOINT_SRC)
 	cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I$(QJS_PATCHED_DIR) -I$(QJS_DIR) -Ic -D_GNU_SOURCE \
 		test/native/test_checkpoint.c $(QJS_PATCHED_DIR)/quickjs.c \

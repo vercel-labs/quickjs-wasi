@@ -466,7 +466,7 @@ const restored = QuickJS.deserializeSnapshot(loaded);
 
 ### Compact checkpoints
 
-Use `vm.prepareCheckpoint()` when many runs share a script. A [full snapshot](#snapshot-and-restore) copies linear memory. A compact checkpoint stores the state reachable from a guest value, global bindings, changes to built-ins and supported pending jobs. This includes suspended `async` functions, generators and captured variables. The checkpoint refers to the prepared script by position instead of copying it for each run.
+**Experimental.** Use `vm.prepareCheckpoint()` when many runs share a script. A [full snapshot](#snapshot-and-restore) copies linear memory. A compact checkpoint stores the state reachable from a guest value, global bindings, changes to built-ins and supported pending jobs. This includes suspended `async` functions, generators and captured variables. The checkpoint refers to the prepared script by position instead of copying it for each run.
 
 This example pauses at `await` in one VM and resolves the promise in a different VM:
 
@@ -508,7 +508,11 @@ let bytes: Uint8Array;
 }
 ```
 
-Prepare the VM **before** running application code. The context records pristine references and compiles the optional classic script. Preparation requires the `EVAL` intrinsic. Start with `run()` or `restore(bytes)` once per VM. You can `capture(root)` again after resuming. Without `code`, use `vm.evalCode()` instead of `run()`; functions outside the prepared script may include their bytecode in the checkpoint.
+#### What belongs in the baseline?
+
+Prepare the VM **before** evaluating JavaScript or calling guest functions or constructors. The first `prepareCheckpoint()` rejects a VM that already ran guest code. Start with `run()` or `restore(bytes)` once per VM. Without `code`, use `vm.evalCode()` after preparation; functions outside the prepared script may include their bytecode in the checkpoint. Preparation requires the `EVAL` intrinsic.
+
+The baseline is for built-ins and stable host references. Create mutable application state **after** preparation. For example, put `globalThis.cache = new Map()` and closures over mutable counters inside `code`. Otherwise their internal state could be confused with an object that already exists in every reader. You can capture repeatedly after resuming.
 
 To avoid even the compilation cost, take a full snapshot **after preparation and before execution**. Each clone has its own copy of the baseline:
 
@@ -522,9 +526,33 @@ using checkpoint = vm.prepareCheckpoint(); // Reuse the restored baseline.
 using state = checkpoint.restore(bytes);   // Or checkpoint.run() for a new run.
 ```
 
-Checkpoint bytes can contain executable code. Only restore trusted, authenticated bytes with the same engine build, extensions, intrinsics, source and filename. The compatibility check is not authentication. Re-register [host callbacks](#host-callbacks-after-restore) by name. Use a fresh VM after a failed restore.
+Checkpoint bytes can contain executable code. Only restore trusted, authenticated bytes with the same engine build, extensions, intrinsics, source and filename. The compatibility check is not authentication. The experimental format can change between builds. Version 2 rejects version 1 data, which lacks context state. Use a fresh VM after a failed restore.
 
-Capture between guest calls, not while a function is executing. The job queue belongs to the VM, so a checkpoint can include work outside the supplied root. ES module bindings, shared buffers and unregistered native state can prevent capture. Use the full snapshot API if you need the entire VM, including unrelated handles.
+The checkpoint preserves the guest's `Math.random()` position, `performance.timeOrigin`, `Error.stackTraceLimit` and `Error.prepareStackTrace`. Use compatible WASI clocks on both sides: the origin is saved, but the current time still comes from the host. Restoring the same checkpoint twice also repeats the same random sequence.
+
+#### Choosing a fallback
+
+`capture(root)` throws `UnsupportedCheckpointError` if the compact format cannot represent a value, for example a shared buffer. `captureOrSnapshot(root)` instead returns a tagged `SavedCheckpoint`. The `heap` case stores the whole VM, including unrelated handles. Persist its `rootToken` together with its bytes.
+
+```typescript
+const saved = checkpoint.captureOrSnapshot(root);
+
+// Later, on the receiving host:
+if (saved.type === 'heap') {
+  using vm = await QuickJS.restore(QuickJS.deserializeSnapshot(saved.data), wasmBytes);
+  using root = vm.importHandle(saved.rootToken);
+  // Continue with root. vm.prepareCheckpoint() reopens the restored context.
+} else {
+  using vm = await QuickJS.create(wasmBytes);
+  using reader = vm.prepareCheckpoint(options);
+  using root = reader.restore(saved.data);
+  // Continue with root.
+}
+```
+
+Capture between guest calls. The job queue belongs to the VM, so a checkpoint can include work outside the supplied root. ES module bindings and unregistered native state can also prevent compact capture. The fallback handles **detected** unsupported state only. It cannot repair a later restore error or detect every semantic difference.
+
+Neither format stores host I/O or host closures. Re-register [host callbacks](#host-callbacks-after-restore) by name. The high-level API refuses capture during a guest call or while `newPromise()`, a bridged host promise or a host observer is pending. For a portable wait, keep a guest-created resolver on the root as in the example above. Invalid handles and unexpected runtime errors also propagate instead of producing a heap fallback.
 
 ### Host callbacks after restore
 
@@ -655,16 +683,17 @@ See [EXTENSIONS.md](./EXTENSIONS.md) for how to build your own extensions, how d
 
 ### `CheckpointOptions` and `CheckpointContext`
 
-`code` and `filename` (default `'<checkpoint>'`) identify a shared classic script. `references` optionally supplies a guest array of additional stable objects to recognize by identity. Supply equivalent objects in the same order in each fresh VM. Keep mutable application state out of the baseline.
+`code` and `filename` (default `'<checkpoint>'`) identify a shared classic script. `references` optionally supplies a guest array of additional stable objects to recognize by identity. Create it with host APIs such as `vm.hostToHandle([{ marker: 1 }])`. Supply equivalent objects in the same order in each fresh VM. Keep mutable application state out of the baseline.
 
 | Method | Returns | Purpose |
 |--------|---------|---------|
 | `checkpoint.run()` | `JSValueHandle` | Execute the prepared script and get its completion value |
 | `checkpoint.capture(root)` | `Uint8Array` | Save the guest root and execution state |
+| `checkpoint.captureOrSnapshot(root)` | `SavedCheckpoint` | Return compact bytes or a [heap fallback](#choosing-a-fallback) with a root token |
 | `checkpoint.restore(bytes)` | `JSValueHandle` | Recover the root in an identically prepared VM |
 | `checkpoint.dispose()` | `void` | Release this context handle; also supports `using` |
 
-For embedders that manage their own globals, the following low-level methods are an alternative to `prepareCheckpoint()`. Set up the same ordered references before writing or reading. The low-level graph codec alone does not apply changes to global properties or built-ins.
+For embedders that manage their own globals, the following experimental low-level methods are an alternative to `prepareCheckpoint()`. Set up the same ordered, stable references before writing or reading. The low-level graph codec does not check the high-level preparation boundary or host promises, or apply changes to public global properties or built-ins. The embedder owns these responsibilities.
 
 | Method | Purpose |
 |--------|---------|
@@ -913,13 +942,22 @@ pnpm test
 
 The build copies `quickjs.c` and `quickjs.h` into `build/quickjs-ng/` and applies `c/quickjs-ng-checkpoint.patch` there. The submodule stays unchanged. `c/quickjs-checkpoint.c` uses private engine structures, so review changes to suspended frames, bytecode, GC and object layouts on every upgrade, even if the patch still applies.
 
-CI runs both checks on every PR. To reproduce them locally after updating the submodule:
+CI checks each of these on every PR. To reproduce them locally after updating the submodule:
 
 ```sh
 make test-checkpoint-native  # Native ASan and UBSan suite
+make check-checkpoint-fields # Compare Clang's WASI AST with the reviewed field inventory
 pnpm build                   # Build the reactor, standard extensions and TypeScript
-pnpm test                    # Includes uninterrupted vs full snapshot vs compact restore
+pnpm test                    # Includes differential and property-based tests
+git -C quickjs-ng submodule update --init --checkout --depth 1 test262
+pnpm test:checkpoint:test262
 ```
+
+`make print-checkpoint-fields` lists current field names, types, bit widths and nested unions. Review each change against the codec before assigning a policy in [the inventory](./test/checkpoint-fields.txt). This catches structural changes, not changes to the meaning of an existing field.
+
+The generated tests compare intermediate results across multiple saves, alternating fresh VMs and prepared clones. Reproduce or expand a run with `CHECKPOINT_SEED=6177 CHECKPOINT_RUNS=200 pnpm exec vitest run test/checkpoint-generations.test.ts`. Fast-check reports the seed and shrunk failing sequence.
+
+The [Test262 runner](./test/checkpoint-test262.mjs) uses the revision pinned by QuickJS-NG. It selects self-contained synchronous built-in tests, runs the original script, and injects an `await` before a top-level assertion for both restore paths. This is a checkpoint parity suite, not a full Test262 conformance run.
 
 ## Technical details
 

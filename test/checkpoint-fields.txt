@@ -1,0 +1,576 @@
+# WASI QuickJS-NG field review. Keep Clang declaration order within each record.
+# save: stored in the graph, bytecode or embedding (including compressed/derived encodings)
+# rebuild: recreated from other fields or reallocated by the engine
+# realm: supplied by the identical destination realm or its registered functions
+# host: runtime configuration, native payload hooks or callbacks supplied by the embedding
+# reset: transient, normalized, unused or fresh per invocation
+# unsupported: excluded by the checkpoint contract; use a full snapshot
+
+[BCReaderState]
+realm        ctx: JSContext *
+reset        buf_start: const uint8_t *
+reset        ptr: const uint8_t *
+reset        buf_end: const uint8_t *
+reset        first_atom: uint32_t
+reset        idx_to_atom_count: uint32_t
+reset        idx_to_atom: JSAtom *
+reset        error_state: int
+reset        allow_sab: bool
+reset        allow_bytecode: bool
+reset        allow_reference: bool
+reset        skip_cpool: bool
+reset        objects: JSObject **
+reset        objects_count: int
+reset        objects_size: int
+reset        sab_tab: uint8_t **
+reset        sab_tab_len: int
+reset        sab_tab_size: int
+reset        ptr_last: const uint8_t *
+reset        level: int
+
+[BCWriterState]
+realm        ctx: JSContext *
+reset        dbuf: DynBuf
+reset        allow_bytecode: bool
+reset        allow_sab: bool
+reset        allow_reference: bool
+reset        allow_source: bool
+reset        allow_debug: bool
+reset        skip_cpool: bool
+reset        first_atom: uint32_t
+reset        atom_to_idx: uint32_t *
+reset        atom_to_idx_size: int
+reset        idx_to_atom: JSAtom *
+reset        idx_to_atom_count: int
+reset        idx_to_atom_size: int
+reset        sab_tab: uint8_t **
+reset        sab_tab_len: int
+reset        sab_tab_size: int
+reset        object_list: JSObjectList
+
+[JSArrayBuffer]
+save         byte_length: int
+save         max_byte_length: int
+save         detached: uint8_t
+save         immutable: uint8_t
+unsupported  shared: uint8_t
+save         data: uint8_t *
+rebuild      array_list: struct list_head
+rebuild      opaque: void *
+rebuild      realloc_func: JSReallocArrayBufferDataFunc *
+
+[JSArrayIteratorData]
+save         obj: JSValue
+save         kind: JSIteratorKindEnum
+save         idx: uint32_t
+
+[JSAsyncFromSyncIteratorData]
+save         sync_iter: JSValue
+save         next_method: JSValue
+
+[JSAsyncFunctionData]
+rebuild      header: JSGCObjectHeader
+save         resolving_funcs: JSValue[2]
+save         is_active: bool
+save         func_state: JSAsyncFunctionState
+
+[JSAsyncFunctionState]
+save         this_val: JSValue
+save         argc: int
+save         throw_flag: bool
+save         frame: JSStackFrame
+
+[JSAsyncGeneratorData]
+rebuild      generator: JSObject *
+save         state: JSAsyncGeneratorStateEnum
+save         func_state: JSAsyncFunctionState
+save         queue: struct list_head
+
+[JSAsyncGeneratorRequest]
+rebuild      link: struct list_head
+save         completion_type: int
+save         result: JSValue
+save         promise: JSValue
+save         resolving_funcs: JSValue[2]
+
+[JSBoundFunction]
+save         func_obj: JSValue
+save         this_val: JSValue
+save         argc: int
+save         argv: JSValue[]
+
+[JSCFunctionDataRecord]
+realm        func: JSCFunctionData *
+save         length: uint8_t
+save         data_len: uint8_t
+save         magic: uint16_t
+save         data: JSValue[]
+
+[JSCallSiteData]
+save         filename: JSValue
+save         func: JSValue
+save         func_name: JSValue
+save         native: bool
+save         constructor: bool
+save         line_num: int
+save         col_num: int
+
+[JSClosureVar]
+save         closure_type: uint8_t : 3
+save         is_lexical: uint8_t : 1
+save         is_const: uint8_t : 1
+save         var_kind: uint8_t : 4
+save         var_idx: uint16_t
+save         var_name: JSAtom
+
+[JSContext]
+rebuild      header: JSGCObjectHeader
+rebuild      rt: JSRuntime *
+rebuild      link: struct list_head
+reset        binary_object_count: uint16_t
+reset        binary_object_size: uint32_t : 31
+rebuild      std_array_prototype: uint8_t : 1
+rebuild      array_shape: JSShape *
+rebuild      arguments_shape: JSShape *
+rebuild      mapped_arguments_shape: JSShape *
+rebuild      regexp_shape: JSShape *
+rebuild      regexp_result_shape: JSShape *
+realm        class_proto: JSValue *
+realm        function_proto: JSValue
+realm        function_ctor: JSValue
+realm        array_ctor: JSValue
+realm        regexp_ctor: JSValue
+realm        promise_ctor: JSValue
+realm        native_error_proto: JSValue[9]
+realm        error_ctor: JSValue
+reset        error_back_trace: JSValue
+save         error_prepare_stack: JSValue
+save         error_stack_trace_limit: JSValue
+realm        iterator_ctor: JSValue
+realm        iterator_ctor_getset: JSValue
+realm        iterator_proto: JSValue
+realm        async_iterator_proto: JSValue
+realm        array_proto_values: JSValue
+realm        throw_type_error: JSValue
+realm        eval_obj: JSValue
+save         global_obj: JSValue
+save         global_var_obj: JSValue
+save         time_origin: double
+save         random_state: uint64_t
+reset        hash_seed: uint32_t
+reset        interrupt_counter: int
+unsupported  loaded_modules: struct list_head
+host         compile_regexp: JSValue (*)(JSContext *, JSValue, JSValue)
+host         eval_internal: JSValue (*)(JSContext *, JSValue, const char *, size_t, const char *, int, int, int)
+host         user_opaque: void *
+realm        checkpoint: struct JSCheckpointContext *
+
+[JSDOMExceptionData]
+save         name: JSValue
+save         message: JSValue
+save         code: int
+
+[JSDisposableResource]
+save         value: JSValue
+save         method: JSValue
+save         hint: uint8_t
+
+[JSDisposableStack]
+save         disposed: bool
+save         resource_count: int
+rebuild      resource_capacity: int
+save         resources: JSDisposableResource *
+
+[JSFinRecEntry]
+rebuild      link: struct list_head
+save         target: JSValue
+save         held_val: JSValue
+save         token: JSValue
+rebuild      cb: JSValue
+realm        ctx: JSContext *
+
+[JSFinalizationRegistryData]
+save         entries: struct list_head
+realm        ctx: JSContext *
+save         cb: JSValue
+
+[JSFloat64Union]
+reset        d: double
+reset        u64: uint64_t
+reset        u32: uint32_t[2]
+
+[JSForInIterator]
+save         obj: JSValue
+save         is_array: bool
+save         array_length: uint32_t
+save         idx: uint32_t
+
+[JSFunctionBytecode]
+rebuild      header: JSGCObjectHeader
+save         is_strict_mode: uint8_t : 1
+save         has_prototype: uint8_t : 1
+save         has_simple_parameter_list: uint8_t : 1
+save         is_derived_class_constructor: uint8_t : 1
+save         need_home_object: uint8_t : 1
+save         func_kind: uint8_t : 2
+save         new_target_allowed: uint8_t : 1
+save         super_call_allowed: uint8_t : 1
+save         super_allowed: uint8_t : 1
+save         arguments_allowed: uint8_t : 1
+save         backtrace_barrier: uint8_t : 1
+save         byte_code_buf: uint8_t *
+save         byte_code_len: int
+save         func_name: JSAtom
+save         vardefs: JSVarDef *
+save         closure_var: JSClosureVar *
+save         arg_count: uint16_t
+save         var_count: uint16_t
+save         defined_arg_count: uint16_t
+save         stack_size: uint16_t
+save         var_ref_count: uint16_t
+save         closure_var_count: uint16_t
+save         cpool_count: int
+realm        realm: JSContext *
+save         cpool: JSValue *
+save         filename: JSAtom
+save         line_num: int
+save         col_num: int
+save         source_len: int
+save         pc2line_len: int
+save         pc2line_buf: uint8_t *
+save         source: char *
+
+[JSGCObjectHeader]
+rebuild      link: struct list_head
+
+[JSGeneratorData]
+save         state: JSGeneratorStateEnum
+save         func_state: JSAsyncFunctionState
+
+[JSIteratorConcatData]
+rebuild      index: uint32_t : 31
+save         done: uint32_t : 1
+save         count: uint32_t : 31
+unsupported  running: uint32_t : 1
+save         iter: JSValue
+save         next: JSValue
+save         values: JSValue[]
+
+[JSIteratorHelperData]
+save         obj: JSValue
+save         next: JSValue
+save         func: JSValue
+save         inner: JSValue
+save         buf: JSValue *
+save         count: int64_t
+save         buf_count: int
+rebuild      buf_size: int
+save         kind: JSIteratorHelperKindEnum : 8
+unsupported  executing: uint8_t : 1
+save         done: uint8_t : 1
+save         allow_partial: uint8_t : 1
+
+[JSIteratorWrapData]
+save         wrapped_iter: JSValue
+save         wrapped_next: JSValue
+
+[JSJobEntry]
+rebuild      link: struct list_head
+realm        ctx: JSContext *
+realm        job_func: JSJobFunc *
+save         argc: int
+save         argv: JSValue[]
+
+[JSMapIteratorData]
+save         obj: JSValue
+save         kind: JSIteratorKindEnum
+save         cur_record: JSMapRecord *
+
+[JSMapRecord]
+rebuild      ref_count: int
+reset        empty: bool
+rebuild      map: struct JSMapState *
+rebuild      link: struct list_head
+rebuild      hash_link: struct list_head
+save         key: JSValue
+save         value: JSValue
+
+[JSMapState]
+rebuild      is_weak: bool
+save         records: struct list_head
+save         record_count: uint32_t
+rebuild      hash_table: struct list_head *
+rebuild      hash_size: uint32_t
+rebuild      record_count_threshold: uint32_t
+
+[JSObject]
+rebuild      header: JSGCObjectHeader
+rebuild      is_prototype: uint8_t : 1
+save         extensible: uint8_t : 1
+reset        free_mark: uint8_t : 1
+rebuild      is_exotic: uint8_t : 1
+save         fast_array: uint8_t : 1
+save         is_constructor: uint8_t : 1
+reset        is_uncatchable_error: uint8_t : 1
+reset        tmp_mark: uint8_t : 1
+reset        is_HTMLDDA: uint8_t : 1
+save         class_id: uint16_t
+save         shape: JSShape *
+save         prop: JSProperty *
+rebuild      first_weak_ref: JSWeakRefRecord *
+save         u: union
+host         u.opaque: void *
+save         u.bound_function: struct JSBoundFunction *
+save         u.c_function_data_record: struct JSCFunctionDataRecord *
+unsupported  u.c_closure_record: struct JSCClosureRecord *
+save         u.for_in_iterator: struct JSForInIterator *
+save         u.array_buffer: struct JSArrayBuffer *
+save         u.typed_array: struct JSTypedArray *
+save         u.map_state: struct JSMapState *
+save         u.map_iterator_data: struct JSMapIteratorData *
+save         u.array_iterator_data: struct JSArrayIteratorData *
+save         u.regexp_string_iterator_data: struct JSRegExpStringIteratorData *
+save         u.generator_data: struct JSGeneratorData *
+save         u.iterator_concat_data: struct JSIteratorConcatData *
+save         u.iterator_helper_data: struct JSIteratorHelperData *
+save         u.iterator_wrap_data: struct JSIteratorWrapData *
+save         u.proxy_data: struct JSProxyData *
+save         u.promise_data: struct JSPromiseData *
+save         u.promise_function_data: struct JSPromiseFunctionData *
+save         u.async_function_data: struct JSAsyncFunctionData *
+save         u.async_from_sync_iterator_data: struct JSAsyncFromSyncIteratorData *
+save         u.async_generator_data: struct JSAsyncGeneratorData *
+save         u.func: struct
+save         u.func.function_bytecode: struct JSFunctionBytecode *
+save         u.func.var_refs: JSVarRef **
+save         u.func.home_object: JSObject *
+realm        u.cfunc: struct
+realm        u.cfunc.realm: JSContext *
+realm        u.cfunc.c_function: JSCFunctionType
+realm        u.cfunc.length: uint8_t
+realm        u.cfunc.cproto: uint8_t
+realm        u.cfunc.magic: int16_t
+save         u.array: struct
+save         u.array.u1: union
+rebuild      u.array.u1.size: uint32_t
+save         u.array.u1.typed_array: struct JSTypedArray *
+save         u.array.u: union
+save         u.array.u.values: JSValue *
+save         u.array.u.var_refs: JSVarRef **
+rebuild      u.array.u.ptr: void *
+rebuild      u.array.u.int8_ptr: int8_t *
+rebuild      u.array.u.uint8_ptr: uint8_t *
+rebuild      u.array.u.int16_ptr: int16_t *
+rebuild      u.array.u.uint16_ptr: uint16_t *
+rebuild      u.array.u.int32_ptr: int32_t *
+rebuild      u.array.u.uint32_ptr: uint32_t *
+rebuild      u.array.u.int64_ptr: int64_t *
+rebuild      u.array.u.uint64_ptr: uint64_t *
+rebuild      u.array.u.fp16_ptr: uint16_t *
+rebuild      u.array.u.float_ptr: float *
+rebuild      u.array.u.double_ptr: double *
+save         u.array.count: uint32_t
+save         u.regexp: JSRegExp
+save         u.object_data: JSValue
+
+[JSPromiseData]
+save         promise_state: JSPromiseStateEnum
+save         promise_reactions: struct list_head[2]
+save         is_handled: bool
+save         promise_result: JSValue
+
+[JSPromiseFunctionData]
+save         promise: JSValue
+save         presolved: JSPromiseFunctionDataResolved *
+
+[JSPromiseFunctionDataResolved]
+rebuild      ref_count: int
+save         already_resolved: bool
+
+[JSPromiseReactionData]
+rebuild      link: struct list_head
+save         resolving_funcs: JSValue[2]
+save         handler: JSValue
+
+[JSProperty]
+save         u: union
+save         u.value: JSValue
+save         u.getset: struct
+save         u.getset.getter: JSObject *
+save         u.getset.setter: JSObject *
+save         u.var_ref: JSVarRef *
+realm        u.init: struct
+realm        u.init.realm_and_id: uintptr_t
+realm        u.init.opaque: void *
+
+[JSProxyData]
+save         target: JSValue
+save         handler: JSValue
+save         is_func: uint8_t
+save         is_revoked: uint8_t
+
+[JSRegExp]
+save         pattern: JSString *
+save         bytecode: JSString *
+
+[JSRegExpStringIteratorData]
+save         iterating_regexp: JSValue
+save         iterated_string: JSValue
+save         global: bool
+save         unicode: bool
+save         done: int
+
+[JSRuntime]
+host         mf: JSMallocFunctions
+rebuild      malloc_state: JSMallocState
+rebuild      arena_state: JSArenaState
+host         rt_info: const char *
+rebuild      atom_hash_size: int
+rebuild      atom_count: int
+rebuild      atom_size: int
+rebuild      atom_count_resize: int
+rebuild      atom_hash: uint32_t *
+rebuild      atom_array: JSAtomStruct **
+rebuild      atom_free_index: int
+realm        js_class_id_alloc: JSClassID
+realm        class_count: int
+realm        class_array: JSClass *
+rebuild      context_list: struct list_head
+rebuild      gc_obj_list: struct list_head
+rebuild      gc_zero_ref_count_list: struct list_head
+rebuild      tmp_obj_list: struct list_head
+reset        gc_phase: JSGCPhaseEnum : 8
+host         malloc_gc_threshold: size_t
+rebuild      string_list: struct list_head
+host         stack_size: uintptr_t
+reset        stack_top: uintptr_t
+host         stack_limit: uintptr_t
+reset        current_exception: JSValue
+reset        in_out_of_memory: bool
+reset        in_build_stack_trace: bool
+reset        in_free: bool
+reset        current_stack_frame: struct JSStackFrame *
+host         interrupt_handler: JSInterruptHandler *
+host         interrupt_opaque: void *
+host         promise_hook: JSPromiseHook *
+host         promise_hook_opaque: void *
+reset        parent_promise: JSValueLink *
+host         host_promise_rejection_tracker: JSHostPromiseRejectionTracker *
+host         host_promise_rejection_tracker_opaque: void *
+save         job_list: struct list_head
+host         module_normalize_has_attr: bool
+host         normalize_u: union
+host         normalize_u.module_normalize_func: JSModuleNormalizeFunc *
+host         normalize_u.module_normalize_func2: JSModuleNormalizeFunc2 *
+host         module_loader_has_attr: bool
+host         u: union
+host         u.module_loader_func: JSModuleLoaderFunc *
+host         u.module_loader_func2: JSModuleLoaderFunc2 *
+host         module_check_attrs: JSModuleCheckSupportedImportAttributes *
+host         module_loader_opaque: void *
+host         dynamic_import: JSDynamicImportFunc *
+host         dynamic_import_opaque: void *
+reset        module_async_evaluation_next_timestamp: int64_t
+host         sab_funcs: JSSharedArrayBufferFunctions
+host         can_block: bool
+host         dump_flags: uint32_t : 24
+rebuild      shape_hash_bits: int
+rebuild      shape_hash_size: int
+rebuild      shape_hash_count: int
+rebuild      shape_hash: JSShape **
+host         user_opaque: void *
+host         libc_opaque: void *
+host         finalizers: JSRuntimeFinalizerState *
+
+[JSShape]
+rebuild      header: JSGCObjectHeader
+rebuild      is_hashed: uint8_t
+rebuild      hash: uint32_t
+rebuild      prop_hash_mask: uint32_t
+rebuild      prop_size: int
+save         prop_count: int
+rebuild      deleted_prop_count: int
+rebuild      shape_hash_next: JSShape *
+save         proto: JSObject *
+rebuild      hash_table: uint32_t[]
+
+[JSShapeProperty]
+rebuild      hash_next: uint32_t : 26
+save         flags: uint32_t : 6
+save         atom: JSAtom
+
+[JSStackFrame]
+reset        prev_frame: struct JSStackFrame *
+save         cur_func: JSValue
+save         arg_buf: JSValue *
+save         var_buf: JSValue *
+save         var_refs: struct JSVarRef **
+save         cur_pc: uint8_t *
+rebuild      var_ref_count: uint16_t
+rebuild      arg_count: uint16_t
+rebuild      is_strict_mode: bool
+reset        is_constructor: bool
+save         cur_sp: JSValue *
+rebuild      cur_gc_obj: struct JSGCObjectHeader *
+
+[JSString]
+save         len: uint32_t : 31
+save         is_wide_char: uint32_t : 1
+rebuild      hash: uint32_t : 28
+rebuild      kind: uint32_t : 2
+save         atom_type: uint32_t : 2
+rebuild      hash_next: uint32_t
+rebuild      first_weak_ref: JSWeakRefRecord *
+rebuild      link: struct list_head
+
+[JSStringRope]
+save         len: uint32_t
+save         is_wide_char: uint8_t
+rebuild      depth: uint8_t
+rebuild      left: JSValue
+rebuild      right: JSValue
+
+[JSTypedArray]
+rebuild      link: struct list_head
+rebuild      obj: JSObject *
+save         buffer: JSObject *
+save         offset: uint32_t
+save         length: uint32_t
+save         track_rab: bool
+
+[JSVarDef]
+save         var_name: JSAtom
+save         scope_level: int
+save         scope_next: int
+save         is_const: uint8_t : 1
+save         is_lexical: uint8_t : 1
+save         is_captured: uint8_t : 1
+reset        is_static_private: uint8_t : 1
+save         var_kind: uint8_t : 4
+save         var_ref_idx: uint16_t
+reset        func_pool_idx: int
+
+[JSVarRef]
+rebuild      header: JSGCObjectHeader
+save         is_detached: uint8_t
+save         is_lexical: uint8_t
+save         is_const: uint8_t
+save         is_coro: uint8_t
+rebuild      pvalue: JSValue *
+save         <anonymous>: union
+save         <anonymous>.value: JSValue
+save         <anonymous>.<anonymous>: struct
+save         <anonymous>.<anonymous>.var_ref_idx: uint16_t
+save         <anonymous>.<anonymous>.stack_frame: JSStackFrame *
+
+[JSWeakRefData]
+save         target: JSValue
+rebuild      obj: JSValue
+
+[JSWeakRefRecord]
+rebuild      kind: JSWeakRefKindEnum
+rebuild      next_weak_ref: struct JSWeakRefRecord *
+rebuild      u: union
+rebuild      u.map_record: struct JSMapRecord *
+rebuild      u.weak_ref_data: struct JSWeakRefData *
+rebuild      u.fin_rec_entry: struct JSFinRecEntry *
