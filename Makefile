@@ -10,8 +10,11 @@ CXX = $(WASI_SDK)/bin/clang++
 AR = $(WASI_SDK)/bin/llvm-ar
 SYSROOT = $(WASI_SDK)/share/wasi-sysroot
 
-# QuickJS source directory
+# QuickJS source directory (upstream submodule, patched into build/quickjs-ng/)
 QJS_DIR = quickjs-ng
+QJS_PATCHED_DIR = $(BUILD_DIR)/quickjs-ng
+QJS_CHECKPOINT_PATCH = c/quickjs-ng-checkpoint.patch
+QJS_CHECKPOINT_SRC = c/quickjs-checkpoint.c
 
 # Source files
 QJS_SRCS = \
@@ -42,11 +45,11 @@ OPT ?= -Oz
 # hard-failing.
 WASM_OPT ?= $(shell if [ -x node_modules/.bin/wasm-opt ]; then echo node_modules/.bin/wasm-opt; else echo wasm-opt; fi)
 
-# $(call wasm_opt,<file>): optimize <file> in place.
+# $(call wasm_opt,<file>[,<level>]): optimize <file> in place, for size by default.
 define wasm_opt
 	@if command -v $(WASM_OPT) >/dev/null 2>&1; then \
 		before=$$(wc -c < $(1)); \
-		$(WASM_OPT) -Oz --strip-debug --strip-producers $(1) -o $(1); \
+		$(WASM_OPT) $(or $(2),-Oz) --strip-debug --strip-producers $(1) -o $(1); \
 		after=$$(wc -c < $(1)); \
 		echo "wasm-opt: $(1) $$before -> $$after bytes"; \
 	else \
@@ -65,7 +68,9 @@ CFLAGS = \
 	--sysroot=$(SYSROOT) \
 	$(OPT) \
 	-flto \
+	-I$(QJS_PATCHED_DIR) \
 	-I$(QJS_DIR) \
+	-Ic \
 	-D_GNU_SOURCE \
 	-D_WASI_EMULATED_PROCESS_CLOCKS \
 	-D_WASI_EMULATED_SIGNAL \
@@ -172,7 +177,8 @@ LDFLAGS = \
 	-Wl,--export=ldexp \
 	-Wl,--export=frexp \
 	-Wl,--export=modf \
-	-Wl,--export=remainder
+	-Wl,--export=remainder \
+	-Wl,--export=JS_RegisterContinuationClass
 
 # Object files
 QJS_OBJS = $(patsubst $(QJS_DIR)/%.c,$(BUILD_DIR)/%.o,$(QJS_SRCS))
@@ -185,6 +191,7 @@ EXT_CFLAGS = \
 	--target=wasm32-wasip1 \
 	--sysroot=$(SYSROOT) \
 	-fPIC $(OPT) \
+	-I$(QJS_PATCHED_DIR) \
 	-I$(QJS_DIR)
 
 # Extension compiler flags (C++20, PIC, no LTO)
@@ -387,14 +394,41 @@ $(OUTPUT): $(ALL_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^
 	$(call wasm_opt,$@)
 
-$(BUILD_DIR)/%.o: $(QJS_DIR)/%.c | $(BUILD_DIR)
+$(QJS_PATCHED_DIR)/.patched: $(QJS_DIR)/quickjs.c $(QJS_DIR)/quickjs.h $(QJS_CHECKPOINT_PATCH) | $(BUILD_DIR)
+	mkdir -p $(QJS_PATCHED_DIR)
+	cp $(QJS_DIR)/quickjs.c $(QJS_DIR)/quickjs.h $(QJS_PATCHED_DIR)/
+	patch -p1 -d $(QJS_PATCHED_DIR) < $(QJS_CHECKPOINT_PATCH)
+	touch $@
+
+$(QJS_PATCHED_DIR)/quickjs.h $(QJS_PATCHED_DIR)/quickjs.c: $(QJS_PATCHED_DIR)/.patched
+	@test -f $@ || rm -f $(QJS_PATCHED_DIR)/.patched
+
+$(BUILD_DIR)/quickjs.o: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.h $(QJS_CHECKPOINT_SRC) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/interface.o: $(INTERFACE_SRC) | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(QJS_DIR)/%.c $(QJS_PATCHED_DIR)/quickjs.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/interface.o: $(INTERFACE_SRC) $(QJS_PATCHED_DIR)/quickjs.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+.PHONY: test-checkpoint-native
+test-checkpoint-native: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.h $(QJS_CHECKPOINT_SRC)
+	cc -O1 -g -fsanitize=address,undefined -I$(QJS_PATCHED_DIR) -I$(QJS_DIR) -Ic -D_GNU_SOURCE \
+		test/native/test_checkpoint.c $(QJS_PATCHED_DIR)/quickjs.c \
+		$(QJS_DIR)/dtoa.c $(QJS_DIR)/libregexp.c $(QJS_DIR)/libunicode.c \
+		-lm -lpthread -o $(BUILD_DIR)/test_checkpoint_ng
+	$(BUILD_DIR)/test_checkpoint_ng test/native/test_checkpoint.js
+
+# Compact continuation support is built directly into quickjs-ng (`quickjs.wasm`)
+# and the standard extensions (`extensions/*/*.so`). Keep the `compact` and
+# `compact-extensions` aliases for existing build scripts.
+.PHONY: compact compact-extensions
+compact: check-wasi-sdk $(OUTPUT)
+compact-extensions: check-wasi-sdk $(EXT_URL_SO) $(EXT_ENC_SO) $(EXT_HDR_SO) $(EXT_SC_SO) $(EXT_CRYPTO_SO)
 
 # URL extension: compile C source
-$(EXT_URL_DIR)/url.o: $(EXT_URL_DIR)/url.c
+$(EXT_URL_DIR)/url.o: $(EXT_URL_DIR)/url.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -I$(EXT_URL_DIR) -c -o $@ $<
 
 # URL extension: compile ada C++ source
@@ -420,7 +454,7 @@ $(EXT_URL_SO): $(EXT_URL_OBJS)
 	$(call wasm_opt,$@)
 
 # Encoding extension: compile C source
-$(EXT_ENC_DIR)/encoding.o: $(EXT_ENC_DIR)/encoding.c
+$(EXT_ENC_DIR)/encoding.o: $(EXT_ENC_DIR)/encoding.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -c -o $@ $<
 
 # Encoding extension: link as shared library
@@ -431,7 +465,7 @@ $(EXT_ENC_SO): $(EXT_ENC_DIR)/encoding.o
 	$(call wasm_opt,$@)
 
 # Headers extension: compile and link
-$(EXT_HDR_DIR)/headers.o: $(EXT_HDR_DIR)/headers.c
+$(EXT_HDR_DIR)/headers.o: $(EXT_HDR_DIR)/headers.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -c -o $@ $<
 
 $(EXT_HDR_SO): $(EXT_HDR_DIR)/headers.o
@@ -441,7 +475,7 @@ $(EXT_HDR_SO): $(EXT_HDR_DIR)/headers.o
 	$(call wasm_opt,$@)
 
 # structuredClone extension: compile and link
-$(EXT_SC_DIR)/structured-clone.o: $(EXT_SC_DIR)/structured-clone.c
+$(EXT_SC_DIR)/structured-clone.o: $(EXT_SC_DIR)/structured-clone.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -c -o $@ $<
 
 $(EXT_SC_SO): $(EXT_SC_DIR)/structured-clone.o
@@ -459,7 +493,7 @@ $(EXT_CRYPTO_BUILD):
 	mkdir -p $(EXT_CRYPTO_BUILD)
 
 # Compile crypto.c (our extension code)
-$(EXT_CRYPTO_BUILD)/crypto.o: $(EXT_CRYPTO_DIR)/crypto.c | $(EXT_CRYPTO_BUILD)
+$(EXT_CRYPTO_BUILD)/crypto.o: $(EXT_CRYPTO_DIR)/crypto.c $(QJS_PATCHED_DIR)/quickjs.h | $(EXT_CRYPTO_BUILD)
 	$(CC) $(EXT_CRYPTO_CFLAGS) -c -o $@ $<
 
 # Compile mbedTLS sources. We use VPATH-like pattern rules via a define+eval loop

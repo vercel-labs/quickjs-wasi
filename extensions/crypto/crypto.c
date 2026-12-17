@@ -26,7 +26,7 @@
  *   - https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API
  */
 
-#include "quickjs.h"
+#include "../engine-compat.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -224,7 +224,7 @@ static int resolve_named_curve(const char *curve, psa_ecc_family_t *family, size
 static uint32_t parse_key_usages(JSContext *ctx, JSValueConst usages_arr, int *ok) {
     uint32_t flags = 0;
     *ok = 1;
-    if (!JS_IsArray(usages_arr)) {
+    if (!QJS_EXTENSION_IS_ARRAY(ctx, usages_arr)) {
         JS_ThrowTypeError(ctx, "keyUsages must be an array");
         *ok = 0;
         return 0;
@@ -2327,7 +2327,7 @@ int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
     JSValue global = JS_GetGlobalObject(ctx);
 
     /* ---- Register CryptoKey class ---- */
-    JS_NewClassID(rt, &js_cryptokey_class_id);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_cryptokey_class_id);
     JS_NewClass(rt, js_cryptokey_class_id, &js_cryptokey_class);
 
     JSValue ck_proto = JS_NewObject(ctx);
@@ -2350,7 +2350,7 @@ int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
     JS_SetClassProto(ctx, js_cryptokey_class_id, ck_proto);
 
     /* ---- Register SubtleCrypto class ---- */
-    JS_NewClassID(rt, &js_subtle_class_id);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_subtle_class_id);
     JS_NewClass(rt, js_subtle_class_id, &js_subtle_class);
 
     JSValue subtle_proto = JS_NewObject(ctx);
@@ -2376,7 +2376,7 @@ int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
     JSValue subtle_obj = JS_NewObjectProtoClass(ctx, subtle_proto, js_subtle_class_id);
 
     /* ---- Register Crypto class ---- */
-    JS_NewClassID(rt, &js_crypto_class_id);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_crypto_class_id);
     JS_NewClass(rt, js_crypto_class_id, &js_crypto_class);
 
     JSValue crypto_proto = JS_NewObject(ctx);

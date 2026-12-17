@@ -26,7 +26,7 @@
  *   - https://html.spec.whatwg.org/multipage/structured-data.html#structured-cloning
  */
 
-#include "quickjs.h"
+#include "../engine-compat.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -512,7 +512,7 @@ static JSValue structured_clone_internal(JSContext *ctx, JSValue value, CloneMem
     int tag = JS_VALUE_GET_TAG(value);
 
     /* BigInt */
-    if (JS_IsBigInt(value))
+    if (QJS_EXTENSION_IS_BIG_INT(ctx, value))
         return JS_DupValue(ctx, value);
 
     /* Symbol -> error */
@@ -591,7 +591,7 @@ static JSValue structured_clone_internal(JSContext *ctx, JSValue value, CloneMem
     }
 
     /* Error */
-    if (JS_IsError(value)) {
+    if (QJS_EXTENSION_IS_ERROR(ctx, value)) {
         JSValue result = clone_error(ctx, value);
         if (!JS_IsException(result))
             memory_add(ctx, mem, value, result);
@@ -599,7 +599,7 @@ static JSValue structured_clone_internal(JSContext *ctx, JSValue value, CloneMem
     }
 
     /* Array */
-    if (JS_IsArray(value)) {
+    if (QJS_EXTENSION_IS_ARRAY(ctx, value)) {
         JSValue result = JS_NewArray(ctx);
         if (JS_IsException(result)) return JS_EXCEPTION;
 

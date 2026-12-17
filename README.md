@@ -875,3 +875,16 @@ See [`examples/browser/`](./examples/browser/) for a complete Vite demo app.
 The quickjs-wasi wrapper is licensed under the [MIT License](./LICENSE), copyright (c) 2026 Vercel, Inc. The root `LICENSE` file contains the canonical copyright and permission notice and is included in the npm package.
 
 The bundled QuickJS-NG engine and other third-party components retain their own copyright and license notices. The wrapper's notice does not replace those upstream notices.
+
+### Compact continuation support
+
+Compact continuation checkpointing (`c/quickjs-checkpoint.c` + the minimal `c/quickjs-ng-checkpoint.patch` applied to `quickjs-ng/quickjs.{c,h}` during `make`) is built directly into the unified QuickJS-NG reactor (`quickjs.wasm`) and its standard native extensions (`extensions/*/*.so`). `make compact` and `make compact-extensions` are kept as aliases for `quickjs.wasm` and the standard extensions, and the `./compact/*` package exports point to the same unified binaries.
+
+Load the reactor through the `wasm` option and use `vm.writeContinuation(root)` to serialize the graph reachable from a guest root. In a fresh VM using the same build, `vm.readContinuation(bytes)` returns the restored root. The checkpoint carries executable bytecode, so only restore authenticated bytes from a compatible build.
+
+To run the native ASAN/UBSAN and WASM checkpoint tests after building the reactor:
+
+```sh
+make test-checkpoint-native
+pnpm exec vitest run test/compact-continuation.test.ts
+```

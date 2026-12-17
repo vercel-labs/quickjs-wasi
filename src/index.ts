@@ -431,6 +431,14 @@ interface QuickJSExports {
   qjs_set_prop_value(objPtr: number, keyPtr: number, valPtr: number): number;
 
   // ArrayBuffer / TypedArray
+  qjs_get_global_lexical_object?(): number;
+  qjs_set_continuation_realm_references?(valuesPtr: number): number;
+  qjs_get_changed_continuation_realm_references?(): number;
+  qjs_load_continuation_code?(codePtr: number, codeLen: number, filenamePtr: number): number;
+  qjs_run_continuation_code?(): number;
+  qjs_restore_global_lexical_object?(valuePtr: number): number;
+  qjs_write_continuation?(rootPtr: number): number;
+  qjs_read_continuation?(bufferPtr: number): number;
   qjs_new_array_buffer(dataPtr: number, len: number): number;
   qjs_get_bytes(valPtr: number, lenOutPtr: number, errOutPtr: number): number;
   qjs_new_uint8_array(dataPtr: number, len: number): number;
@@ -1564,6 +1572,96 @@ export class QuickJS {
     } finally {
       this.exports.wasm_free(ptr);
     }
+  }
+
+  /** Whether this reactor supports compact continuation checkpoints. */
+  get supportsContinuations(): boolean {
+    this.assertNotDisposed();
+    return typeof this.exports.qjs_write_continuation === 'function' &&
+      typeof this.exports.qjs_read_continuation === 'function';
+  }
+
+  /** Install the embedding's private, ordered pristine-realm references. */
+  setContinuationRealmReferences(values: JSValueHandle): void {
+    this.assertNotDisposed();
+    const set = this.exports.qjs_set_continuation_realm_references;
+    if (!set) throw new Error('This QuickJS build does not support realm checkpoints');
+    if (values.vm !== this || values.disposed) throw new Error('Invalid realm references handle');
+    this.throwIfException(new JSValueHandle(this, set(values.ptr))).dispose();
+  }
+
+  /**
+   * Indices of the realm references whose own properties, prototype, or
+   * extensibility may have changed since they were installed. Every changed
+   * reference is included. An unchanged one can be.
+   */
+  getChangedContinuationRealmReferences(): JSValueHandle {
+    this.assertNotDisposed();
+    const get = this.exports.qjs_get_changed_continuation_realm_references;
+    if (!get) throw new Error('This QuickJS build does not support realm checkpoints');
+    return this.throwIfException(new JSValueHandle(this, get()));
+  }
+
+  /**
+   * Compile a script that checkpoints refer to instead of storing its
+   * functions. Set the realm references first. Only a VM of the same engine
+   * build that loaded the same source and filename can read such a checkpoint.
+   */
+  loadContinuationCode(code: string, filename: string): void {
+    this.assertNotDisposed();
+    const load = this.exports.qjs_load_continuation_code;
+    if (!load) throw new Error('This QuickJS build does not support checkpoint code references');
+    const codeStr = this.writeString(code);
+    const fnStr = this.writeString(filename);
+    const resultPtr = load(codeStr.ptr, codeStr.len, fnStr.ptr);
+    this.exports.wasm_free(codeStr.ptr);
+    this.exports.wasm_free(fnStr.ptr);
+    this.throwIfException(new JSValueHandle(this, resultPtr)).dispose();
+  }
+
+  /** Evaluate the script from `loadContinuationCode()`. */
+  runContinuationCode(): JSValueHandle {
+    this.assertNotDisposed();
+    const run = this.exports.qjs_run_continuation_code;
+    if (!run) throw new Error('This QuickJS build does not support checkpoint code references');
+    return this.throwIfException(new JSValueHandle(this, run()));
+  }
+
+  /** Get the global lexical bindings to include in a context checkpoint. */
+  getGlobalLexicalObject(): JSValueHandle {
+    this.assertNotDisposed();
+    const get = this.exports.qjs_get_global_lexical_object;
+    if (!get) throw new Error('This QuickJS build does not support lexical checkpoints');
+    return this.throwIfException(new JSValueHandle(this, get()));
+  }
+
+  /** Install lexical bindings from a compatible, authenticated checkpoint. */
+  restoreGlobalLexicalObject(value: JSValueHandle): void {
+    this.assertNotDisposed();
+    const restore = this.exports.qjs_restore_global_lexical_object;
+    if (!restore) throw new Error('This QuickJS build does not support lexical checkpoints');
+    if (value.vm !== this || value.disposed) throw new Error('Invalid global lexical handle');
+    this.throwIfException(new JSValueHandle(this, restore(value.ptr))).dispose();
+  }
+
+  /** Encode the suspended continuation graph reachable from a guest value. */
+  writeContinuation(root: JSValueHandle): Uint8Array {
+    this.assertNotDisposed();
+    const write = this.exports.qjs_write_continuation;
+    if (!write) throw new Error('This QuickJS build does not support compact continuations');
+    if (root.vm !== this) throw new Error('writeContinuation: handle belongs to a different VM');
+    if (root.disposed) throw new Error('writeContinuation: handle has been disposed');
+    using buffer = this.throwIfException(new JSValueHandle(this, write(root.ptr)));
+    return new Uint8Array(buffer.toArrayBuffer());
+  }
+
+  /** Restore a checkpoint from the same engine build. Bytes must be trusted. */
+  readContinuation(bytes: Uint8Array): JSValueHandle {
+    this.assertNotDisposed();
+    const read = this.exports.qjs_read_continuation;
+    if (!read) throw new Error('This QuickJS build does not support compact continuations');
+    using buffer = this.newArrayBuffer(bytes);
+    return this.throwIfException(new JSValueHandle(this, read(buffer.ptr)));
   }
 
   /**
@@ -3443,6 +3541,7 @@ export class JSValueHandle {
     } finally {
       e.wasm_free(out);
     }
+
   }
 
   /**

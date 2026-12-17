@@ -1,0 +1,107 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -619,8 +619,14 @@
+                              const char *input, size_t input_len,
+                              const char *filename, int line, int flags, int scope_idx);
+     void *user_opaque;
++    struct JSCheckpointContext *checkpoint; /* see quickjs-checkpoint.c, may be NULL */
+ };
+ 
++typedef struct JSCheckpointContext JSCheckpointContext;
++static void js_checkpoint_free(JSRuntime *rt, JSCheckpointContext *s);
++static void js_checkpoint_mark(JSRuntime *rt, JSCheckpointContext *s,
++                               JS_MarkFunc *mark_func);
++
+ typedef union JSFloat64Union {
+     double d;
+     uint64_t u64;
+@@ -3032,6 +3038,8 @@
+ 
+     if (ctx->regexp_result_shape)
+         mark_func(rt, &ctx->regexp_result_shape->header);
++
++    js_checkpoint_mark(rt, ctx->checkpoint, mark_func);
+ }
+ 
+ void JS_FreeContext(JSContext *ctx)
+@@ -3073,6 +3081,8 @@
+ #endif
+ 
+     js_free_modules(ctx, JS_FREE_MODULE_ALL);
++    js_checkpoint_free(rt, ctx->checkpoint);
++    ctx->checkpoint = NULL;
+ 
+     JS_FreeValue(ctx, ctx->global_obj);
+     JS_FreeValue(ctx, ctx->global_var_obj);
+@@ -38574,6 +38584,7 @@
+     bool allow_reference;
+     bool allow_source;
+     bool allow_debug;
++    bool skip_cpool; /* do not write the constants of the functions */
+     uint32_t first_atom;
+     uint32_t *atom_to_idx;
+     int atom_to_idx_size;
+@@ -38912,7 +38923,7 @@
+ 
+     // write constant pool before code so code can be disassembled
+     // on the fly at read time
+-    for(i = 0; i < b->cpool_count; i++) {
++    for(i = 0; i < b->cpool_count && !s->skip_cpool; i++) {
+         if (JS_WriteObjectRec(s, b->cpool[i]))
+             goto fail;
+     }
+@@ -39411,6 +39422,7 @@
+     bool allow_sab;
+     bool allow_bytecode;
+     bool allow_reference;
++    bool skip_cpool; /* the constants of the functions are not present */
+     /* object references */
+     JSObject **objects;
+     int objects_count;
+@@ -39935,7 +39947,7 @@
+         }
+         bc_read_trace(s, "}\n");
+     }
+-    if (b->cpool_count != 0) {
++    if (b->cpool_count != 0 && !s->skip_cpool) {
+         bc_read_trace(s, "cpool {\n");
+         for(i = 0; i < b->cpool_count; i++) {
+             JSValue val;
+@@ -65023,6 +65035,8 @@
+     return rv;
+ }
+ 
++#include "quickjs-checkpoint.c"
++
+ #undef malloc
+ #undef free
+ #undef realloc
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -1506,6 +1506,26 @@
+ 
+ /* Integration point for quickjs-libc.c, not for public use. */
+ JS_EXTERN uintptr_t js_std_cmd(int cmd, ...);
++
++/* Checkpoints: save a value with everything it references, including
++   suspended async functions and generators, and restore it in another
++   runtime. */
++JS_EXTERN int JS_SetContinuationRealmReferences(JSContext *ctx, JSValueConst values);
++JS_EXTERN JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx);
++JS_EXTERN uint8_t *JS_WriteContinuation(JSContext *ctx, size_t *psize, JSValueConst obj);
++JS_EXTERN JSValue JS_ReadContinuation(JSContext *ctx, const uint8_t *buf, size_t buf_len);
++JS_EXTERN int JS_LoadContinuationCode(JSContext *ctx, const char *input, size_t input_len,
++                                      const char *filename);
++JS_EXTERN JSValue JS_RunContinuationCode(JSContext *ctx);
++JS_EXTERN JSValue JS_GetGlobalLexicalObject(JSContext *ctx);
++JS_EXTERN int JS_RestoreGlobalLexicalObject(JSContext *ctx, JSValueConst val);
++JS_EXTERN int JS_RegisterContinuationFunction(JSContext *ctx, const char *name,
++                                              JSCFunctionData *func);
++typedef JSValue JSContinuationClassWrite(JSContext *ctx, JSValueConst obj);
++typedef int JSContinuationClassRead(JSContext *ctx, JSValueConst obj, JSValueConst state);
++JS_EXTERN int JS_RegisterContinuationClass(JSContext *ctx, const char *name, JSClassID class_id,
++                                           JSContinuationClassWrite *write,
++                                           JSContinuationClassRead *read);
+ 
+ #ifdef __cplusplus
+ } /* extern "C" { */
