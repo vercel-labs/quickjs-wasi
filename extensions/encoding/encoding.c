@@ -228,7 +228,8 @@ static int32_t utf8_handler(UTF8DecoderState *st, int byte_or_eof,
     /* Step 1: end-of-queue with pending bytes = error */
     if (byte_or_eof < 0) {
         if (st->bytes_needed != 0) {
-            st->bytes_needed = 0;
+            /* A checkpoint after this flush must not retain a partial sequence. */
+            utf8_decoder_reset(st);
             return HANDLER_ERROR;
         }
         return HANDLER_FINISHED;
@@ -261,11 +262,7 @@ static int32_t utf8_handler(UTF8DecoderState *st, int byte_or_eof,
 
     /* Step 4: byte out of range -> error + restore */
     if (byte < st->lower_boundary || byte > st->upper_boundary) {
-        st->code_point = 0;
-        st->bytes_needed = 0;
-        st->bytes_seen = 0;
-        st->lower_boundary = 0x80;
-        st->upper_boundary = 0xBF;
+        utf8_decoder_reset(st);
         *restore_byte = 1;
         return HANDLER_ERROR;
     }

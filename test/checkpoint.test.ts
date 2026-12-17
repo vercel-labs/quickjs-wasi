@@ -134,6 +134,23 @@ describe('checkpoint parity with uninterrupted execution and full snapshots', ()
       expected: { calls: ['?page=2'], result: ['€', 3] },
     },
     {
+      name: 'UTF-8 decoders after a truncated sequence is flushed',
+      script: `
+        (async () => {
+          const decoder = new TextDecoder();
+          const fatal = new TextDecoder('utf-8', { fatal: true });
+          const truncated = new Uint8Array([0xe2, 0x82]);
+          record(decoder.decode(truncated));
+          fatal.decode(truncated, { stream: true });
+          try { fatal.decode(); } catch (error) { record(error.name); }
+          await gate.promise;
+          const complete = new Uint8Array([0xe2, 0x82, 0xac]);
+          state.result = [decoder.decode(complete), fatal.decode(complete)];
+        })();
+      `,
+      expected: { calls: ['\uFFFD', 'TypeError'], result: ['€', '€'] },
+    },
+    {
       name: 'property order, getters, symbols and changes to hidden prototypes',
       script: `
         let reads = 0;
