@@ -397,7 +397,7 @@ $(OUTPUT): $(ALL_OBJS)
 $(QJS_PATCHED_DIR)/.patched: $(QJS_DIR)/quickjs.c $(QJS_DIR)/quickjs.h $(QJS_CHECKPOINT_PATCH) | $(BUILD_DIR)
 	mkdir -p $(QJS_PATCHED_DIR)
 	cp $(QJS_DIR)/quickjs.c $(QJS_DIR)/quickjs.h $(QJS_PATCHED_DIR)/
-	patch -F 0 -p1 -d $(QJS_PATCHED_DIR) < $(QJS_CHECKPOINT_PATCH)
+	git apply --directory=$(QJS_PATCHED_DIR) $(QJS_CHECKPOINT_PATCH)
 	touch $@
 
 $(QJS_PATCHED_DIR)/quickjs.h $(QJS_PATCHED_DIR)/quickjs.c: $(QJS_PATCHED_DIR)/.patched
