@@ -44,6 +44,12 @@ jobs:
       - name: Build TypeScript
         run: pnpm run build:ts
 
+      - name: Resume a continuation from a build-time heap in a fresh process
+        run: |
+          node examples/checkpoint.mjs build
+          node examples/checkpoint.mjs start
+          test "$(node examples/checkpoint.mjs resume)" = 42
+
       - name: Run WASM tests including checkpoint parity
         run: pnpm test
 

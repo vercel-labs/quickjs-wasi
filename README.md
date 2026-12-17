@@ -508,23 +508,97 @@ let bytes: Uint8Array;
 }
 ```
 
+#### Restoring a continuation from a build-time heap snapshot
+
+For a workflow runner, store two artifacts with different lifetimes:
+
+| Artifact | Written | Read |
+|---|---|---|
+| `baseline.bin` (full heap) | Once per build, after compilation and before execution | By every invocation using that build |
+| `run-123.bin` (compact continuation) | When run 123 suspends | When run 123 resumes |
+
+Run [the complete example](./examples/checkpoint.mjs) from the repository root after `pnpm build` with Node.js 24 or later. Each command starts a new process:
+
+```sh
+node examples/checkpoint.mjs build   # Compile the order function into build/baseline.bin
+node examples/checkpoint.mjs start   # Supply a subtotal of 40 and save build/run-123.bin
+node examples/checkpoint.mjs resume  # Supply a shipping cost of 2 and print 42
+```
+
+**1. Build.** The script evaluates to a function that takes the subtotal and waits for a shipping quote. Snapshot the prepared VM before calling `run()`. Only the build needs the script source.
+
+```typescript
+import { readFile, writeFile } from 'node:fs/promises';
+import { QuickJS } from 'quickjs-wasi';
+
+const wasmBytes = await readFile(new URL(import.meta.resolve('quickjs-wasi/quickjs.wasm')));
+const baselinePath = 'build/baseline.bin';
+const runPath = 'build/run-123.bin';
+
+{
+  using vm = await QuickJS.create(wasmBytes);
+  using prepared = vm.prepareCheckpoint({
+    filename: 'order.js',
+    code: `
+      (subtotal => {
+        const gate = Promise.withResolvers();
+        const state = { resume: gate.resolve };
+        (async () => {
+          const shipping = await gate.promise;
+          state.total = subtotal + shipping;
+        })();
+        return state;
+      })
+    `,
+  });
+  await writeFile(baselinePath, vm.snapshotBytes());
+}
+```
+
+**2. Start a run.** Restore a private copy of the build's heap. Calling `prepareCheckpoint()` **without arguments** reopens its compiled script and reference table. `run()` evaluates the script for this new run. Save only the continuation when the guest is waiting.
+
+```typescript
+async function openVM() {
+  const baseline = QuickJS.deserializeSnapshot(await readFile(baselinePath));
+  return QuickJS.restore(baseline, wasmBytes);
+}
+
+{
+  using vm = await openVM();
+  using checkpoint = vm.prepareCheckpoint();
+  using order = checkpoint.run();
+  using subtotal = vm.newNumber(40);
+  using state = vm.callFunction(order, vm.undefined, subtotal);
+  vm.executePendingJobs();
+  await writeFile(runPath, checkpoint.capture(state));
+}
+```
+
+**3. Resume in another process.** `QuickJS.restore()` recreates the VM from the original build artifact. `checkpoint.restore()` then recovers the suspended run inside that VM. Skip `run()` on this path. Delivering the result and draining jobs lets the suspended function finish with its original subtotal.
+
+```typescript
+{
+  using vm = await openVM();
+  using checkpoint = vm.prepareCheckpoint();
+  using state = checkpoint.restore(await readFile(runPath));
+  using resolve = state.getProp('resume');
+  using shipping = vm.newNumber(2);
+  vm.callFunction(resolve, vm.undefined, shipping).dispose();
+  vm.executePendingJobs();
+  using total = state.getProp('total');
+  console.log(total.toNumber()); // 42
+}
+```
+
+Keep each run paired with its original build. A warm process can cache the deserialized baseline and compiled WASM module, then call `QuickJS.restore()` for each invocation. Re-register any [host callbacks](#host-callbacks-after-restore) on each restored VM before starting or resuming the run.
+
 #### What belongs in the baseline?
 
 Prepare the VM **before** evaluating JavaScript or calling guest functions or constructors. The first `prepareCheckpoint()` rejects a VM that already ran guest code. Start with `run()` or `restore(bytes)` once per VM. Without `code`, use `vm.evalCode()` after preparation; functions outside the prepared script may include their bytecode in the checkpoint. Preparation requires the `EVAL` intrinsic.
 
 The baseline is for built-ins and stable host references. Create mutable application state **after** preparation. For example, put `globalThis.cache = new Map()` and closures over mutable counters inside `code`. Otherwise their internal state could be confused with an object that already exists in every reader. You can capture repeatedly after resuming.
 
-To avoid even the compilation cost, take a full snapshot **after preparation and before execution**. Each clone has its own copy of the baseline:
-
-```typescript
-using base = await QuickJS.create(wasmBytes);
-using prepared = base.prepareCheckpoint(options);
-const image = base.snapshot();
-
-using vm = await QuickJS.restore(image, wasmBytes);
-using checkpoint = vm.prepareCheckpoint(); // Reuse the restored baseline.
-using state = checkpoint.restore(bytes);   // Or checkpoint.run() for a new run.
-```
+Every clone starts with the build VM's random state and performance time origin. If runs need distinct random streams or per-run clocks, install host bindings for those before execution and restore their run-specific state on each wake.
 
 Checkpoint bytes can contain executable code. Only restore trusted, authenticated bytes with the same engine build, extensions, intrinsics, source and filename. The compatibility check is not authentication. The experimental format can change between builds. Version 3 rejects earlier checkpoints. Use a fresh VM after a failed restore.
 
