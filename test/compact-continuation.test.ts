@@ -1,10 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { it, expect } from 'vitest';
 import { QuickJS } from '../src/index.ts';
-
-const wasmPath =
-  process.env.QUICKJS_COMPACT_WASM ??
-  new URL('../quickjs.wasm', import.meta.url).pathname;
+import { wasmBytes as wasm } from './helpers.ts';
 
 async function createWithReferences(wasm: Uint8Array) {
   const vm = await QuickJS.create({ wasm });
@@ -13,8 +10,7 @@ async function createWithReferences(wasm: Uint8Array) {
   return vm;
 }
 
-it.skipIf(!wasmPath)('restores a suspended promise and its Error stack in a fresh WASI VM', async () => {
-  const wasm = await readFile(wasmPath!);
+it('restores a suspended promise and its Error stack in a fresh WASI VM', async () => {
   let bytes: Uint8Array;
   let originalStack: string;
 
@@ -52,8 +48,7 @@ it.skipIf(!wasmPath)('restores a suspended promise and its Error stack in a fres
   expect(result.toString()).toBe(originalStack);
 });
 
-it.skipIf(!wasmPath)('rebinds a reachable host callback by name in the restored WASI VM', async () => {
-  const wasm = await readFile(wasmPath!);
+it('rebinds a reachable host callback by name in the restored WASI VM', async () => {
   let bytes: Uint8Array;
   {
     using vm = await createWithReferences(wasm);
@@ -94,13 +89,11 @@ it.skipIf(!wasmPath)('rebinds a reachable host callback by name in the restored 
   expect(result.toString()).toBe('fresh host');
 });
 
-const extensionsPath = process.env.QUICKJS_COMPACT_EXTENSIONS;
-it.skipIf(!wasmPath || !extensionsPath)('initializes the workflow native extensions in the compact reactor', async () => {
-  const wasm = await readFile(wasmPath!);
+it('initializes the standard native extensions in the compact reactor', async () => {
   const names = ['url', 'encoding', 'headers', 'structured-clone', 'crypto'];
   const extensions = await Promise.all(names.map(async name => ({
     name,
-    wasm: await readFile(`${extensionsPath}/${name}.so`),
+    wasm: await readFile(new URL(`../extensions/${name}/${name}.so`, import.meta.url)),
   })));
   using vm = await QuickJS.create({ wasm, extensions });
   using result = vm.evalCode(`
@@ -121,8 +114,7 @@ it.skipIf(!wasmPath || !extensionsPath)('initializes the workflow native extensi
   });
 });
 
-it.skipIf(!wasmPath)('reports realm references that changed, also after a memory snapshot', async () => {
-  const wasm = await readFile(wasmPath!);
+it('reports realm references that changed, also after a memory snapshot', async () => {
   using vm = await QuickJS.create({ wasm });
   expect(() => vm.getChangedContinuationRealmReferences()).toThrow('have not been set');
   using references = vm.evalCode(`
@@ -142,8 +134,7 @@ it.skipIf(!wasmPath)('reports realm references that changed, also after a memory
   expect(vm.dump(original)).toEqual([]);
 });
 
-it.skipIf(!wasmPath)('refers to loaded code from checkpoints, also after a memory snapshot', async () => {
-  const wasm = await readFile(wasmPath!);
+it('refers to loaded code from checkpoints, also after a memory snapshot', async () => {
   const code = `
     globalThis.makeCounter = (n) => ({ next: () => { /* counter-source */ return ++n; } });
     globalThis.counter = makeCounter(40);

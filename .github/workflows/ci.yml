@@ -29,6 +29,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Check the pinned QuickJS-NG engine under ASan and UBSan
+        run: make test-checkpoint-native
+
       - name: Setup wasi-sdk
         run: make setup
 
@@ -38,5 +41,5 @@ jobs:
       - name: Build TypeScript
         run: pnpm run build:ts
 
-      - name: Run tests
+      - name: Run WASM tests including checkpoint parity
         run: pnpm test

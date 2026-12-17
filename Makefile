@@ -397,7 +397,7 @@ $(OUTPUT): $(ALL_OBJS)
 $(QJS_PATCHED_DIR)/.patched: $(QJS_DIR)/quickjs.c $(QJS_DIR)/quickjs.h $(QJS_CHECKPOINT_PATCH) | $(BUILD_DIR)
 	mkdir -p $(QJS_PATCHED_DIR)
 	cp $(QJS_DIR)/quickjs.c $(QJS_DIR)/quickjs.h $(QJS_PATCHED_DIR)/
-	patch -p1 -d $(QJS_PATCHED_DIR) < $(QJS_CHECKPOINT_PATCH)
+	patch -F 0 -p1 -d $(QJS_PATCHED_DIR) < $(QJS_CHECKPOINT_PATCH)
 	touch $@
 
 $(QJS_PATCHED_DIR)/quickjs.h $(QJS_PATCHED_DIR)/quickjs.c: $(QJS_PATCHED_DIR)/.patched
@@ -414,7 +414,7 @@ $(BUILD_DIR)/interface.o: $(INTERFACE_SRC) $(QJS_PATCHED_DIR)/quickjs.h | $(BUIL
 
 .PHONY: test-checkpoint-native
 test-checkpoint-native: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.h $(QJS_CHECKPOINT_SRC)
-	cc -O1 -g -fsanitize=address,undefined -I$(QJS_PATCHED_DIR) -I$(QJS_DIR) -Ic -D_GNU_SOURCE \
+	cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I$(QJS_PATCHED_DIR) -I$(QJS_DIR) -Ic -D_GNU_SOURCE \
 		test/native/test_checkpoint.c $(QJS_PATCHED_DIR)/quickjs.c \
 		$(QJS_DIR)/dtoa.c $(QJS_DIR)/libregexp.c $(QJS_DIR)/libunicode.c \
 		-lm -lpthread -o $(BUILD_DIR)/test_checkpoint_ng
