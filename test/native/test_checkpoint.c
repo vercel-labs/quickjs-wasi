@@ -11,8 +11,9 @@
 #define FILENAME "test_checkpoint.js"
 
 static int failures;
-/* Set by the native test build when the writer emits a function definition. */
+/* Observations from the native test build of the writer. */
 bool checkpoint_test_embedded_bytecode;
+size_t checkpoint_test_weak_visits;
 
 static void print_exception(JSContext *ctx, const char *name)
 {
@@ -464,6 +465,30 @@ static void test_api(void)
     expect_error(ctx, JS_IsException(JS_GetChangedContinuationRealmReferences(ctx)),
                  "do not include a built-in object that was modified");
     free_context(ctx);
+
+    /* A weak value can make a different collection's key live. Count work
+       rather than elapsed time: one reachability check per entry, including
+       entries which are not part of the saved graph. */
+    {
+        ctx = new_context("", 0);
+        root = eval(ctx,
+            "const item = {}, owner = {}, omitted = {};"
+            "({ names: new WeakMap([[owner, 'Ada'], [omitted, 'unused']]),"
+            "   active: new WeakSet([owner]),"
+            "   owners: new WeakMap([[item, owner]]), item })");
+        checkpoint_test_weak_visits = 0;
+        buf = JS_WriteContinuation(ctx, &size, root);
+        if (!buf) {
+            print_exception(ctx, "weak entry work");
+        } else if (checkpoint_test_weak_visits != 4) {
+            printf("FAILED api: expected 4 weak entry visits, got %zu\n",
+                   checkpoint_test_weak_visits);
+            failures++;
+        }
+        js_free(ctx, buf);
+        JS_FreeValue(ctx, root);
+        free_context(ctx);
+    }
 
     /* stateless continuation classes (e.g. singleton native globals) */
     {

@@ -371,7 +371,7 @@ try {
 vm.evalCode('1 + 2').consume(h => h.toNumber()); // 3
 ```
 
-The handler is called approximately once per JS bytecode instruction, so it should be fast. When it returns `true`, the current execution is interrupted and throws a `JSException`. The VM remains usable after an interrupt.
+QuickJS checks the handler periodically during guest execution and compact checkpoint capture. Keep it fast. Returning `true` throws a `JSException`. An interrupted capture returns no bytes. You can reset the deadline and retry on the same VM.
 
 ### Timezone offset
 
@@ -610,7 +610,7 @@ The checkpoint preserves the guest's `Math.random()` position, `performance.time
 
 Capture between guest calls. The job queue belongs to the VM, so a checkpoint can include work outside the supplied root. ES module bindings and unregistered native state can prevent capture. All five built-in extensions (`url`, `encoding`, `headers`, `structured-clone`, and `crypto`) can be loaded in a checkpointed VM; stateless Web Crypto operations (`getRandomValues`, `randomUUID`, `subtle.digest`, etc.) work across checkpoints, while live `CryptoKey` instances are not serializable and cannot cross a checkpoint boundary. If the codec cannot represent the state, `capture()` throws.
 
-Host I/O and host closures live outside the VM. Re-register [host callbacks](#host-callbacks-after-restore) by name. The high-level API refuses capture during a guest call or while `newPromise()`, a bridged host promise or a host observer is pending (settle any `newPromise()` — even an abandoned one — with `resolve()` or `reject()` before calling `capture()`). For a portable wait, keep a guest-created resolver on the root as in the example above.
+Host I/O and host closures live outside the VM. Re-register [host callbacks](#host-callbacks-after-restore) by name. The high-level API refuses capture during a guest call or while `newPromise()`, a bridged host promise or a host observer is pending. Settle each `newPromise()` with `resolve()` or `reject()` before calling `capture()`, even if you disposed its handle. For a portable wait, keep a guest-created resolver on the root as in the example above.
 
 ### Host callbacks after restore
 

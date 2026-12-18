@@ -31,6 +31,12 @@
 #define CK_MAGIC   0x51
 #define CK_VERSION 3
 
+#ifdef JS_CHECKPOINT_TEST
+/* Test-only observations, never part of the reactor or wire format. */
+extern bool checkpoint_test_embedded_bytecode;
+extern size_t checkpoint_test_weak_visits;
+#endif
+
 #define BOOL  bool
 #define TRUE  true
 #define FALSE false
@@ -675,7 +681,8 @@ static BOOL js_is_same_representation(JSValueConst a, JSValueConst b)
     return JS_VALUE_GET_INT(a) == JS_VALUE_GET_INT(b);
 }
 
-static BOOL js_realm_object_is_unchanged(JSRealmBaseline *r, int idx)
+/* Return -1 on interruption, otherwise a boolean. */
+static int js_realm_object_is_unchanged(JSContext *ctx, JSRealmBaseline *r, int idx)
 {
     JSObject *p = r->objects.items[idx];
     JSRealmObject *state = &r->states[idx];
@@ -691,6 +698,8 @@ static BOOL js_realm_object_is_unchanged(JSRealmBaseline *r, int idx)
         return FALSE;
     count = 0;
     for(i = 0; i < p->shape->prop_count; i++, prs++) {
+        if (js_poll_interrupts(ctx))
+            return -1;
         if (prs->atom == JS_ATOM_NULL)
             continue;
         if (rp[count].atom != prs->atom || rp[count].flags != prs->flags ||
@@ -774,7 +783,12 @@ JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx)
             JS_FreeValue(ctx, ret);
             return JS_ThrowTypeError(ctx, "cannot checkpoint a mutable realm reference");
         }
-        if (js_realm_object_is_unchanged(r, i))
+        int unchanged = js_realm_object_is_unchanged(ctx, r, i);
+        if (unchanged < 0 || js_poll_interrupts(ctx)) {
+            JS_FreeValue(ctx, ret);
+            return JS_EXCEPTION;
+        }
+        if (unchanged)
             continue;
         if (i >= r->reference_count) {
             JS_FreeValue(ctx, ret);
@@ -970,6 +984,14 @@ typedef struct CKMapIterPending {
     int64_t idx;
 } CKMapIterPending;
 
+/* Borrowed from the guest while GC is suspended. Neither a waiting key nor
+   its value is part of the saved graph until the key is reachable. */
+typedef struct CKWeakEntry {
+    JSValue key, value;
+    int owner, finrec_idx;
+    int next;
+} CKWeakEntry;
+
 typedef struct JSCheckpoint {
     JSContext *ctx;
     JSRealmBaseline *realm;
@@ -987,8 +1009,11 @@ typedef struct JSCheckpoint {
 
     /* writing: sections which are not the current one */
     CKSection shapes_out, weak_out, context_out;
-    JSPointerTable weak_objects;
-    JSPointerTable weak_done; /* weak entries already written */
+    JSPointerTable weak_keys; /* object or symbol pointer -> index in weak_heads */
+    int *weak_heads;
+    int weak_heads_size;
+    CKWeakEntry *waiting;
+    int waiting_count, waiting_size;
 
     /* objects of the registered classes and their saved state */
     JSValue *host_states; /* pairs object, state */
@@ -1086,12 +1111,31 @@ static int ck_length(JSCheckpoint *s, int *pv)
             return -1;                          \
     } while (0)
 
+/* Byte copies can be large even for a graph with just one node. */
+static int ck_append(JSContext *ctx, DynBuf *out, const uint8_t *buf, size_t size)
+{
+    const size_t interval = 64 * 1024;
+    while (size) {
+        size_t chunk = size;
+        if (ctx->rt->interrupt_handler && size > interval) {
+            CK(__js_poll_interrupts(ctx));
+            chunk = interval;
+        }
+        if (dbuf_put(out, buf, chunk)) {
+            JS_ThrowOutOfMemory(ctx);
+            return -1;
+        }
+        buf += chunk;
+        size -= chunk;
+    }
+    return 0;
+}
+
 static int ck_bytes(JSCheckpoint *s, uint8_t *buf, size_t size)
 {
     if (s->reading)
         return bc_get_buf(&s->r, buf, size);
-    dbuf_put(&s->w.dbuf, buf, size);
-    return 0;
+    return ck_append(s->ctx, &s->w.dbuf, buf, size);
 }
 
 static int ck_atom(JSCheckpoint *s, JSAtom *patom)
@@ -1154,6 +1198,8 @@ static int ck_node(JSCheckpoint *s, void **pptr, int kind, JSAtom name)
 {
     int idx = -1;
 
+    if (!s->reading)
+        CK(js_poll_interrupts(s->ctx));
     if (!s->reading && *pptr) {
         idx = ck_add_node(s, *pptr, kind, name);
         if (idx < 0)
@@ -1226,6 +1272,7 @@ static int ck_put_value(JSCheckpoint *s, JSValueConst val)
     JSObject *p;
     int idx;
 
+    CK(js_poll_interrupts(ctx));
     switch(JS_VALUE_GET_NORM_TAG(val)) {
     case JS_TAG_OBJECT:
         p = JS_VALUE_GET_OBJ(val);
@@ -1526,6 +1573,10 @@ static int ck_put_shape(JSCheckpoint *s, JSShape *sh)
     if (ck_object(s, &sh->proto) || ck_count(s, &count, INT32_MAX))
         idx = -1;
     for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count && idx >= 0; i++, prs++) {
+        if (js_poll_interrupts(s->ctx)) {
+            idx = -1;
+            break; /* restore the active section before returning */
+        }
         if (prs->atom == JS_ATOM_NULL)
             continue;
         if (bc_put_atom(&s->w, prs->atom))
@@ -1653,6 +1704,7 @@ static int ck_properties(JSCheckpoint *s, JSObject *p)
         v = ((int64_t)idx << 3) | p->extensible | (p->is_constructor << 1) | (p->fast_array << 2);
         CK(ck_int(s, &v));
         for(i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+            CK(js_poll_interrupts(ctx));
             if (prs->atom != JS_ATOM_NULL)
                 CK(ck_property(s, &p->prop[i], prs->flags));
         }
@@ -1887,6 +1939,9 @@ static int ck_typed_array(JSCheckpoint *s, JSObject *p)
     return 0;
 }
 
+static int ck_visit_weak_entry(JSCheckpoint *s, JSObject *owner, int finrec_idx,
+                               JSValueConst key, JSValueConst value);
+
 static int ck_map(JSCheckpoint *s, JSObject *p)
 {
     JSMapState *map = p->u.map_state;
@@ -1894,18 +1949,21 @@ static int ck_map(JSCheckpoint *s, JSObject *p)
     struct list_head *el;
     int i, n;
 
-    if (map->is_weak) {
-        if (s->reading)
-            return 0;
-        return js_pointer_add(s->ctx, &s->weak_objects, p) < 0 ? -1 : 0;
-    }
+    if (map->is_weak && s->reading)
+        return 0;
     n = map->record_count;
-    CK(ck_length(s, &n));
+    if (!map->is_weak)
+        CK(ck_length(s, &n));
     if (!s->reading) {
         list_for_each(el, &map->records) {
+            CK(js_poll_interrupts(s->ctx));
             mr = list_entry(el, JSMapRecord, link);
             if (mr->empty)
                 continue;
+            if (map->is_weak) {
+                CK(ck_visit_weak_entry(s, p, 0, mr->key, mr->value));
+                continue;
+            }
             CK(ck_value(s, &mr->key));
             CK(ck_value(s, &mr->value));
         }
@@ -1941,6 +1999,7 @@ static int ck_map_iterator(JSCheckpoint *s, JSObject *p)
             /* deleted records are not saved; count live records up to cur_record */
             map = JS_VALUE_GET_OBJ(obj)->u.map_state;
             list_for_each(el, &map->records) {
+                CK(js_poll_interrupts(s->ctx));
                 JSMapRecord *mr = list_entry(el, JSMapRecord, link);
                 if (!mr->empty)
                     idx++;
@@ -2064,8 +2123,10 @@ static int ck_async_generator(JSCheckpoint *s, JSObject *p)
         CK(ck_async_state_data(s, &g->func_state));
     }
     n = 0;
-    list_for_each(el, &g->queue)
+    list_for_each(el, &g->queue) {
+        CK(js_poll_interrupts(s->ctx));
         n++;
+    }
     CK(ck_length(s, &n));
     el = &g->queue;
     while (n-- > 0) {
@@ -2108,8 +2169,10 @@ static int ck_promise(JSCheckpoint *s, JSObject *p)
     CK(ck_value(s, &d->promise_result));
     for(i = 0; i < 2; i++) {
         n = 0;
-        list_for_each(el, &d->promise_reactions[i])
+        list_for_each(el, &d->promise_reactions[i]) {
+            CK(js_poll_interrupts(s->ctx));
             n++;
+        }
         CK(ck_length(s, &n));
         el = &d->promise_reactions[i];
         while (n-- > 0) {
@@ -2214,13 +2277,13 @@ static int ck_finalization_registry(JSCheckpoint *s, JSObject *p)
         init_list_head(&d->entries);
         d->ctx = ctx;
         d->cb = JS_UNDEFINED;
-    } else if (js_pointer_add(ctx, &s->weak_objects, p) < 0) {
-        return -1;
     }
     CK(ck_value(s, &d->cb));
     n = 0;
-    list_for_each(el, &d->entries)
+    list_for_each(el, &d->entries) {
+        CK(js_poll_interrupts(ctx));
         n++;
+    }
     CK(ck_length(s, &n));
     el = &d->entries;
     while (n-- > 0) {
@@ -2239,10 +2302,13 @@ static int ck_finalization_registry(JSCheckpoint *s, JSObject *p)
             el = el->next;
             fre = list_entry(el, JSFinRecEntry, link);
         }
-        if (js_pointer_add(ctx, &s->finrec_entries, fre) < 0)
+        int idx = js_pointer_add(ctx, &s->finrec_entries, fre);
+        if (idx < 0)
             return -1;
         CK(ck_value(s, &fre->held_val));
         CK(ck_value(s, &fre->token));
+        if (!s->reading)
+            CK(ck_visit_weak_entry(s, p, idx, fre->target, JS_UNDEFINED));
     }
     return 0;
 }
@@ -2253,7 +2319,10 @@ static int ck_weak_ref(JSCheckpoint *s, JSObject *p)
         p->u.opaque = &js_weakref_sentinel;
         return 0;
     }
-    return js_pointer_add(s->ctx, &s->weak_objects, p) < 0 ? -1 : 0;
+    JSWeakRefData *d = p->u.opaque;
+    if (!d || d == &js_weakref_sentinel)
+        return 0;
+    return ck_visit_weak_entry(s, p, 0, d->target, JS_UNDEFINED);
 }
 
 static int ck_unsupported_object(JSCheckpoint *s, JSObject *p)
@@ -2629,8 +2698,10 @@ static int ck_jobs(JSCheckpoint *s)
     int i, n = 0, func = 0;
 
     if (!s->reading) {
-        list_for_each(el, job_list)
+        list_for_each(el, job_list) {
+            CK(js_poll_interrupts(s->ctx));
             n++;
+        }
     }
     CK(ck_length(s, &n));
     el = job_list;
@@ -2675,6 +2746,9 @@ static BOOL ck_is_reachable(JSCheckpoint *s, JSValueConst val)
     JSObject *p;
     JSAtom atom;
 
+#ifdef JS_CHECKPOINT_TEST
+    checkpoint_test_weak_visits++;
+#endif
     if (JS_VALUE_GET_TAG(val) == JS_TAG_SYMBOL) {
         if (js_pointer_find(&s->realm->symbols, JS_VALUE_GET_PTR(val)) >= 0)
             return TRUE;
@@ -2691,51 +2765,58 @@ static BOOL ck_is_reachable(JSCheckpoint *s, JSValueConst val)
         p == JS_VALUE_GET_OBJ(s->ctx->global_obj);
 }
 
-/* 'entry' is the address of the entry */
-static int ck_put_weak_entry(JSCheckpoint *s, void *entry, JSObject *owner,
-                             int finrec_idx, JSValueConst key, JSValueConst value)
+static int ck_put_weak_entry(JSCheckpoint *s, CKWeakEntry *entry)
 {
-    int ret, idx;
+    int ret;
 
-    if (JS_IsUndefined(key) || !is_valid_weakref_target(key) || !ck_is_reachable(s, key) ||
-        js_pointer_find(&s->weak_done, entry) >= 0)
-        return 0;
-    if (js_pointer_add(s->ctx, &s->weak_done, entry) < 0)
-        return -1;
-    idx = js_pointer_find(&s->nodes, owner);
     ck_swap_section(s, &s->weak_out);
-    ret = ck_node_index(s, &idx) || ck_count(s, &finrec_idx, INT32_MAX) ||
-        ck_put_value(s, key) || ck_put_late_value(s, value);
+    ret = ck_node_index(s, &entry->owner) || ck_count(s, &entry->finrec_idx, INT32_MAX) ||
+        ck_put_value(s, entry->key) || ck_put_late_value(s, entry->value);
     ck_swap_section(s, &s->weak_out);
     return ret ? -1 : 0;
 }
 
-static int ck_put_weak_entries(JSCheckpoint *s)
+/* Each owner is visited once. Emit known keys immediately; otherwise index
+   the edge by key. Use indices because both arrays can move as they grow. */
+static int ck_visit_weak_entry(JSCheckpoint *s, JSObject *owner, int finrec_idx,
+                               JSValueConst key, JSValueConst value)
 {
-    struct list_head *el;
-    int i, j;
+    int idx;
+    if (!is_valid_weakref_target(key))
+        return 0;
+    CKWeakEntry entry = {
+        .owner = js_pointer_find(&s->nodes, owner),
+        .finrec_idx = finrec_idx, .key = key, .value = value,
+    };
+    if (ck_is_reachable(s, key))
+        return ck_put_weak_entry(s, &entry);
 
-    for(i = 0; i < s->weak_objects.count; i++) {
-        JSObject *p = s->weak_objects.items[i];
-        if (p->class_id == JS_CLASS_WEAK_REF) {
-            JSWeakRefData *d = p->u.opaque;
-            if (d && d != &js_weakref_sentinel)
-                CK(ck_put_weak_entry(s, d, p, 0, d->target, JS_UNDEFINED));
-        } else if (p->class_id == JS_CLASS_FINALIZATION_REGISTRY) {
-            JSFinalizationRegistryData *d = p->u.opaque;
-            list_for_each(el, &d->entries) {
-                JSFinRecEntry *fre = list_entry(el, JSFinRecEntry, link);
-                j = js_pointer_find(&s->finrec_entries, fre);
-                CK(ck_put_weak_entry(s, &fre->target, p, j, fre->target, JS_UNDEFINED));
-            }
-        } else {
-            JSMapState *map = p->u.map_state;
-            list_for_each(el, &map->records) {
-                JSMapRecord *mr = list_entry(el, JSMapRecord, link);
-                if (!mr->empty)
-                    CK(ck_put_weak_entry(s, mr, p, 0, mr->key, mr->value));
-            }
-        }
+    void *ptr = JS_VALUE_GET_PTR(key);
+    idx = js_pointer_find(&s->weak_keys, ptr);
+    if (idx < 0) {
+        idx = js_pointer_add(s->ctx, &s->weak_keys, ptr);
+        if (idx < 0 || js_expand_array(s->ctx, &s->weak_heads, &s->weak_heads_size, idx + 1))
+            return -1;
+        s->weak_heads[idx] = -1;
+    }
+    if (js_expand_array(s->ctx, &s->waiting, &s->waiting_size, s->waiting_count + 1))
+        return -1;
+    entry.next = s->weak_heads[idx];
+    s->waiting[s->waiting_count] = entry;
+    s->weak_heads[idx] = s->waiting_count++;
+    return 0;
+}
+
+/* Emitting a value appends any newly reachable objects/symbols to the
+   ordinary node/atom tables. Let the writer drain those queues iteratively. */
+static int ck_reach_weak_key(JSCheckpoint *s, void *ptr)
+{
+    int idx = js_pointer_find(&s->weak_keys, ptr);
+    if (idx >= 0) {
+        int i = s->weak_heads[idx];
+        s->weak_heads[idx] = -1;
+        for (; i >= 0; i = s->waiting[i].next)
+            CK(ck_put_weak_entry(s, &s->waiting[i]));
     }
     return 0;
 }
@@ -2856,6 +2937,7 @@ static int ck_put_atoms(JSCheckpoint *s)
 
     bc_put_leb128(w, w->idx_to_atom_count);
     for(i = 0; i < w->idx_to_atom_count; i++) {
+        CK(js_poll_interrupts(s->ctx));
         JSAtomStruct *p = s->ctx->rt->atom_array[w->idx_to_atom[i]];
         idx = js_pointer_find(&s->realm->symbols, p);
         if (idx >= 0) {
@@ -2947,22 +3029,24 @@ static int ck_put_definitions(JSCheckpoint *s)
 
     CK(ck_count(s, &s->nodes.count, INT32_MAX));
     for(i = 0; i < s->nodes.count; i++) {
+        CK(js_poll_interrupts(s->ctx));
         kind = s->infos[i].kind;
         CK(ck_count(s, &kind, INT32_MAX));
         if (kind == CK_NODE_GLOBAL_VAR || kind == CK_NODE_HOST_OBJECT)
             CK(ck_atom(s, &s->infos[i].name));
     }
     for(i = 0; i < s->nodes.count; i++) {
+        CK(js_poll_interrupts(s->ctx));
         if (s->infos[i].kind == CK_NODE_FUNCTION) {
 #ifdef JS_CHECKPOINT_TEST
             /* Preloading a bundle does not preclude runtime-created functions. */
-            extern bool checkpoint_test_embedded_bytecode;
             checkpoint_test_embedded_bytecode = true;
 #endif
             CK(JS_WriteFunctionTag(&s->w, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s->nodes.items[i])));
         }
     }
     for(i = 0; i < s->nodes.count; i++) {
+        CK(js_poll_interrupts(s->ctx));
         if (s->infos[i].kind >= CK_NODE_OBJECT) {
             JSObject *p = s->nodes.items[i];
             if (js_class_has_bytecode(p->class_id))
@@ -2971,6 +3055,7 @@ static int ck_put_definitions(JSCheckpoint *s)
         }
     }
     for(i = 0; i < s->nodes.count; i++) {
+        CK(js_poll_interrupts(s->ctx));
         if (s->infos[i].kind == CK_NODE_FRAME) {
             JSAsyncFunctionData *d = s->nodes.items[i];
             CK(ck_put_coroutine_def(s, &d->func_state, d->is_active));
@@ -3406,8 +3491,9 @@ static void ck_end(JSCheckpoint *s)
     js_pointer_free(rt, &s->strings);
     js_pointer_free(rt, &s->shapes);
     js_pointer_free(rt, &s->finrec_entries);
-    js_pointer_free(rt, &s->weak_objects);
-    js_pointer_free(rt, &s->weak_done);
+    js_pointer_free(rt, &s->weak_keys);
+    js_free(ctx, s->weak_heads);
+    js_free(ctx, s->waiting);
 }
 
 /* Realm references keep their identity, but not their initial bytes. Both
@@ -3415,6 +3501,8 @@ static void ck_end(JSCheckpoint *s)
 static int ck_realm_buffers(JSCheckpoint *s)
 {
     for (int i = 0; i < s->realm->objects.count; i++) {
+        if (!s->reading)
+            CK(js_poll_interrupts(s->ctx));
         JSObject *p = s->realm->objects.items[i];
         if (!ck_buffer_class(p->class_id))
             continue;
@@ -3441,6 +3529,7 @@ static int ck_put_context(JSCheckpoint *s)
     CK(ck_put_late_value(s, ctx->error_prepare_stack));
 
     for (int i = 0; i <= s->realm->objects.count; i++) {
+        CK(js_poll_interrupts(ctx));
         JSObject *p = i ? s->realm->objects.items[i - 1] : JS_VALUE_GET_OBJ(ctx->global_obj);
         /* Realm references are written by index, bypassing ck_host_object.
            A low-level writer need not have requested a property diff. */
@@ -3449,6 +3538,7 @@ static int ck_put_context(JSCheckpoint *s)
             return ck_unsupported_object(s, p);
         JSShapeProperty *props = get_shape_prop(p->shape);
         for (int j = 0; j < p->shape->prop_count; j++) {
+            CK(js_poll_interrupts(ctx));
             JSAtom atom = props[j].atom;
             if (atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_PRIVATE)
                 continue;
@@ -3542,6 +3632,7 @@ static int ck_write(JSCheckpoint *s, JSValueConst obj, DynBuf *out)
 {
     BCWriterState *w = &s->w;
     CKSection defs, header;
+    int next_atom = 0;
     int i, ret;
 
     CK(ck_put_value(s, obj));
@@ -3552,14 +3643,24 @@ static int ck_write(JSCheckpoint *s, JSValueConst obj, DynBuf *out)
     ret = ck_put_context(s);
     ck_swap_section(s, &s->context_out);
     CK(ret);
-    i = 0;
-    do {
-        for(; i < s->nodes.count; i++) {
-            CK(ck_find_definitions(s, i));
-            CK(ck_node_data(s, i));
+    for (i = 0; i < s->nodes.count; i++) {
+        CK(js_poll_interrupts(s->ctx));
+        CK(ck_find_definitions(s, i));
+        CK(ck_node_data(s, i));
+        if (s->weak_keys.count) {
+            if (s->infos[i].kind >= CK_NODE_HOST_OBJECT)
+                CK(ck_reach_weak_key(s, s->nodes.items[i]));
+            /* Symbols can also be discovered as property names. Process
+               appended atoms even when an entry did not add any nodes. */
+            while (next_atom < w->idx_to_atom_count) {
+                CK(js_poll_interrupts(s->ctx));
+                JSAtom atom = w->idx_to_atom[next_atom++];
+                JSAtomStruct *p = s->ctx->rt->atom_array[atom];
+                if (p->atom_type == JS_ATOM_TYPE_SYMBOL)
+                    CK(ck_reach_weak_key(s, p));
+            }
         }
-        CK(ck_put_weak_entries(s));
-    } while (i < s->nodes.count);
+    }
 
     i = -1; /* end of the weak entries */
     ck_swap_section(s, &s->weak_out);
@@ -3582,17 +3683,16 @@ static int ck_write(JSCheckpoint *s, JSValueConst obj, DynBuf *out)
         ret = ck_put_atoms(s);
         ck_swap_section(s, &header);
         *out = header.buf;
-        dbuf_put(out, defs.buf.buf, defs.buf.size);
-        dbuf_put(out, s->shapes_out.buf.buf, s->shapes_out.buf.size);
-        dbuf_put(out, w->dbuf.buf, w->dbuf.size);
-        dbuf_put(out, s->weak_out.buf.buf, s->weak_out.buf.size);
-        dbuf_put(out, s->context_out.buf.buf, s->context_out.buf.size);
-        if (dbuf_error(out) || dbuf_error(&defs.buf) || dbuf_error(&w->dbuf) ||
-            dbuf_error(&s->shapes_out.buf) || dbuf_error(&s->weak_out.buf) ||
-            dbuf_error(&s->context_out.buf)) {
+        if (!ret && (dbuf_error(out) || dbuf_error(&defs.buf) || dbuf_error(&w->dbuf) ||
+                     dbuf_error(&s->shapes_out.buf) || dbuf_error(&s->weak_out.buf) ||
+                     dbuf_error(&s->context_out.buf))) {
             JS_ThrowOutOfMemory(s->ctx);
             ret = -1;
         }
+        DynBuf *sections[] = { &defs.buf, &s->shapes_out.buf, &w->dbuf,
+                               &s->weak_out.buf, &s->context_out.buf };
+        for (i = 0; !ret && i < countof(sections); i++)
+            ret = ck_append(s->ctx, out, sections[i]->buf, sections[i]->size);
     }
     dbuf_free(&defs.buf);
     return ret ? -1 : 0;
@@ -3611,6 +3711,8 @@ uint8_t *JS_WriteContinuation(JSContext *ctx, size_t *psize, JSValueConst obj)
     s->ctx = ctx;
     s->realm = js_get_realm_baseline(ctx);
     if (!s->realm)
+        return NULL;
+    if (rt->interrupt_handler && __js_poll_interrupts(ctx))
         return NULL;
     s->w.ctx = ctx;
     s->w.allow_bytecode = TRUE;
