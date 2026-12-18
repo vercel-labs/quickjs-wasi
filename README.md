@@ -733,7 +733,6 @@ See [EXTENSIONS.md](./EXTENSIONS.md) for how to build your own extensions, how d
 | `vm.snapshot()` | Capture the entire VM state (including extension metadata) |
 | `vm.snapshotBytes()` | Capture a serialized snapshot with one linear memory copy |
 | `vm.experimental_prepareCheckpoint(options?)` | Prepare or reopen a [compact checkpoint](#compact-checkpoints) context |
-| `vm.experimental_supportsContinuations` | Whether the loaded WASM supports the low-level continuation codec |
 | `vm.getLinearMemorySize()` | Get the current linear memory size in bytes, excluding snapshot metadata |
 | `vm.registerHostCallback(name, fn)` | Re-register a host callback by name after restore |
 | `vm.dispose()` | Free the VM |

@@ -16,7 +16,6 @@ it('restores a suspended promise and its Error stack in a fresh WASI VM', async 
 
   {
     using vm = await createWithReferences(wasm);
-    expect(vm.experimental_supportsContinuations).toBe(true);
     using root = vm.evalCode(`
       (() => {
         const gate = Promise.withResolvers();

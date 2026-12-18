@@ -437,17 +437,17 @@ interface QuickJSExports {
   qjs_get_prop_value(objPtr: number, keyPtr: number): number;
   qjs_set_prop_value(objPtr: number, keyPtr: number, valPtr: number): number;
 
-  // Compact checkpoints (optional for older or custom reactors)
-  qjs_get_checkpoint_helper?(): number;
-  qjs_set_checkpoint_helper?(helperPtr: number): void;
-  qjs_get_global_lexical_object?(): number;
-  qjs_set_continuation_realm_references?(valuesPtr: number): number;
-  qjs_get_changed_continuation_realm_references?(): number;
-  qjs_load_continuation_code?(codePtr: number, codeLen: number, filenamePtr: number): number;
-  qjs_run_continuation_code?(): number;
-  qjs_restore_global_lexical_object?(valuePtr: number): number;
-  qjs_write_continuation?(rootPtr: number): number;
-  qjs_read_continuation?(bufferPtr: number): number;
+  // Compact checkpoints
+  qjs_get_checkpoint_helper(): number;
+  qjs_set_checkpoint_helper(helperPtr: number): void;
+  qjs_get_global_lexical_object(): number;
+  qjs_set_continuation_realm_references(valuesPtr: number): number;
+  qjs_get_changed_continuation_realm_references(): number;
+  qjs_load_continuation_code(codePtr: number, codeLen: number, filenamePtr: number): number;
+  qjs_run_continuation_code(): number;
+  qjs_restore_global_lexical_object(valuePtr: number): number;
+  qjs_write_continuation(rootPtr: number): number;
+  qjs_read_continuation(bufferPtr: number): number;
 
   // ArrayBuffer / TypedArray
   qjs_new_array_buffer(dataPtr: number, len: number): number;
@@ -1597,14 +1597,11 @@ export class QuickJS {
    */
   experimental_prepareCheckpoint(options?: CheckpointOptions): CheckpointContext {
     this.assertNotDisposed();
-    const { qjs_get_checkpoint_helper: get, qjs_set_checkpoint_helper: set } = this.exports;
-    if (!get || !set) throw new Error('This QuickJS build does not support prepared checkpoints');
-
-    let helper = this.throwIfException(new JSValueHandle(this, get()));
+    let helper = this.throwIfException(new JSValueHandle(this, this.exports.qjs_get_checkpoint_helper()));
     if (helper.isUndefined) {
       helper.dispose();
       helper = prepareRealm(this, options);
-      set(helper.ptr);
+      this.exports.qjs_set_checkpoint_helper(helper.ptr);
     } else if (options !== undefined) {
       helper.dispose();
       throw new Error('Checkpoint already prepared; omit options to reuse it');
@@ -1619,20 +1616,12 @@ export class QuickJS {
     });
   }
 
-  /** @experimental Whether this reactor supports the low-level continuation codec. */
-  get experimental_supportsContinuations(): boolean {
-    this.assertNotDisposed();
-    return typeof this.exports.qjs_write_continuation === 'function' &&
-      typeof this.exports.qjs_read_continuation === 'function';
-  }
-
   /** @experimental Install the embedding's private, ordered pristine-realm references. */
   experimental_setContinuationRealmReferences(values: JSValueHandle): void {
     this.assertNotDisposed();
-    const set = this.exports.qjs_set_continuation_realm_references;
-    if (!set) throw new Error('This QuickJS build does not support realm checkpoints');
     if (values.vm !== this || values.disposed) throw new Error('Invalid realm references handle');
-    this.throwIfException(new JSValueHandle(this, set(values.ptr))).dispose();
+    const ptr = this.exports.qjs_set_continuation_realm_references(values.ptr);
+    this.throwIfException(new JSValueHandle(this, ptr)).dispose();
   }
 
   /**
@@ -1643,9 +1632,8 @@ export class QuickJS {
    */
   experimental_getChangedContinuationRealmReferences(): JSValueHandle {
     this.assertNotDisposed();
-    const get = this.exports.qjs_get_changed_continuation_realm_references;
-    if (!get) throw new Error('This QuickJS build does not support realm checkpoints');
-    return this.throwIfException(new JSValueHandle(this, get()));
+    const ptr = this.exports.qjs_get_changed_continuation_realm_references();
+    return this.throwIfException(new JSValueHandle(this, ptr));
   }
 
   /**
@@ -1656,13 +1644,11 @@ export class QuickJS {
    */
   experimental_loadContinuationCode(code: string, filename: string): void {
     this.assertNotDisposed();
-    const load = this.exports.qjs_load_continuation_code;
-    if (!load) throw new Error('This QuickJS build does not support checkpoint code references');
     const codeStr = this.writeString(code);
     try {
       const fnStr = this.writeString(filename);
       try {
-        const resultPtr = load(codeStr.ptr, codeStr.len, fnStr.ptr);
+        const resultPtr = this.exports.qjs_load_continuation_code(codeStr.ptr, codeStr.len, fnStr.ptr);
         this.throwIfException(new JSValueHandle(this, resultPtr)).dispose();
       } finally {
         this.exports.wasm_free(fnStr.ptr);
@@ -1675,46 +1661,39 @@ export class QuickJS {
   /** @experimental Evaluate the script from `experimental_loadContinuationCode()`. */
   experimental_runContinuationCode(): JSValueHandle {
     this.assertNotDisposed();
-    const run = this.exports.qjs_run_continuation_code;
-    if (!run) throw new Error('This QuickJS build does not support checkpoint code references');
-    return this.throwIfException(new JSValueHandle(this, run()));
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_run_continuation_code()));
   }
 
   /** @experimental Get the global lexical bindings to include in a context checkpoint. */
   experimental_getGlobalLexicalObject(): JSValueHandle {
     this.assertNotDisposed();
-    const get = this.exports.qjs_get_global_lexical_object;
-    if (!get) throw new Error('This QuickJS build does not support lexical checkpoints');
-    return this.throwIfException(new JSValueHandle(this, get()));
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_get_global_lexical_object()));
   }
 
   /** @experimental Install lexical bindings from a compatible, authenticated checkpoint. */
   experimental_restoreGlobalLexicalObject(value: JSValueHandle): void {
     this.assertNotDisposed();
-    const restore = this.exports.qjs_restore_global_lexical_object;
-    if (!restore) throw new Error('This QuickJS build does not support lexical checkpoints');
     if (value.vm !== this || value.disposed) throw new Error('Invalid global lexical handle');
-    this.throwIfException(new JSValueHandle(this, restore(value.ptr))).dispose();
+    const ptr = this.exports.qjs_restore_global_lexical_object(value.ptr);
+    this.throwIfException(new JSValueHandle(this, ptr)).dispose();
   }
 
   /** @experimental Encode the suspended continuation graph reachable from a guest value. */
   experimental_writeContinuation(root: JSValueHandle): Uint8Array {
     this.assertNotDisposed();
-    const write = this.exports.qjs_write_continuation;
-    if (!write) throw new Error('This QuickJS build does not support compact continuations');
     if (root.vm !== this) throw new Error('experimental_writeContinuation: handle belongs to a different VM');
     if (root.disposed) throw new Error('experimental_writeContinuation: handle has been disposed');
-    using buffer = this.throwIfException(new JSValueHandle(this, write(root.ptr)));
+    const ptr = this.exports.qjs_write_continuation(root.ptr);
+    using buffer = this.throwIfException(new JSValueHandle(this, ptr));
     return new Uint8Array(buffer.toArrayBuffer());
   }
 
   /** @experimental Restore a checkpoint from the same engine build. Bytes must be trusted. */
   experimental_readContinuation(bytes: Uint8Array): JSValueHandle {
     this.assertNotDisposed();
-    const read = this.exports.qjs_read_continuation;
-    if (!read) throw new Error('This QuickJS build does not support compact continuations');
     using buffer = this.newArrayBuffer(bytes);
-    return this.throwIfException(new JSValueHandle(this, read(buffer.ptr)));
+    const ptr = this.exports.qjs_read_continuation(buffer.ptr);
+    return this.throwIfException(new JSValueHandle(this, ptr));
   }
 
   /**
