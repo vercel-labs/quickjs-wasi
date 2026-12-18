@@ -271,6 +271,33 @@ static void test_truncated_data(JSContext *ctx, const uint8_t *buf, size_t size,
     }
 }
 
+/* Single-byte bit flips must not leak, crash, or trigger UB in the checkpoint
+   codec itself. Upstream JS_ReadFunctionTag() assumes trusted bytecode, so
+   only run this on shared-code checkpoints that do not serialize bytecode. */
+static void test_mutated_data(JSContext *ctx, const uint8_t *buf, size_t size)
+{
+    static const uint8_t masks[] = { 0x01, 0x80, 0xff };
+    size_t i, step = size / 64 + 1;
+    uint8_t *copy = malloc(size ? size : 1);
+
+    if (!copy)
+        return;
+    for(i = 0; i < size; i += step) {
+        size_t m;
+        for(m = 0; m < sizeof(masks); m++) {
+            JSValue val;
+            memcpy(copy, buf, size);
+            copy[i] ^= masks[m];
+            val = JS_ReadContinuation(ctx, copy, size);
+            if (JS_IsException(val))
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            else
+                JS_FreeValue(ctx, val);
+        }
+    }
+    free(copy);
+}
+
 static void run_case(const char *source, int load_code, int idx)
 {
     JSContext *ctx = new_context(source, load_code), *ctx1;
@@ -338,6 +365,8 @@ static void run_case(const char *source, int load_code, int idx)
             js_free(ctx1, buf1);
         }
         test_truncated_data(ctx1, buf, size, name);
+        if (load_code && strcmp(name, "functions created at run time") != 0)
+            test_mutated_data(ctx1, buf, size);
     }
     free_context(ctx1);
     js_free(ctx, buf);
@@ -431,6 +460,85 @@ static void test_api(void)
     expect_error(ctx, JS_IsException(JS_GetChangedContinuationRealmReferences(ctx)),
                  "do not include a built-in object that was modified");
     free_context(ctx);
+
+    /* stateless continuation classes (e.g. singleton native globals) */
+    {
+        static const JSClassDef singleton_class = { "Singleton" };
+        JSClassID sid = 0, bad_id = 0;
+        JSRuntime *rt = JS_NewRuntime();
+        JSValue global, singleton, refs, changed;
+
+        ctx = JS_NewContext(rt);
+        JS_NewClassID(rt, &bad_id);
+        JS_NewClass(rt, bad_id, &singleton_class);
+        expect_error(ctx, JS_RegisterContinuationClass(ctx, "half-null", bad_id, box_write, NULL) < 0,
+                     "invalid continuation class");
+        expect_error(ctx, JS_RegisterContinuationClass(ctx, "half-null-2", bad_id, NULL, box_read) < 0,
+                     "invalid continuation class");
+        {
+            JSClassID stateful_id = 0;
+            JS_NewClassID(rt, &stateful_id);
+            JS_NewClass(rt, stateful_id, &box_class);
+            expect_error(ctx, JS_RegisterContinuationClass(ctx, "stateful-null", stateful_id, NULL, NULL) < 0,
+                         "invalid continuation class");
+        }
+
+        JS_NewClassID(rt, &sid);
+        JS_NewClass(rt, sid, &singleton_class);
+        if (JS_RegisterContinuationClass(ctx, "singleton", sid, NULL, NULL) < 0)
+            print_exception(ctx, "stateless class register");
+        singleton = JS_NewObjectClass(ctx, sid);
+        global = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, global, "singleton", singleton);
+        JS_FreeValue(ctx, global);
+        refs = JS_Eval(ctx, setup_code, strlen(setup_code), "setup.js", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(refs) || JS_SetContinuationRealmReferences(ctx, refs) < 0)
+            print_exception(ctx, "stateless class refs");
+        JS_FreeValue(ctx, refs);
+        changed = JS_GetChangedContinuationRealmReferences(ctx);
+        if (JS_IsException(changed))
+            print_exception(ctx, "stateless class unchanged");
+        JS_FreeValue(ctx, changed);
+        /* Attaching opaque data to a stateless singleton must still fail capture. */
+        JS_SetOpaque(singleton, (void *)1);
+        expect_error(ctx, JS_IsException(JS_GetChangedContinuationRealmReferences(ctx)),
+                     "mutable realm reference");
+        JS_SetOpaque(singleton, NULL);
+        /* Non-baseline stateless instances round-trip when opaque is NULL, and fail when opaque is set. */
+        {
+            JSValue extra = JS_NewObjectClass(ctx, sid);
+            uint8_t *extra_buf;
+            size_t extra_size;
+            JS_SetPropertyStr(ctx, extra, "tag", JS_NewInt32(ctx, 7));
+            extra_buf = JS_WriteContinuation(ctx, &extra_size, extra);
+            if (!extra_buf) {
+                print_exception(ctx, "stateless non-baseline write");
+            } else {
+                JSValue restored = JS_ReadContinuation(ctx, extra_buf, extra_size);
+                if (JS_IsException(restored)) {
+                    print_exception(ctx, "stateless non-baseline read");
+                } else {
+                    JSValue tag = JS_GetPropertyStr(ctx, restored, "tag");
+                    int32_t v = 0;
+                    JS_ToInt32(ctx, &v, tag);
+                    if (JS_GetClassID(restored) != sid || v != 7) {
+                        printf("FAILED api: stateless non-baseline round-trip\n");
+                        failures++;
+                    }
+                    JS_FreeValue(ctx, tag);
+                    JS_FreeValue(ctx, restored);
+                }
+                js_free(ctx, extra_buf);
+            }
+            JS_SetOpaque(extra, (void *)1);
+            extra_buf = JS_WriteContinuation(ctx, &extra_size, extra);
+            expect_error(ctx, extra_buf == NULL, "Singleton");
+            JS_SetOpaque(extra, NULL);
+            JS_FreeValue(ctx, extra);
+        }
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
 
     /* no references */
     {

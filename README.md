@@ -608,9 +608,9 @@ The checkpoint preserves the guest's `Math.random()` position, `performance.time
 
 `capture(root)` returns compact bytes for `restore(bytes)`. Each VM owns its memory. A guest `SharedArrayBuffer` and all of its views share one backing store in the restored VM, independent of the original and other restores. For buffers installed by the host before preparation, supply the same bindings in the reader. Restore updates their bytes in place, preserving existing handles.
 
-Capture between guest calls. The job queue belongs to the VM, so a checkpoint can include work outside the supplied root. ES module bindings and unregistered native state can prevent capture. If the codec cannot represent the state, `capture()` throws.
+Capture between guest calls. The job queue belongs to the VM, so a checkpoint can include work outside the supplied root. ES module bindings and unregistered native state can prevent capture. All five built-in extensions (`url`, `encoding`, `headers`, `structured-clone`, and `crypto`) can be loaded in a checkpointed VM; stateless Web Crypto operations (`getRandomValues`, `randomUUID`, `subtle.digest`, etc.) work across checkpoints, while live `CryptoKey` instances are not serializable and cannot cross a checkpoint boundary. If the codec cannot represent the state, `capture()` throws.
 
-Host I/O and host closures live outside the VM. Re-register [host callbacks](#host-callbacks-after-restore) by name. The high-level API refuses capture during a guest call or while `newPromise()`, a bridged host promise or a host observer is pending. For a portable wait, keep a guest-created resolver on the root as in the example above.
+Host I/O and host closures live outside the VM. Re-register [host callbacks](#host-callbacks-after-restore) by name. The high-level API refuses capture during a guest call or while `newPromise()`, a bridged host promise or a host observer is pending (settle any `newPromise()` — even an abandoned one — with `resolve()` or `reject()` before calling `capture()`). For a portable wait, keep a guest-created resolver on the root as in the example above.
 
 ### Host callbacks after restore
 

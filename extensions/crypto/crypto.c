@@ -2352,6 +2352,11 @@ int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
     /* ---- Register SubtleCrypto class ---- */
     QJS_EXTENSION_NEW_CLASS_ID(rt, &js_subtle_class_id);
     JS_NewClass(rt, js_subtle_class_id, &js_subtle_class);
+    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:subtle-crypto:v1",
+                                     js_subtle_class_id, NULL, NULL) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
 
     JSValue subtle_proto = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, subtle_proto, js_subtle_proto_funcs,
@@ -2378,6 +2383,12 @@ int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
     /* ---- Register Crypto class ---- */
     QJS_EXTENSION_NEW_CLASS_ID(rt, &js_crypto_class_id);
     JS_NewClass(rt, js_crypto_class_id, &js_crypto_class);
+    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:crypto:v1",
+                                     js_crypto_class_id, NULL, NULL) < 0) {
+        JS_FreeValue(ctx, subtle_obj);
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
 
     JSValue crypto_proto = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, crypto_proto, js_crypto_proto_funcs,

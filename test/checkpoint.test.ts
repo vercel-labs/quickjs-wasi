@@ -437,6 +437,95 @@ it('refuses to snapshot host-owned promise bridges until they settle', async () 
   expect(checkpoint.capture(root)).toBeInstanceOf(Uint8Array);
 });
 
+it('keeps refusing capture when a newPromise() handle is disposed without settling', async () => {
+  using vm = await QuickJS.create(wasm);
+  using checkpoint = vm.experimental_prepareCheckpoint({ code: '42' });
+  const deferred = vm.newPromise();
+  deferred.handle.dispose();
+  vm.runGC();
+  using root = checkpoint.run();
+  expect(() => checkpoint.capture(root)).toThrow('host promise');
+  deferred.reject(vm.undefined);
+  expect(checkpoint.capture(root)).toBeInstanceOf(Uint8Array);
+});
+
+it('captures and restores with all built-in extensions including crypto and structured-clone', async () => {
+  const allExtensions = ['url', 'headers', 'encoding', 'structured-clone', 'crypto'].map(name => ({
+    name,
+    wasm: new WebAssembly.Module(readFileSync(new URL(`../extensions/${name}/${name}.so`, import.meta.url))),
+  }));
+  const code = `
+    const gate = Promise.withResolvers();
+    const state = {
+      resume: gate.resolve,
+      cryptoRef: crypto,
+      subtleRef: crypto.subtle,
+      cloned: structuredClone({ items: [1, 2], nested: { ok: true } }),
+    };
+    crypto.marker = 'before';
+    (async () => {
+      const prefix = await gate.promise;
+      const bytes = new TextEncoder().encode(prefix + ':' + state.cloned.items.join(','));
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      state.uuid = crypto.randomUUID();
+      state.digestLen = digest.length;
+      state.marker = crypto.marker;
+      state.sameCrypto = state.cryptoRef === crypto && state.subtleRef === crypto.subtle;
+    })();
+    state
+  `;
+
+  let bytes: Uint8Array;
+  let baseline: Snapshot;
+  {
+    using vm = await QuickJS.create({ wasm, extensions: allExtensions });
+    using checkpoint = vm.experimental_prepareCheckpoint({ code, filename: 'all-ext.js' });
+    baseline = vm.snapshot();
+    using root = checkpoint.run();
+    vm.executePendingJobs();
+    bytes = checkpoint.capture(root);
+  }
+
+  for (const mode of ['fresh', 'clone'] as const) {
+    using vm = mode === 'fresh'
+      ? await QuickJS.create({ wasm, extensions: allExtensions })
+      : await QuickJS.restore(baseline, { wasm, extensions: allExtensions });
+    using checkpoint = mode === 'fresh'
+      ? vm.experimental_prepareCheckpoint({ code, filename: 'all-ext.js' })
+      : vm.experimental_prepareCheckpoint();
+    using root = checkpoint.restore(bytes);
+    using resume = root.getProp('resume');
+    using arg = vm.newString('ok');
+    vm.callFunction(resume, vm.undefined, arg).dispose();
+    vm.executePendingJobs();
+    using sameCrypto = root.getProp('sameCrypto');
+    using marker = root.getProp('marker');
+    using digestLen = root.getProp('digestLen');
+    using uuid = root.getProp('uuid');
+    using cloned = root.getProp('cloned');
+    expect(vm.dump(sameCrypto)).toBe(true);
+    expect(vm.dump(marker)).toBe('before');
+    expect(vm.dump(digestLen)).toBe(32);
+    expect(String(vm.dump(uuid))).toMatch(/^[0-9a-f-]{36}$/);
+    expect(vm.dump(cloned)).toEqual({ items: [1, 2], nested: { ok: true } });
+  }
+
+  // Live CryptoKey objects hold native PSA handles and must still be rejected cleanly.
+  {
+    using vm = await QuickJS.create({ wasm, extensions: allExtensions });
+    using checkpoint = vm.experimental_prepareCheckpoint();
+    using promise = vm.evalCode(
+      `crypto.subtle.generateKey({ name: 'AES-GCM', length: 128 }, false, ['encrypt'])`,
+    );
+    const settled = vm.resolvePromise(promise);
+    vm.executePendingJobs();
+    const res = await settled;
+    if ('error' in res) throw res.error;
+    using key = res.value;
+    expect(() => checkpoint.capture(key)).toThrow('CryptoKey');
+  }
+});
+
 it('requires the running host callback to return before capturing', async () => {
   using vm = await QuickJS.create(wasm);
   using checkpoint = vm.experimental_prepareCheckpoint();

@@ -3575,7 +3575,6 @@ export class JSValueHandle {
     } finally {
       e.wasm_free(out);
     }
-
   }
 
   /**

@@ -731,6 +731,19 @@ int JS_SetContinuationRealmReferences(JSContext *ctx, JSValueConst values)
     return 0;
 }
 
+static BOOL js_is_stateless_continuation_class(JSContext *ctx, JSClassID class_id)
+{
+    JSContinuationClass *c;
+
+    if (!ctx->checkpoint)
+        return FALSE;
+    for(c = ctx->checkpoint->classes; c; c = c->next) {
+        if (c->class_id == class_id)
+            return !c->write && !c->read;
+    }
+    return FALSE;
+}
+
 JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx)
 {
     JSRealmBaseline *r = js_get_realm_baseline(ctx);
@@ -751,7 +764,9 @@ JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx)
         JSObject *obj = r->objects.items[i];
         if (obj->class_id == JS_CLASS_PROMISE || obj->class_id == JS_CLASS_DATE ||
             (obj->class_id >= JS_CLASS_MAP && obj->class_id <= JS_CLASS_WEAKSET) ||
-            obj->class_id >= JS_CLASS_INIT_COUNT) {
+            (obj->class_id >= JS_CLASS_INIT_COUNT &&
+             (!js_is_stateless_continuation_class(ctx, obj->class_id) ||
+              obj->u.opaque != NULL))) {
             JS_FreeValue(ctx, ret);
             return JS_ThrowTypeError(ctx, "cannot checkpoint a mutable realm reference");
         }
@@ -863,9 +878,17 @@ int JS_RegisterContinuationClass(JSContext *ctx, const char *name, JSClassID cla
 
     if (!s)
         return -1;
-    if (class_id < JS_CLASS_INIT_COUNT || !JS_IsRegisteredClass(ctx->rt, class_id)) {
+    if (class_id < JS_CLASS_INIT_COUNT || !JS_IsRegisteredClass(ctx->rt, class_id) ||
+        (write == NULL) != (read == NULL)) {
         JS_ThrowTypeError(ctx, "invalid continuation class: %s", name);
         return -1;
+    }
+    if (!write) {
+        const JSClass *cl = &ctx->rt->class_array[class_id];
+        if (cl->finalizer || cl->gc_mark || cl->call || cl->exotic) {
+            JS_ThrowTypeError(ctx, "invalid continuation class: %s", name);
+            return -1;
+        }
     }
     atom = JS_NewAtom(ctx, name);
     if (atom == JS_ATOM_NULL)
@@ -2063,6 +2086,8 @@ static int ck_async_generator(JSCheckpoint *s, JSObject *p)
             req = list_entry(el, JSAsyncGeneratorRequest, link);
         }
         CK_FIELD(s, req->completion_type);
+        if (req->completion_type < GEN_MAGIC_NEXT || req->completion_type > GEN_MAGIC_THROW)
+            return ck_invalid(s);
         CK(ck_value(s, &req->result));
         CK(ck_value(s, &req->promise));
         CK(ck_values(s, req->resolving_funcs, 2));
@@ -2084,6 +2109,8 @@ static int ck_promise(JSCheckpoint *s, JSObject *p)
         init_list_head(&d->promise_reactions[1]);
     }
     CK_FIELD(s, d->promise_state);
+    if (d->promise_state < JS_PROMISE_PENDING || d->promise_state > JS_PROMISE_REJECTED)
+        return ck_invalid(s);
     CK_FIELD(s, d->is_handled);
     CK(ck_value(s, &d->promise_result));
     for(i = 0; i < 2; i++) {
@@ -2397,14 +2424,23 @@ static int ck_object_data(JSCheckpoint *s, JSObject *p)
 static int ck_host_object(JSCheckpoint *s, JSObject *p)
 {
     JSContext *ctx = s->ctx;
+    JSContinuationClass *c = ck_find_class(s, p->class_id);
     JSValue val = JS_UNDEFINED;
 
     if (!s->reading) {
-        val = ck_find_class(s, p->class_id)->write(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
-        if (JS_IsException(val))
-            return -1;
+        if (c->write) {
+            val = c->write(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+            if (JS_IsException(val))
+                return -1;
+        } else if (p->u.opaque != NULL) {
+            return ck_unsupported_object(s, p);
+        }
     } else {
         CK(ck_value(s, &val));
+        if (!c->read && !JS_IsUndefined(val)) {
+            JS_FreeValue(ctx, val);
+            return ck_invalid(s);
+        }
     }
     /* When writing, 'val' must stay alive because nodes are identified by
        their address. When reading, it is not complete yet. */
@@ -3647,7 +3683,8 @@ static int ck_read(JSCheckpoint *s, JSValue *pobj)
     }
     for(i = 0; i < s->host_state_count; i += 2) {
         JSValueConst obj = s->host_states[i];
-        if (ck_find_class(s, JS_GetClassID(obj))->read(s->ctx, obj, s->host_states[i + 1]) < 0)
+        JSContinuationClass *c = ck_find_class(s, JS_GetClassID(obj));
+        if (c->read && c->read(s->ctx, obj, s->host_states[i + 1]) < 0)
             return -1;
     }
     s->last_node = 0;

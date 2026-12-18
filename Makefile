@@ -423,13 +423,6 @@ test-checkpoint-native: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.
 		-lm -lpthread -o $(BUILD_DIR)/test_checkpoint_ng
 	$(BUILD_DIR)/test_checkpoint_ng test/native/test_checkpoint.js
 
-# Compact continuation support is built directly into quickjs-ng (`quickjs.wasm`)
-# and the standard extensions (`extensions/*/*.so`). Keep the `compact` and
-# `compact-extensions` aliases for existing build scripts.
-.PHONY: compact compact-extensions
-compact: check-wasi-sdk $(OUTPUT)
-compact-extensions: check-wasi-sdk $(EXT_URL_SO) $(EXT_ENC_SO) $(EXT_HDR_SO) $(EXT_SC_SO) $(EXT_CRYPTO_SO)
-
 # URL extension: compile C source
 $(EXT_URL_DIR)/url.o: $(EXT_URL_DIR)/url.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -I$(EXT_URL_DIR) -c -o $@ $<
@@ -496,7 +489,7 @@ $(EXT_CRYPTO_BUILD):
 	mkdir -p $(EXT_CRYPTO_BUILD)
 
 # Compile crypto.c (our extension code)
-$(EXT_CRYPTO_BUILD)/crypto.o: $(EXT_CRYPTO_DIR)/crypto.c $(QJS_PATCHED_DIR)/quickjs.h | $(EXT_CRYPTO_BUILD)
+$(EXT_CRYPTO_BUILD)/crypto.o: $(EXT_CRYPTO_DIR)/crypto.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h | $(EXT_CRYPTO_BUILD)
 	$(CC) $(EXT_CRYPTO_CFLAGS) -c -o $@ $<
 
 # Compile mbedTLS sources. We use VPATH-like pattern rules via a define+eval loop
