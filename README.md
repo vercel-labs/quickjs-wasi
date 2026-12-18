@@ -466,7 +466,7 @@ const restored = QuickJS.deserializeSnapshot(loaded);
 
 ### Compact checkpoints
 
-**Experimental.** Use `vm.prepareCheckpoint()` when many runs share a script. A [full snapshot](#snapshot-and-restore) copies linear memory. A compact checkpoint stores the state reachable from a guest value, global bindings, changes to built-ins and supported pending jobs. This includes suspended `async` functions, generators and captured variables. The checkpoint refers to the prepared script by position instead of copying it for each run.
+**Experimental.** Use `vm.experimental_prepareCheckpoint()` when many runs share a script. A [full snapshot](#snapshot-and-restore) copies linear memory. A compact checkpoint stores the state reachable from a guest value, global bindings, changes to built-ins and supported pending jobs. This includes suspended `async` functions, generators and captured variables. The checkpoint refers to the prepared script by position instead of copying it for each run.
 
 This example pauses at `await` in one VM and resolves the promise in a different VM:
 
@@ -489,7 +489,7 @@ const options = {
 let bytes: Uint8Array;
 {
   using vm = await QuickJS.create(wasmBytes);
-  using checkpoint = vm.prepareCheckpoint(options);
+  using checkpoint = vm.experimental_prepareCheckpoint(options);
   using state = checkpoint.run();
   vm.executePendingJobs();
   bytes = checkpoint.capture(state);
@@ -497,7 +497,7 @@ let bytes: Uint8Array;
 
 {
   using vm = await QuickJS.create(wasmBytes);
-  using checkpoint = vm.prepareCheckpoint(options);
+  using checkpoint = vm.experimental_prepareCheckpoint(options);
   using state = checkpoint.restore(bytes); // Do not run the script again.
   using resume = state.getProp('resume');
   using arg = vm.newNumber(2);
@@ -537,7 +537,7 @@ const runPath = 'build/run-123.bin';
 
 {
   using vm = await QuickJS.create(wasmBytes);
-  using prepared = vm.prepareCheckpoint({
+  using prepared = vm.experimental_prepareCheckpoint({
     filename: 'order.js',
     code: `
       (subtotal => {
@@ -555,7 +555,7 @@ const runPath = 'build/run-123.bin';
 }
 ```
 
-**2. Start a run.** Restore a private copy of the build's heap. Calling `prepareCheckpoint()` **without arguments** reopens its compiled script and reference table. `run()` evaluates the script for this new run. Save only the continuation when the guest is waiting.
+**2. Start a run.** Restore a private copy of the build's heap. Calling `experimental_prepareCheckpoint()` **without arguments** reopens its compiled script and reference table. `run()` evaluates the script for this new run. Save only the continuation when the guest is waiting.
 
 ```typescript
 async function openVM() {
@@ -565,7 +565,7 @@ async function openVM() {
 
 {
   using vm = await openVM();
-  using checkpoint = vm.prepareCheckpoint();
+  using checkpoint = vm.experimental_prepareCheckpoint();
   using order = checkpoint.run();
   using subtotal = vm.newNumber(40);
   using state = vm.callFunction(order, vm.undefined, subtotal);
@@ -579,7 +579,7 @@ async function openVM() {
 ```typescript
 {
   using vm = await openVM();
-  using checkpoint = vm.prepareCheckpoint();
+  using checkpoint = vm.experimental_prepareCheckpoint();
   using state = checkpoint.restore(await readFile(runPath));
   using resolve = state.getProp('resume');
   using shipping = vm.newNumber(2);
@@ -594,7 +594,7 @@ Keep each run paired with its original build. A warm process can cache the deser
 
 #### What belongs in the baseline?
 
-Prepare the VM **before** evaluating JavaScript or calling guest functions or constructors. The first `prepareCheckpoint()` rejects a VM that already ran guest code. Start with `run()` or `restore(bytes)` once per VM. Without `code`, use `vm.evalCode()` after preparation; functions outside the prepared script may include their bytecode in the checkpoint. Preparation requires the `EVAL` intrinsic.
+Prepare the VM **before** evaluating JavaScript or calling guest functions or constructors. The first `experimental_prepareCheckpoint()` rejects a VM that already ran guest code. Start with `run()` or `restore(bytes)` once per VM. Without `code`, use `vm.evalCode()` after preparation; functions outside the prepared script may include their bytecode in the checkpoint. Preparation requires the `EVAL` intrinsic.
 
 The baseline is for built-ins and stable host references. Create mutable application state **after** preparation. For example, put `globalThis.cache = new Map()` and closures over mutable counters inside `code`. Otherwise their internal state could be confused with an object that already exists in every reader. You can capture repeatedly after resuming.
 
@@ -732,8 +732,8 @@ See [EXTENSIONS.md](./EXTENSIONS.md) for how to build your own extensions, how d
 | `vm.hostToHandle(value)` | Convert a host value to a QuickJS handle |
 | `vm.snapshot()` | Capture the entire VM state (including extension metadata) |
 | `vm.snapshotBytes()` | Capture a serialized snapshot with one linear memory copy |
-| `vm.prepareCheckpoint(options?)` | Prepare or reopen a [compact checkpoint](#compact-checkpoints) context |
-| `vm.supportsContinuations` | Whether the loaded WASM supports the low-level continuation codec |
+| `vm.experimental_prepareCheckpoint(options?)` | Prepare or reopen a [compact checkpoint](#compact-checkpoints) context |
+| `vm.experimental_supportsContinuations` | Whether the loaded WASM supports the low-level continuation codec |
 | `vm.getLinearMemorySize()` | Get the current linear memory size in bytes, excluding snapshot metadata |
 | `vm.registerHostCallback(name, fn)` | Re-register a host callback by name after restore |
 | `vm.dispose()` | Free the VM |
@@ -750,18 +750,18 @@ See [EXTENSIONS.md](./EXTENSIONS.md) for how to build your own extensions, how d
 | `checkpoint.restore(bytes)` | `JSValueHandle` | Recover the root in an identically prepared VM |
 | `checkpoint.dispose()` | `void` | Release this context handle; also supports `using` |
 
-For embedders that manage their own globals, the following experimental low-level methods are an alternative to `prepareCheckpoint()`. Set up the same ordered, stable references before writing or reading. The low-level graph codec does not check the high-level preparation boundary or host promises, or apply changes to public global properties or built-ins. The embedder owns these responsibilities.
+For embedders that manage their own globals, the following experimental low-level methods are an alternative to `experimental_prepareCheckpoint()`. Set up the same ordered, stable references before writing or reading. The low-level graph codec does not check the high-level preparation boundary or host promises, or apply changes to public global properties or built-ins. The embedder owns these responsibilities.
 
 | Method | Purpose |
 |--------|---------|
-| `vm.setContinuationRealmReferences(values)` | Initialize the baseline with a guest array of distinct shared objects |
-| `vm.getChangedContinuationRealmReferences()` | Get a guest array of indices to check for changed property descriptors, prototype or extensibility |
-| `vm.loadContinuationCode(code, filename)` | Compile a shared script without running it |
-| `vm.runContinuationCode()` | Evaluate the loaded script and return its result handle |
-| `vm.getGlobalLexicalObject()` | Get the bindings for global `let`, `const` and `class` declarations |
-| `vm.restoreGlobalLexicalObject(value)` | Install the restored lexical bindings |
-| `vm.writeContinuation(root)` | Encode the graph and pending jobs to bytes |
-| `vm.readContinuation(bytes)` | Decode trusted bytes and return the root handle |
+| `vm.experimental_setContinuationRealmReferences(values)` | Initialize the baseline with a guest array of distinct shared objects |
+| `vm.experimental_getChangedContinuationRealmReferences()` | Get a guest array of indices to check for changed property descriptors, prototype or extensibility |
+| `vm.experimental_loadContinuationCode(code, filename)` | Compile a shared script without running it |
+| `vm.experimental_runContinuationCode()` | Evaluate the loaded script and return its result handle |
+| `vm.experimental_getGlobalLexicalObject()` | Get the bindings for global `let`, `const` and `class` declarations |
+| `vm.experimental_restoreGlobalLexicalObject(value)` | Install the restored lexical bindings |
+| `vm.experimental_writeContinuation(root)` | Encode the graph and pending jobs to bytes |
+| `vm.experimental_readContinuation(bytes)` | Decode trusted bytes and return the root handle |
 
 ### `QuickJSOptions`
 

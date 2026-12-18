@@ -30,8 +30,8 @@ export function prepareRealm(vm: QuickJS, options: CheckpointOptions = {}): JSVa
   const helper = vm.callFunction(factory, vm.undefined, references);
   try {
     using values = helper.getProp('references');
-    vm.setContinuationRealmReferences(values);
-    if (code !== undefined) vm.loadContinuationCode(code, filename);
+    vm.experimental_setContinuationRealmReferences(values);
+    if (code !== undefined) vm.experimental_loadContinuationCode(code, filename);
     return helper;
   } catch (error) {
     helper.dispose();
@@ -54,24 +54,24 @@ export function checkpointContext(
   return {
     run() {
       call('start').dispose();
-      return vm.runContinuationCode();
+      return vm.experimental_runContinuationCode();
     },
     capture(root) {
       if (helper.disposed) throw new Error('Checkpoint context has been disposed');
       if (root.vm !== vm || root.disposed) throw new Error('Invalid checkpoint root handle');
       assertHostIdle();
-      using changed = vm.getChangedContinuationRealmReferences();
-      using lexical = vm.getGlobalLexicalObject();
+      using changed = vm.experimental_getChangedContinuationRealmReferences();
+      using lexical = vm.experimental_getGlobalLexicalObject();
       // One graph preserves aliases between the root, globals and lexical bindings.
       using state = call('capture', root, changed, lexical);
-      return vm.writeContinuation(state);
+      return vm.experimental_writeContinuation(state);
     },
     restore(bytes) {
       call('start').dispose();
-      using state = vm.readContinuation(bytes);
+      using state = vm.experimental_readContinuation(bytes);
       call('restore', state).dispose();
       using lexical = state.getProp('lexical');
-      vm.restoreGlobalLexicalObject(lexical);
+      vm.experimental_restoreGlobalLexicalObject(lexical);
       return state.getProp('root');
     },
     dispose() { helper.dispose(); },

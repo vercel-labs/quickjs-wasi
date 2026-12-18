@@ -68,7 +68,7 @@ function advance(vm: QuickJS, root: JSValueHandle, command: unknown): string {
 
 it('preserves observable results through generated sequences of cold resumes', async () => {
   using base = await QuickJS.create(wasm);
-  using prepared = base.prepareCheckpoint({ code });
+  using prepared = base.experimental_prepareCheckpoint({ code });
   const image = base.snapshot();
 
   await fc.assert(fc.asyncProperty(operations, async commands => {
@@ -79,7 +79,7 @@ it('preserves observable results through generated sequences of cold resumes', a
     let bytes: Uint8Array;
     {
       using vm = await QuickJS.restore(image, wasm);
-      using checkpoint = vm.prepareCheckpoint();
+      using checkpoint = vm.experimental_prepareCheckpoint();
       using root = checkpoint.run();
       token = vm.exportHandle(root);
       heap = vm.snapshot();
@@ -95,7 +95,7 @@ it('preserves observable results through generated sequences of cold resumes', a
 
       // Alternate a freshly compiled reader and a clone of the original image.
       using compact = index % 2 ? await QuickJS.create(wasm) : await QuickJS.restore(image, wasm);
-      using checkpoint = compact.prepareCheckpoint(index % 2 ? { code } : undefined);
+      using checkpoint = compact.experimental_prepareCheckpoint(index % 2 ? { code } : undefined);
       using root = checkpoint.restore(bytes);
       expect(advance(compact, root, command)).toBe(expected);
       if (command) {

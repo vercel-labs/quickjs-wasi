@@ -8,7 +8,7 @@ const runPath = 'build/run-123.bin';
 
 async function build() {
   using vm = await QuickJS.create(wasmBytes);
-  using prepared = vm.prepareCheckpoint({
+  using prepared = vm.experimental_prepareCheckpoint({
     filename: 'order.js',
     code: `
       (subtotal => {
@@ -33,7 +33,7 @@ async function openVM() {
 
 async function start() {
   using vm = await openVM();
-  using checkpoint = vm.prepareCheckpoint();
+  using checkpoint = vm.experimental_prepareCheckpoint();
   using order = checkpoint.run();
   using subtotal = vm.newNumber(40);
   using state = vm.callFunction(order, vm.undefined, subtotal);
@@ -43,7 +43,7 @@ async function start() {
 
 async function resume() {
   using vm = await openVM();
-  using checkpoint = vm.prepareCheckpoint();
+  using checkpoint = vm.experimental_prepareCheckpoint();
   using state = checkpoint.restore(await readFile(runPath));
   using resolve = state.getProp('resume');
   using shipping = vm.newNumber(2);

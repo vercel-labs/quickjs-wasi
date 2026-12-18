@@ -69,7 +69,7 @@ async function compare(file, source, code) {
   let full, token, compact;
   {
     using vm = await QuickJS.create(wasm);
-    using checkpoint = vm.prepareCheckpoint(options);
+    using checkpoint = vm.experimental_prepareCheckpoint(options);
     using gate = checkpoint.run();
     vm.executePendingJobs();
     using paused = gate.getProp('paused');
@@ -85,7 +85,7 @@ async function compare(file, source, code) {
   }
   {
     using vm = await QuickJS.create(wasm);
-    using reader = vm.prepareCheckpoint(options);
+    using reader = vm.experimental_prepareCheckpoint(options);
     using gate = reader.restore(compact);
     resume(vm, gate);
   }

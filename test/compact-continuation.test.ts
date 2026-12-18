@@ -6,7 +6,7 @@ import { wasmBytes as wasm } from './helpers.ts';
 async function createWithReferences(wasm: Uint8Array) {
   const vm = await QuickJS.create({ wasm });
   using references = vm.evalCode('[Object]');
-  vm.setContinuationRealmReferences(references);
+  vm.experimental_setContinuationRealmReferences(references);
   return vm;
 }
 
@@ -16,7 +16,7 @@ it('restores a suspended promise and its Error stack in a fresh WASI VM', async 
 
   {
     using vm = await createWithReferences(wasm);
-    expect(vm.supportsContinuations).toBe(true);
+    expect(vm.experimental_supportsContinuations).toBe(true);
     using root = vm.evalCode(`
       (() => {
         const gate = Promise.withResolvers();
@@ -34,12 +34,12 @@ it('restores a suspended promise and its Error stack in a fresh WASI VM', async 
     using stack = root.getProp('expected');
     originalStack = stack.toString();
     expect(originalStack).toContain('workflow');
-    bytes = vm.writeContinuation(root);
+    bytes = vm.experimental_writeContinuation(root);
     expect(bytes.byteLength).toBeGreaterThan(0);
   }
 
   using vm = await createWithReferences(wasm);
-  using root = vm.readContinuation(bytes);
+  using root = vm.experimental_readContinuation(bytes);
   using gate = root.getProp('gate');
   using resolve = gate.getProp('resolve');
   using resolved = vm.callFunction(resolve, vm.undefined);
@@ -69,12 +69,12 @@ it('rebinds a reachable host callback by name in the restored WASI VM', async ()
         return state;
       })()
     `);
-    bytes = vm.writeContinuation(root);
+    bytes = vm.experimental_writeContinuation(root);
   }
 
   using vm = await createWithReferences(wasm);
   vm.registerHostCallback('workflow:resume', () => vm.newString('fresh host'));
-  using root = vm.readContinuation(bytes);
+  using root = vm.experimental_readContinuation(bytes);
   using callback = root.getProp('callback');
   using owner = callback.getProp('owner');
   using fromOwner = owner.getProp('callback');
@@ -116,21 +116,21 @@ it('initializes the standard native extensions in the compact reactor', async ()
 
 it('reports realm references that changed, also after a memory snapshot', async () => {
   using vm = await QuickJS.create({ wasm });
-  expect(() => vm.getChangedContinuationRealmReferences()).toThrow('have not been set');
+  expect(() => vm.experimental_getChangedContinuationRealmReferences()).toThrow('have not been set');
   using references = vm.evalCode(`
     globalThis.kept = { a: 1 };
     globalThis.edited = { a: 1 };
     [kept, edited]
   `);
-  vm.setContinuationRealmReferences(references);
-  using before = vm.getChangedContinuationRealmReferences();
+  vm.experimental_setContinuationRealmReferences(references);
+  using before = vm.experimental_getChangedContinuationRealmReferences();
   expect(vm.dump(before)).toEqual([]);
 
   using clone = await QuickJS.restore(vm.snapshot(), { wasm });
   clone.evalCode('edited.a = 2').dispose();
-  using changed = clone.getChangedContinuationRealmReferences();
+  using changed = clone.experimental_getChangedContinuationRealmReferences();
   expect(clone.dump(changed)).toEqual([1]);
-  using original = vm.getChangedContinuationRealmReferences();
+  using original = vm.experimental_getChangedContinuationRealmReferences();
   expect(vm.dump(original)).toEqual([]);
 });
 
@@ -141,21 +141,21 @@ it('refers to loaded code from checkpoints, also after a memory snapshot', async
   `;
   const create = async (source?: string) => {
     const vm = await createWithReferences(wasm);
-    if (source) vm.loadContinuationCode(source, 'bundle.js');
+    if (source) vm.experimental_loadContinuationCode(source, 'bundle.js');
     return vm;
   };
 
   using vm = await create();
-  expect(() => vm.runContinuationCode()).toThrow('has not been loaded');
-  expect(() => vm.loadContinuationCode('let = ;', 'bundle.js')).toThrow();
-  vm.loadContinuationCode(code, 'bundle.js');
+  expect(() => vm.experimental_runContinuationCode()).toThrow('has not been loaded');
+  expect(() => vm.experimental_loadContinuationCode('let = ;', 'bundle.js')).toThrow();
+  vm.experimental_loadContinuationCode(code, 'bundle.js');
 
   let bytes: Uint8Array;
   {
     using clone = await QuickJS.restore(vm.snapshot(), { wasm });
-    clone.runContinuationCode().dispose();
+    clone.experimental_runContinuationCode().dispose();
     using counter = clone.evalCode('counter.next(); counter');
-    bytes = clone.writeContinuation(counter);
+    bytes = clone.experimental_writeContinuation(counter);
     expect(Buffer.from(bytes).includes('counter-source')).toBe(false);
   }
   // The script ran in the clone only.
@@ -163,13 +163,13 @@ it('refers to loaded code from checkpoints, also after a memory snapshot', async
   expect(untouched.toString()).toBe('undefined');
 
   using reader = await create(code);
-  using counter = reader.readContinuation(bytes);
+  using counter = reader.experimental_readContinuation(bytes);
   using next = counter.getProp('next');
   using result = reader.callFunction(next, reader.undefined);
   expect(result.toNumber()).toBe(42);
 
   using other = await create(code.replace('++n', '--n'));
-  expect(() => other.readContinuation(bytes)).toThrow('do not match');
+  expect(() => other.experimental_readContinuation(bytes)).toThrow('do not match');
   using plain = await create();
-  expect(() => plain.readContinuation(bytes)).toThrow('do not match');
+  expect(() => plain.experimental_readContinuation(bytes)).toThrow('do not match');
 });

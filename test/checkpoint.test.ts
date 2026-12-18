@@ -53,7 +53,9 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint' | 'clo
   let baseline: Snapshot | undefined;
   {
     using vm = await QuickJS.create(options);
-    using checkpoint = mode === 'checkpoint' || mode === 'clone' ? vm.prepareCheckpoint({ code, filename }) : undefined;
+    using checkpoint = mode === 'checkpoint' || mode === 'clone'
+      ? vm.experimental_prepareCheckpoint({ code, filename })
+      : undefined;
     if (mode === 'clone') baseline = vm.snapshot();
     clock += 2_000;
     using callback = vm.newFunction('record', record);
@@ -77,7 +79,7 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint' | 'clo
   }
   using vm = baseline ? await QuickJS.restore(baseline, options) : await QuickJS.create(options);
   vm.registerHostCallback('record', record);
-  using checkpoint = vm.prepareCheckpoint(baseline ? undefined : { code, filename });
+  using checkpoint = vm.experimental_prepareCheckpoint(baseline ? undefined : { code, filename });
   using root = checkpoint.restore(bytes);
   return finish(vm, root);
 }
@@ -273,7 +275,7 @@ it('continues the same random stream across both compact restore paths', async (
 
 it('shares a prepared image across independent runs and multiple checkpoints', async () => {
   using initial = await QuickJS.create(wasm);
-  using prepared = initial.prepareCheckpoint({
+  using prepared = initial.experimental_prepareCheckpoint({
     code: `
       let count = 0;
       globalThis.started = (globalThis.started || 0) + 1;
@@ -283,7 +285,7 @@ it('shares a prepared image across independent runs and multiple checkpoints', a
   const image = QuickJS.deserializeSnapshot(initial.snapshotBytes());
   async function next(bytes?: Uint8Array) {
     using vm = await QuickJS.restore(image, wasm);
-    using checkpoint = vm.prepareCheckpoint();
+    using checkpoint = vm.experimental_prepareCheckpoint();
     using root = bytes ? checkpoint.restore(bytes) : checkpoint.run();
     using fn = root.getProp('next');
     using result = vm.callFunction(fn, root);
@@ -302,7 +304,7 @@ it('preserves queued jobs and aliases even without a preloaded script', async ()
   let bytes: Uint8Array;
   {
     using vm = await QuickJS.create(wasm);
-    using checkpoint = vm.prepareCheckpoint();
+    using checkpoint = vm.experimental_prepareCheckpoint();
     using root = vm.evalCode(`
       const state = { n: 0 };
       Promise.resolve().then(() => ++state.n);
@@ -311,7 +313,7 @@ it('preserves queued jobs and aliases even without a preloaded script', async ()
     bytes = checkpoint.capture(root);
   }
   using vm = await QuickJS.create(wasm);
-  using checkpoint = vm.prepareCheckpoint();
+  using checkpoint = vm.experimental_prepareCheckpoint();
   using root = checkpoint.restore(bytes);
   expect(vm.executePendingJobs()).toBe(1);
   expect(vm.dump(root)).toEqual({ n: 1 });
@@ -324,13 +326,13 @@ it('resolves extra references by identity in a VM with optional intrinsics disab
   {
     using vm = await QuickJS.create(options);
     using references = vm.hostToHandle([{ marker: 1 }]);
-    using context = vm.prepareCheckpoint({ references });
+    using context = vm.experimental_prepareCheckpoint({ references });
     using original = references.getProp('0');
     bytes = context.capture(original);
   }
   using vm = await QuickJS.create(options);
   using references = vm.hostToHandle([{ marker: 1 }]);
-  using context = vm.prepareCheckpoint({ references });
+  using context = vm.experimental_prepareCheckpoint({ references });
   using expected = references.getProp('0');
   using restored = context.restore(bytes);
   expect(restored.identity).toBe(expected.identity);
@@ -343,9 +345,9 @@ it('rejects late preparation and preserves mutable globals created after prepara
   `;
   using late = await QuickJS.create(wasm);
   late.evalCode(setup).dispose();
-  expect(() => late.prepareCheckpoint()).toThrow('before running guest code');
+  expect(() => late.experimental_prepareCheckpoint()).toThrow('before running guest code');
   using copy = await QuickJS.restore(late.snapshot(), wasm);
-  expect(() => copy.prepareCheckpoint()).toThrow('before running guest code');
+  expect(() => copy.experimental_prepareCheckpoint()).toThrow('before running guest code');
 
   const script = `${setup}
     cache.set('key', 42);
@@ -359,12 +361,12 @@ it('rejects late preparation and preserves mutable globals created after prepara
 
 it('copies a shared backing store once per VM, including when only a view is reachable', async () => {
   using source = await QuickJS.create(wasm);
-  using checkpoint = source.prepareCheckpoint();
+  using checkpoint = source.experimental_prepareCheckpoint();
   using root = source.evalCode('new Uint8Array(new SharedArrayBuffer(8)).fill(41)');
   const bytes = checkpoint.capture(root);
   for (let i = 0; i < 2; i++) {
     using vm = await QuickJS.create(wasm);
-    using reader = vm.prepareCheckpoint();
+    using reader = vm.experimental_prepareCheckpoint();
     using view = reader.restore(bytes);
     vm.global.setProp('view', view);
     using result = vm.evalCode('view.buffer instanceof SharedArrayBuffer && ++view[0]');
@@ -378,13 +380,13 @@ it('restores a preinstalled buffer in place and reconnects guest views', async (
   using buffer = vm.newArrayBuffer(new Uint8Array([0, 0]));
   vm.global.setProp('input', buffer);
   const code = `const view = new Uint8Array(input); view[1] = 42; ({ view, input })`;
-  using checkpoint = vm.prepareCheckpoint({ code });
+  using checkpoint = vm.experimental_prepareCheckpoint({ code });
   using root = checkpoint.run();
   const bytes = checkpoint.capture(root);
   using reader = await QuickJS.create(wasm);
   using original = reader.newArrayBuffer(new Uint8Array([0, 0]));
   reader.global.setProp('input', original);
-  using dest = reader.prepareCheckpoint({ code });
+  using dest = reader.experimental_prepareCheckpoint({ code });
   using restored = dest.restore(bytes);
   using input = restored.getProp('input');
   using view = restored.getProp('view');
@@ -399,7 +401,7 @@ it('tracks the backing buffer of a preinstalled view across multiple restores', 
   using vm = await QuickJS.create(wasm);
   using input = vm.newUint8Array(new Uint8Array([1, 2, 3]));
   vm.global.setProp('input', input);
-  using checkpoint = vm.prepareCheckpoint({
+  using checkpoint = vm.experimental_prepareCheckpoint({
     code: `input[1] = 42; input.buffer.owner = input; new DataView(input.buffer, 1)`,
   });
   const image = vm.snapshot();
@@ -407,7 +409,7 @@ it('tracks the backing buffer of a preinstalled view across multiple restores', 
   let bytes = checkpoint.capture(root);
   for (let n = 42; n <= 43; n++) {
     using clone = await QuickJS.restore(image, wasm);
-    using reader = clone.prepareCheckpoint();
+    using reader = clone.experimental_prepareCheckpoint();
     using view = reader.restore(bytes);
     using buffer = view.getProp('buffer');
     using owner = buffer.getProp('owner');
@@ -421,7 +423,7 @@ it('tracks the backing buffer of a preinstalled view across multiple restores', 
 
 it('refuses to snapshot host-owned promise bridges until they settle', async () => {
   using vm = await QuickJS.create(wasm);
-  using checkpoint = vm.prepareCheckpoint();
+  using checkpoint = vm.experimental_prepareCheckpoint();
   const deferred = vm.newPromise();
   using root = deferred.handle;
   expect(() => checkpoint.capture(root)).toThrow('host promise');
@@ -437,7 +439,7 @@ it('refuses to snapshot host-owned promise bridges until they settle', async () 
 
 it('requires the running host callback to return before capturing', async () => {
   using vm = await QuickJS.create(wasm);
-  using checkpoint = vm.prepareCheckpoint();
+  using checkpoint = vm.experimental_prepareCheckpoint();
   using callback = vm.newFunction('capture', () => {
     checkpoint.capture(vm.global);
     return vm.undefined;
@@ -448,10 +450,10 @@ it('requires the running host callback to return before capturing', async () => 
 
 it('rejects previous checkpoint formats instead of silently losing context state', async () => {
   using writer = await QuickJS.create(wasm);
-  using source = writer.prepareCheckpoint();
+  using source = writer.experimental_prepareCheckpoint();
   const bytes = source.capture(writer.global);
   using reader = await QuickJS.create(wasm);
-  using destination = reader.prepareCheckpoint();
+  using destination = reader.experimental_prepareCheckpoint();
   bytes[1] = 2;
   expect(() => destination.restore(bytes)).toThrow('invalid continuation');
 });
@@ -459,16 +461,16 @@ it('rejects previous checkpoint formats instead of silently losing context state
 it('rejects incompatible code, foreign and disposed handles, and stale contexts', async () => {
   using vm = await QuickJS.create(wasm);
   using other = await QuickJS.create(wasm);
-  const checkpoint = vm.withScope(() => vm.prepareCheckpoint({ code: '({ n: 1 })' }));
+  const checkpoint = vm.withScope(() => vm.experimental_prepareCheckpoint({ code: '({ n: 1 })' }));
   using root = checkpoint.run();
   const bytes = checkpoint.capture(root);
   expect(() => checkpoint.capture(other.global)).toThrow('root handle');
   root.dispose();
   expect(() => checkpoint.capture(root)).toThrow('root handle');
-  expect(() => vm.prepareCheckpoint({ code: '2' })).toThrow('already prepared');
-  expect(() => vm.setContinuationRealmReferences(vm.global)).toThrow('already prepared');
+  expect(() => vm.experimental_prepareCheckpoint({ code: '2' })).toThrow('already prepared');
+  expect(() => vm.experimental_setContinuationRealmReferences(vm.global)).toThrow('already prepared');
   checkpoint.dispose();
   expect(() => checkpoint.run()).toThrow('disposed');
-  using reader = other.prepareCheckpoint({ code: '({ n: 2 })' });
+  using reader = other.experimental_prepareCheckpoint({ code: '({ n: 2 })' });
   expect(() => reader.restore(bytes)).toThrow('do not match');
 });
