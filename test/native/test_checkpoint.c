@@ -11,6 +11,8 @@
 #define FILENAME "test_checkpoint.js"
 
 static int failures;
+/* Set by the native test build when the writer emits a function definition. */
+bool checkpoint_test_embedded_bytecode;
 
 static void print_exception(JSContext *ctx, const char *name)
 {
@@ -312,7 +314,9 @@ static void run_case(const char *source, int load_code, int idx)
         print_exception(ctx, name);
         goto done;
     }
+    checkpoint_test_embedded_bytecode = false;
     buf = JS_WriteContinuation(ctx, &size, state);
+    const bool embedded_bytecode = checkpoint_test_embedded_bytecode;
     expected = call(ctx, "expectedError", idx, JS_UNDEFINED);
     if (!JS_IsUndefined(expected)) {
         const char *str = JS_ToCString(ctx, expected);
@@ -365,7 +369,7 @@ static void run_case(const char *source, int load_code, int idx)
             js_free(ctx1, buf1);
         }
         test_truncated_data(ctx1, buf, size, name);
-        if (load_code && strcmp(name, "functions created at run time") != 0)
+        if (load_code && !embedded_bytecode)
             test_mutated_data(ctx1, buf, size);
     }
     free_context(ctx1);
@@ -489,7 +493,7 @@ static void test_api(void)
             print_exception(ctx, "stateless class register");
         singleton = JS_NewObjectClass(ctx, sid);
         global = JS_GetGlobalObject(ctx);
-        JS_SetPropertyStr(ctx, global, "singleton", singleton);
+        JS_SetPropertyStr(ctx, global, "singleton", JS_DupValue(ctx, singleton));
         JS_FreeValue(ctx, global);
         refs = JS_Eval(ctx, setup_code, strlen(setup_code), "setup.js", JS_EVAL_TYPE_GLOBAL);
         if (JS_IsException(refs) || JS_SetContinuationRealmReferences(ctx, refs) < 0)
@@ -503,7 +507,11 @@ static void test_api(void)
         JS_SetOpaque(singleton, (void *)1);
         expect_error(ctx, JS_IsException(JS_GetChangedContinuationRealmReferences(ctx)),
                      "mutable realm reference");
+        buf = JS_WriteContinuation(ctx, &size, singleton);
+        expect_error(ctx, !buf, "Singleton");
+        js_free(ctx, buf);
         JS_SetOpaque(singleton, NULL);
+        JS_FreeValue(ctx, singleton);
         /* Non-baseline stateless instances round-trip when opaque is NULL, and fail when opaque is set. */
         {
             JSValue extra = JS_NewObjectClass(ctx, sid);

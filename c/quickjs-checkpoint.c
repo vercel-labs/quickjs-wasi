@@ -731,17 +731,21 @@ int JS_SetContinuationRealmReferences(JSContext *ctx, JSValueConst values)
     return 0;
 }
 
-static BOOL js_is_stateless_continuation_class(JSContext *ctx, JSClassID class_id)
+static JSContinuationClass *ck_find_class(JSContext *ctx, JSClassID class_id)
 {
     JSContinuationClass *c;
 
-    if (!ctx->checkpoint)
-        return FALSE;
     for(c = ctx->checkpoint->classes; c; c = c->next) {
         if (c->class_id == class_id)
-            return !c->write && !c->read;
+            return c;
     }
-    return FALSE;
+    return NULL;
+}
+
+static BOOL js_is_stateless_continuation_class(JSContext *ctx, JSClassID class_id)
+{
+    JSContinuationClass *c = ck_find_class(ctx, class_id);
+    return c && !c->write && !c->read;
 }
 
 JSValue JS_GetChangedContinuationRealmReferences(JSContext *ctx)
@@ -1112,24 +1116,13 @@ static int ck_add_node(JSCheckpoint *s, void *ptr, int kind, JSAtom name)
     return idx;
 }
 
-static JSContinuationClass *ck_find_class(JSCheckpoint *s, JSClassID class_id)
-{
-    JSContinuationClass *c;
-
-    for(c = s->ctx->checkpoint->classes; c; c = c->next) {
-        if (c->class_id == class_id)
-            break;
-    }
-    return c;
-}
-
 static int ck_add_object(JSCheckpoint *s, JSObject *p)
 {
     JSContinuationClass *c;
 
     if (p->class_id < JS_CLASS_INIT_COUNT)
         return ck_add_node(s, p, CK_NODE_OBJECT + p->class_id, JS_ATOM_NULL);
-    c = ck_find_class(s, p->class_id);
+    c = ck_find_class(s->ctx, p->class_id);
     if (!c) {
         char buf[ATOM_GET_STR_BUF_SIZE];
         return ck_unsupported(s, JS_AtomGetStr(s->ctx, buf, sizeof(buf),
@@ -2424,7 +2417,7 @@ static int ck_object_data(JSCheckpoint *s, JSObject *p)
 static int ck_host_object(JSCheckpoint *s, JSObject *p)
 {
     JSContext *ctx = s->ctx;
-    JSContinuationClass *c = ck_find_class(s, p->class_id);
+    JSContinuationClass *c = ck_find_class(ctx, p->class_id);
     JSValue val = JS_UNDEFINED;
 
     if (!s->reading) {
@@ -2960,8 +2953,14 @@ static int ck_put_definitions(JSCheckpoint *s)
             CK(ck_atom(s, &s->infos[i].name));
     }
     for(i = 0; i < s->nodes.count; i++) {
-        if (s->infos[i].kind == CK_NODE_FUNCTION)
+        if (s->infos[i].kind == CK_NODE_FUNCTION) {
+#ifdef JS_CHECKPOINT_TEST
+            /* Preloading a bundle does not preclude runtime-created functions. */
+            extern bool checkpoint_test_embedded_bytecode;
+            checkpoint_test_embedded_bytecode = true;
+#endif
             CK(JS_WriteFunctionTag(&s->w, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s->nodes.items[i])));
+        }
     }
     for(i = 0; i < s->nodes.count; i++) {
         if (s->infos[i].kind >= CK_NODE_OBJECT) {
@@ -3443,6 +3442,11 @@ static int ck_put_context(JSCheckpoint *s)
 
     for (int i = 0; i <= s->realm->objects.count; i++) {
         JSObject *p = i ? s->realm->objects.items[i - 1] : JS_VALUE_GET_OBJ(ctx->global_obj);
+        /* Realm references are written by index, bypassing ck_host_object.
+           A low-level writer need not have requested a property diff. */
+        if (p->class_id >= JS_CLASS_INIT_COUNT && p->u.opaque &&
+            js_is_stateless_continuation_class(ctx, p->class_id))
+            return ck_unsupported_object(s, p);
         JSShapeProperty *props = get_shape_prop(p->shape);
         for (int j = 0; j < p->shape->prop_count; j++) {
             JSAtom atom = props[j].atom;
@@ -3683,7 +3687,7 @@ static int ck_read(JSCheckpoint *s, JSValue *pobj)
     }
     for(i = 0; i < s->host_state_count; i += 2) {
         JSValueConst obj = s->host_states[i];
-        JSContinuationClass *c = ck_find_class(s, JS_GetClassID(obj));
+        JSContinuationClass *c = ck_find_class(s->ctx, JS_GetClassID(obj));
         if (c->read && c->read(s->ctx, obj, s->host_states[i + 1]) < 0)
             return -1;
     }

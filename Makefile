@@ -417,7 +417,7 @@ check-checkpoint-fields print-checkpoint-fields: $(QJS_PATCHED_DIR)/quickjs.c $(
 	@node test/checkpoint-fields.mjs $@ $(CC) $(CFLAGS) $<
 
 test-checkpoint-native: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.h $(QJS_CHECKPOINT_SRC)
-	cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I$(QJS_PATCHED_DIR) -I$(QJS_DIR) -Ic -D_GNU_SOURCE \
+	cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I$(QJS_PATCHED_DIR) -I$(QJS_DIR) -Ic -D_GNU_SOURCE -DJS_CHECKPOINT_TEST \
 		test/native/test_checkpoint.c $(QJS_PATCHED_DIR)/quickjs.c \
 		$(QJS_DIR)/dtoa.c $(QJS_DIR)/libregexp.c $(QJS_DIR)/libunicode.c \
 		-lm -lpthread -o $(BUILD_DIR)/test_checkpoint_ng
