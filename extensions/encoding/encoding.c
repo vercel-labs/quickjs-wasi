@@ -22,7 +22,7 @@
  * to correctly handle JavaScript strings containing embedded null bytes.
  */
 
-#include "quickjs.h"
+#include "../engine-compat.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -228,7 +228,8 @@ static int32_t utf8_handler(UTF8DecoderState *st, int byte_or_eof,
     /* Step 1: end-of-queue with pending bytes = error */
     if (byte_or_eof < 0) {
         if (st->bytes_needed != 0) {
-            st->bytes_needed = 0;
+            /* A checkpoint after this flush must not retain a partial sequence. */
+            utf8_decoder_reset(st);
             return HANDLER_ERROR;
         }
         return HANDLER_FINISHED;
@@ -261,11 +262,7 @@ static int32_t utf8_handler(UTF8DecoderState *st, int byte_or_eof,
 
     /* Step 4: byte out of range -> error + restore */
     if (byte < st->lower_boundary || byte > st->upper_boundary) {
-        st->code_point = 0;
-        st->bytes_needed = 0;
-        st->bytes_seen = 0;
-        st->lower_boundary = 0x80;
-        st->upper_boundary = 0xBF;
+        utf8_decoder_reset(st);
         *restore_byte = 1;
         return HANDLER_ERROR;
     }
@@ -1068,13 +1065,118 @@ static const JSCFunctionListEntry js_text_decoder_proto_funcs[] = {
 
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
 
+static JSValue encoder_checkpoint_write(JSContext *ctx, JSValueConst obj)
+{
+    return JS_UNDEFINED;
+}
+
+static int encoder_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state)
+{
+    if (!JS_IsUndefined(state)) {
+        JS_ThrowTypeError(ctx, "invalid TextEncoder checkpoint");
+        return -1;
+    }
+    return 0;
+}
+
+static JSValue decoder_checkpoint_write(JSContext *ctx, JSValueConst obj)
+{
+    const TextDecoderData *d = JS_GetOpaque2(ctx, obj, js_text_decoder_class_id);
+    if (!d)
+        return JS_EXCEPTION;
+    int32_t parts[10] = { d->encoding, d->fatal, d->ignore_bom, d->bom_seen,
+                          d->do_not_flush };
+    if (d->encoding == ENCODING_UTF8) {
+        parts[5] = d->state.utf8.code_point;
+        parts[6] = d->state.utf8.bytes_seen;
+        parts[7] = d->state.utf8.bytes_needed;
+        parts[8] = d->state.utf8.lower_boundary;
+        parts[9] = d->state.utf8.upper_boundary;
+    } else {
+        parts[5] = d->state.utf16.lead_byte;
+        parts[6] = d->state.utf16.lead_surrogate;
+        parts[7] = d->state.utf16.be;
+    }
+    JSValue state = JS_NewArray(ctx);
+    if (JS_IsException(state))
+        return state;
+    for (uint32_t i = 0; i < countof(parts); i++) {
+        if (JS_DefinePropertyValueUint32(ctx, state, i, JS_NewInt32(ctx, parts[i]),
+                                         JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, state);
+            return JS_EXCEPTION;
+        }
+    }
+    return state;
+}
+
+static int decoder_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state)
+{
+    int32_t parts[10];
+    if (!JS_IsArray(state))
+        goto invalid;
+    for (uint32_t i = 0; i < countof(parts); i++) {
+        JSValue part = JS_GetPropertyUint32(ctx, state, i);
+        int result = JS_IsNumber(part) ? JS_ToInt32(ctx, &parts[i], part) : -1;
+        JS_FreeValue(ctx, part);
+        if (result < 0)
+            goto invalid;
+    }
+    if (parts[0] < ENCODING_UTF8 || parts[0] > ENCODING_UTF16BE)
+        goto invalid;
+    for (int i = 1; i <= 4; i++) {
+        if (parts[i] != 0 && parts[i] != 1)
+            goto invalid;
+    }
+    TextDecoderData data = {
+        .encoding = parts[0], .fatal = parts[1], .ignore_bom = parts[2],
+        .bom_seen = parts[3], .do_not_flush = parts[4],
+    };
+    if (data.encoding == ENCODING_UTF8) {
+        if (parts[5] < 0 || parts[5] > 0x10ffff || parts[6] < 0 ||
+            parts[7] < parts[6] || parts[7] > 3 || parts[8] < 0x80 ||
+            parts[9] < parts[8] || parts[9] > 0xbf)
+            goto invalid;
+        data.state.utf8 = (UTF8DecoderState) {
+            .code_point = parts[5], .bytes_seen = parts[6], .bytes_needed = parts[7],
+            .lower_boundary = parts[8], .upper_boundary = parts[9],
+        };
+    } else {
+        if (parts[5] < -1 || parts[5] > 255 ||
+            (parts[6] != -1 && (parts[6] < 0xd800 || parts[6] > 0xdbff)) ||
+            parts[7] != (data.encoding == ENCODING_UTF16BE))
+            goto invalid;
+        data.state.utf16 = (UTF16DecoderState) {
+            .lead_byte = parts[5], .lead_surrogate = parts[6], .be = parts[7],
+        };
+    }
+    TextDecoderData *d = js_malloc(ctx, sizeof(*d));
+    if (!d)
+        return -1;
+    *d = data;
+    JS_SetOpaque(obj, d);
+    return 0;
+
+ invalid:
+    JS_ThrowTypeError(ctx, "invalid TextDecoder checkpoint");
+    return -1;
+}
+
 __attribute__((visibility("default")))
 int qjs_ext_encoding_init(JSContext *ctx, JSRuntime *rt) {
     JSValue global = JS_GetGlobalObject(ctx);
 
     /* ---- TextEncoder ---- */
-    JS_NewClassID(rt, &js_text_encoder_class_id);
-    JS_NewClass(rt, js_text_encoder_class_id, &js_text_encoder_class);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_text_encoder_class_id);
+    if (JS_NewClass(rt, js_text_encoder_class_id, &js_text_encoder_class) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
+    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:text-encoder:v1", js_text_encoder_class_id,
+                                     encoder_checkpoint_write, encoder_checkpoint_read) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
 
     JSValue te_ctor = JS_NewCFunction2(ctx, js_text_encoder_constructor,
                                         "TextEncoder", 0,
@@ -1094,8 +1196,16 @@ int qjs_ext_encoding_init(JSContext *ctx, JSRuntime *rt) {
                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 
     /* ---- TextDecoder ---- */
-    JS_NewClassID(rt, &js_text_decoder_class_id);
-    JS_NewClass(rt, js_text_decoder_class_id, &js_text_decoder_class);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_text_decoder_class_id);
+    if (JS_NewClass(rt, js_text_decoder_class_id, &js_text_decoder_class) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
+    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:text-decoder:v1", js_text_decoder_class_id,
+                                     decoder_checkpoint_write, decoder_checkpoint_read) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
 
     JSValue td_ctor = JS_NewCFunction2(ctx, js_text_decoder_constructor,
                                         "TextDecoder", 0,

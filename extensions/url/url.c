@@ -16,7 +16,7 @@
  * The ada C API accepts explicit length parameters for this reason.
  */
 
-#include "quickjs.h"
+#include "../engine-compat.h"
 #include "ada/ada_c.h"
 #include <stdlib.h>
 #include <string.h>
@@ -560,6 +560,58 @@ static JSValue js_search_params_toString(JSContext *ctx, JSValueConst this_val,
     return result;
 }
 
+static JSValue url_checkpoint_write(JSContext *ctx, JSValueConst obj)
+{
+    ada_url url = JS_GetOpaque2(ctx, obj, js_url_class_id);
+    return url ? js_new_string_from_ada(ctx, ada_get_href(url)) : JS_EXCEPTION;
+}
+
+static int url_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state)
+{
+    if (!JS_IsString(state)) {
+        JS_ThrowTypeError(ctx, "invalid URL checkpoint");
+        return -1;
+    }
+    size_t length;
+    const char *text = JS_ToCStringLen(ctx, &length, state);
+    if (!text)
+        return -1;
+    ada_url url = ada_parse(text, length);
+    JS_FreeCString(ctx, text);
+    if (!ada_is_valid(url)) {
+        ada_free(url);
+        JS_ThrowTypeError(ctx, "invalid URL checkpoint");
+        return -1;
+    }
+    JS_SetOpaque(obj, url);
+    return 0;
+}
+
+static JSValue search_params_checkpoint_write(JSContext *ctx, JSValueConst obj)
+{
+    return js_search_params_toString(ctx, obj, 0, NULL);
+}
+
+static int search_params_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state)
+{
+    if (!JS_IsString(state)) {
+        JS_ThrowTypeError(ctx, "invalid URLSearchParams checkpoint");
+        return -1;
+    }
+    size_t length;
+    const char *text = JS_ToCStringLen(ctx, &length, state);
+    if (!text)
+        return -1;
+    ada_url_search_params params = ada_parse_search_params(text, length);
+    JS_FreeCString(ctx, text);
+    if (!params) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    JS_SetOpaque(obj, params);
+    return 0;
+}
+
 static JSValue js_search_params_get_size(JSContext *ctx, JSValueConst this_val)
 {
     ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
@@ -703,8 +755,14 @@ static const JSCFunctionListEntry js_search_params_proto_funcs[] = {
 __attribute__((visibility("default")))
 int qjs_ext_url_init(JSContext *ctx, JSRuntime *rt) {
     /* Register URL class */
-    JS_NewClassID(rt, &js_url_class_id);
-    JS_NewClass(rt, js_url_class_id, &js_url_class);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_url_class_id);
+    if (JS_NewClass(rt, js_url_class_id, &js_url_class) < 0) {
+        return -1;
+    }
+    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:url:v1", js_url_class_id,
+                                     url_checkpoint_write, url_checkpoint_read) < 0) {
+        return -1;
+    }
 
     JSValue url_ctor = JS_NewCFunction2(ctx, js_url_constructor, "URL", 1,
                                          JS_CFUNC_constructor, 0);
@@ -728,8 +786,16 @@ int qjs_ext_url_init(JSContext *ctx, JSRuntime *rt) {
                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 
     /* Register URLSearchParams class */
-    JS_NewClassID(rt, &js_search_params_class_id);
-    JS_NewClass(rt, js_search_params_class_id, &js_search_params_class);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_search_params_class_id);
+    if (JS_NewClass(rt, js_search_params_class_id, &js_search_params_class) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
+    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:search-params:v1", js_search_params_class_id,
+                                     search_params_checkpoint_write, search_params_checkpoint_read) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
 
     JSValue sp_ctor = JS_NewCFunction2(ctx, js_search_params_constructor, "URLSearchParams", 0,
                                         JS_CFUNC_constructor, 0);

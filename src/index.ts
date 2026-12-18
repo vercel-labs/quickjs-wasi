@@ -17,6 +17,12 @@ import {
   type WasiImports,
 } from './extensions.js';
 import { VERSION } from './version.js';
+import {
+  checkpointContext,
+  prepareRealm,
+  type CheckpointContext,
+  type CheckpointOptions,
+} from './checkpoint.js';
 
 // ---- Public types ----
 
@@ -75,6 +81,7 @@ export interface JSOwnPropertyDescriptor {
 }
 
 export type { WasiOptions };
+export type { CheckpointContext, CheckpointOptions } from './checkpoint.js';
 export type { ExtensionDescriptor, LoadedExtension, DylinkInfo, WasiImports } from './extensions.js';
 
 /**
@@ -430,6 +437,18 @@ interface QuickJSExports {
   qjs_get_prop_value(objPtr: number, keyPtr: number): number;
   qjs_set_prop_value(objPtr: number, keyPtr: number, valPtr: number): number;
 
+  // Compact checkpoints
+  qjs_get_checkpoint_helper(): number;
+  qjs_set_checkpoint_helper(helperPtr: number): void;
+  qjs_get_global_lexical_object(): number;
+  qjs_set_continuation_realm_references(valuesPtr: number): number;
+  qjs_get_changed_continuation_realm_references(): number;
+  qjs_load_continuation_code(codePtr: number, codeLen: number, filenamePtr: number): number;
+  qjs_run_continuation_code(): number;
+  qjs_restore_global_lexical_object(valuePtr: number): number;
+  qjs_write_continuation(rootPtr: number): number;
+  qjs_read_continuation(bufferPtr: number): number;
+
   // ArrayBuffer / TypedArray
   qjs_new_array_buffer(dataPtr: number, len: number): number;
   qjs_get_bytes(valPtr: number, lenOutPtr: number, errOutPtr: number): number;
@@ -590,6 +609,7 @@ export class QuickJS {
   private disposed = false;
   private asyncFailure: { error: unknown } | undefined;
   private hostSettlementDepth = 0;
+  private pendingHostResolvers = 0;
   private promiseWaiters = new Set<(error: unknown) => void>();
 
   /** Registry of host callbacks, keyed by function name */
@@ -1566,6 +1586,116 @@ export class QuickJS {
     }
   }
 
+  // ---- Compact checkpoints ----
+
+  /**
+   * Prepare a pristine VM for compact checkpoints, before running user code.
+   * Pass the same options in a fresh VM to restore, or snapshot the prepared
+   * VM and call `experimental_prepareCheckpoint()` without arguments on each clone.
+   * Dispose the context when finished. The baseline belongs to the VM.
+   * @experimental
+   */
+  experimental_prepareCheckpoint(options?: CheckpointOptions): CheckpointContext {
+    this.assertNotDisposed();
+    let helper = this.throwIfException(new JSValueHandle(this, this.exports.qjs_get_checkpoint_helper()));
+    if (helper.isUndefined) {
+      helper.dispose();
+      helper = prepareRealm(this, options);
+      this.exports.qjs_set_checkpoint_helper(helper.ptr);
+    } else if (options !== undefined) {
+      helper.dispose();
+      throw new Error('Checkpoint already prepared; omit options to reuse it');
+    }
+    // The context owns its reference even if created inside withScope().
+    this._activeScope?.delete(helper);
+    return checkpointContext(this, helper, () => {
+      // Resolver and observer closures belong to the host.
+      if (this.pendingHostResolvers || this.hostSettlementDepth || this.promiseWaiters.size) {
+        throw new Error('Cannot checkpoint while a host promise is pending');
+      }
+    });
+  }
+
+  /** @experimental Install the embedding's private, ordered pristine-realm references. */
+  experimental_setContinuationRealmReferences(values: JSValueHandle): void {
+    this.assertNotDisposed();
+    if (values.vm !== this || values.disposed) throw new Error('Invalid realm references handle');
+    const ptr = this.exports.qjs_set_continuation_realm_references(values.ptr);
+    this.throwIfException(new JSValueHandle(this, ptr)).dispose();
+  }
+
+  /**
+   * Indices of the realm references whose own properties, prototype, or
+   * extensibility may have changed since they were installed. Every changed
+   * reference is included. An unchanged one can be.
+   * @experimental
+   */
+  experimental_getChangedContinuationRealmReferences(): JSValueHandle {
+    this.assertNotDisposed();
+    const ptr = this.exports.qjs_get_changed_continuation_realm_references();
+    return this.throwIfException(new JSValueHandle(this, ptr));
+  }
+
+  /**
+   * Compile a script that checkpoints refer to instead of storing its
+   * functions. Set the realm references first. Only a VM of the same engine
+   * build that loaded the same source and filename can read such a checkpoint.
+   * @experimental
+   */
+  experimental_loadContinuationCode(code: string, filename: string): void {
+    this.assertNotDisposed();
+    const codeStr = this.writeString(code);
+    try {
+      const fnStr = this.writeString(filename);
+      try {
+        const resultPtr = this.exports.qjs_load_continuation_code(codeStr.ptr, codeStr.len, fnStr.ptr);
+        this.throwIfException(new JSValueHandle(this, resultPtr)).dispose();
+      } finally {
+        this.exports.wasm_free(fnStr.ptr);
+      }
+    } finally {
+      this.exports.wasm_free(codeStr.ptr);
+    }
+  }
+
+  /** @experimental Evaluate the script from `experimental_loadContinuationCode()`. */
+  experimental_runContinuationCode(): JSValueHandle {
+    this.assertNotDisposed();
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_run_continuation_code()));
+  }
+
+  /** @experimental Get the global lexical bindings to include in a context checkpoint. */
+  experimental_getGlobalLexicalObject(): JSValueHandle {
+    this.assertNotDisposed();
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_get_global_lexical_object()));
+  }
+
+  /** @experimental Install lexical bindings from a compatible, authenticated checkpoint. */
+  experimental_restoreGlobalLexicalObject(value: JSValueHandle): void {
+    this.assertNotDisposed();
+    if (value.vm !== this || value.disposed) throw new Error('Invalid global lexical handle');
+    const ptr = this.exports.qjs_restore_global_lexical_object(value.ptr);
+    this.throwIfException(new JSValueHandle(this, ptr)).dispose();
+  }
+
+  /** @experimental Encode the suspended continuation graph reachable from a guest value. */
+  experimental_writeContinuation(root: JSValueHandle): Uint8Array {
+    this.assertNotDisposed();
+    if (root.vm !== this) throw new Error('experimental_writeContinuation: handle belongs to a different VM');
+    if (root.disposed) throw new Error('experimental_writeContinuation: handle has been disposed');
+    const ptr = this.exports.qjs_write_continuation(root.ptr);
+    using buffer = this.throwIfException(new JSValueHandle(this, ptr));
+    return new Uint8Array(buffer.toArrayBuffer());
+  }
+
+  /** @experimental Restore a checkpoint from the same engine build. Bytes must be trusted. */
+  experimental_readContinuation(bytes: Uint8Array): JSValueHandle {
+    this.assertNotDisposed();
+    using buffer = this.newArrayBuffer(bytes);
+    const ptr = this.exports.qjs_read_continuation(buffer.ptr);
+    return this.throwIfException(new JSValueHandle(this, ptr));
+  }
+
   /**
    * Create a new QuickJS ArrayBuffer by copying data from a host buffer.
    */
@@ -1862,6 +1992,7 @@ export class QuickJS {
     vm._activeScope?.delete(rejectHandle);
     vm._ownedHandles.add(resolveHandle);
     vm._ownedHandles.add(rejectHandle);
+    vm.pendingHostResolvers++;
 
     let resolved = false;
     const settle = (resolver: JSValueHandle, value: JSValueHandle): void => {
@@ -1878,6 +2009,7 @@ export class QuickJS {
         // fails; the one-shot transition still forbids retrying this pair.
         vm._ownedHandles.delete(resolveHandle);
         vm._ownedHandles.delete(rejectHandle);
+        vm.pendingHostResolvers--;
         resolveHandle.dispose();
         rejectHandle.dispose();
       }
@@ -3443,6 +3575,7 @@ export class JSValueHandle {
     } finally {
       e.wasm_free(out);
     }
+
   }
 
   /**

@@ -174,6 +174,34 @@ export function parseDylink(module: WebAssembly.Module): DylinkInfo | null {
   return info;
 }
 
+// ---- Module metadata ----
+
+interface ModuleMetadata {
+  dylink: DylinkInfo | null;
+  imports: WebAssembly.ModuleImportDescriptor[];
+  functionExports: Set<string>;
+}
+
+// A module is immutable, and a host instantiates the same few for every VM.
+const moduleMetadata = new WeakMap<WebAssembly.Module, ModuleMetadata>();
+
+function getModuleMetadata(module: WebAssembly.Module): ModuleMetadata {
+  let metadata = moduleMetadata.get(module);
+  if (!metadata) {
+    metadata = {
+      dylink: parseDylink(module),
+      imports: WebAssembly.Module.imports(module),
+      functionExports: new Set(
+        WebAssembly.Module.exports(module)
+          .filter((entry) => entry.kind === 'function')
+          .map((entry) => entry.name)
+      ),
+    };
+    moduleMetadata.set(module, metadata);
+  }
+  return metadata;
+}
+
 // ---- Alignment helper ----
 
 /** Align a value up to 2^align */
@@ -212,7 +240,11 @@ export async function loadExtension(
   }
 
   // Parse dylink.0 section
-  const dylink = parseDylink(module);
+  const {
+    dylink,
+    imports: extImports,
+    functionExports: extExportNames,
+  } = getModuleMetadata(module);
   if (!dylink) {
     throw new Error(
       `Extension "${descriptor.name}" is not a WASM shared library (missing dylink.0 section)`
@@ -268,7 +300,6 @@ export async function loadExtension(
   }
 
   // Build the import object
-  const extImports = WebAssembly.Module.imports(module);
   const importObj: Record<string, Record<string, WebAssembly.ImportValue>> = {
     env: {},
     'GOT.mem': {},
@@ -287,12 +318,7 @@ export async function loadExtension(
     };
   }
 
-  // Collect names of functions the extension exports (for self-resolution)
-  const extExportNames = new Set(
-    WebAssembly.Module.exports(module)
-      .filter((e) => e.kind === 'function')
-      .map((e) => e.name)
-  );
+  // Function imports the main module does not provide
   const unresolvedFuncs = new Set<string>();
 
   for (const imp of extImports) {

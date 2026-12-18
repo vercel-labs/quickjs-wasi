@@ -9,8 +9,13 @@
 
 #include "quickjs.h"
 #include <malloc.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define BRIDGE_IS_ARRAY(value) JS_IsArray(value)
+#define BRIDGE_IS_ERROR(value) JS_IsError(value)
+#define BRIDGE_IS_BIGINT(value) JS_IsBigInt(value)
 
 /* ---- Module-level state ---- */
 
@@ -428,6 +433,13 @@ static JSRuntime *qjs_new_runtime(void) {
 /* Keep native accessors in snapshot memory, independent of guest mutations. */
 static JSValue dv_buffer = JS_UNDEFINED, dv_offset = JS_UNDEFINED, dv_length = JS_UNDEFINED;
 static JSValue ta_buffer = JS_UNDEFINED, ta_length = JS_UNDEFINED;
+/* Private to the embedding. A snapshot of a prepared VM carries the
+ * helper and its pristine references along with the compiled script. */
+static JSValue checkpoint_helper = JS_UNDEFINED;
+/* A heap clone must obey the same preparation boundary as its original.
+ * After guest execution, a global may hold e.g. a Map or a closure whose
+ * mutable slots would be mistaken for immutable baseline references. */
+static bool guest_started;
 static JSClassID shared_buffer_class;
 
 static JSValue get_native_getter(JSValue proto, const char *name) {
@@ -440,6 +452,17 @@ static JSValue get_native_getter(JSValue proto, const char *name) {
     JS_FreeValue(ctx, desc.value);
     JS_FreeValue(ctx, desc.setter);
     return desc.getter; /* JS_GetOwnProperty already duplicated the getter */
+}
+
+void qjs_destroy(void);
+
+static int qjs_finish_init(void) {
+    if (JS_RegisterContinuationFunction(ctx, "quickjs-wasi:host-callback:v1",
+                                        host_callback_trampoline) < 0) {
+        qjs_destroy();
+        return -1;
+    }
+    return 0;
 }
 
 static JSValue builtin_prototype(const char *name) {
@@ -479,8 +502,6 @@ static bool capture_binary_intrinsics(void) {
            JS_IsFunction(ctx, ta_length);
 }
 
-void qjs_destroy(void);
-
 /*
  * Initialize with selective intrinsics. Pass QJS_INTRINSIC_ALL for all
  * intrinsics (same as qjs_init), or a bitmask of QJS_INTRINSIC_* flags
@@ -518,8 +539,8 @@ int qjs_init2(unsigned int intrinsics) {
         if (intrinsics & QJS_INTRINSIC_MAP_SET)        JS_AddIntrinsicMapSet(ctx);
         if (intrinsics & QJS_INTRINSIC_TYPED_ARRAYS)   JS_AddIntrinsicTypedArrays(ctx);
         if (intrinsics & QJS_INTRINSIC_PROMISE)        JS_AddIntrinsicPromise(ctx);
-        if (intrinsics & QJS_INTRINSIC_BIG_INT)        JS_AddIntrinsicBigInt(ctx);
         if (intrinsics & QJS_INTRINSIC_WEAK_REF)       JS_AddIntrinsicWeakRef(ctx);
+        if (intrinsics & QJS_INTRINSIC_BIG_INT)        JS_AddIntrinsicBigInt(ctx);
         if (intrinsics & QJS_INTRINSIC_PERFORMANCE)    JS_AddPerformance(ctx);
         if (intrinsics & QJS_INTRINSIC_DOM_EXCEPTION)  JS_AddIntrinsicDOMException(ctx);
         /* JS_AddIntrinsicAToB also adds DOMException if not already present. */
@@ -536,7 +557,7 @@ int qjs_init2(unsigned int intrinsics) {
         qjs_destroy();
         return -1;
     }
-    return 0;
+    return qjs_finish_init();
 }
 
 __attribute__((export_name("qjs_init")))
@@ -686,6 +707,9 @@ void qjs_destroy(void) {
         JS_FreeValue(ctx, dv_length);
         JS_FreeValue(ctx, ta_buffer);
         JS_FreeValue(ctx, ta_length);
+        JS_FreeValue(ctx, checkpoint_helper);
+        checkpoint_helper = JS_UNDEFINED;
+        guest_started = false;
         dv_buffer = dv_offset = dv_length = ta_buffer = ta_length = JS_UNDEFINED;
         shared_buffer_class = 0;
         /* Run GC to collect any cycles before freeing the context */
@@ -784,6 +808,8 @@ static JSValue eval_module_to_namespace(JSValue func_obj)
 
 __attribute__((export_name("qjs_eval")))
 JSValue *qjs_eval(const char *code, size_t len, const char *filename, int eval_flags) {
+    if (!(eval_flags & JS_EVAL_FLAG_COMPILE_ONLY))
+        guest_started = true;
     /* For module evaluation (without COMPILE_ONLY), compile first so we
        can access the JSModuleDef, then evaluate and return a promise that
        resolves to the module namespace (the module's exports) rather than
@@ -855,6 +881,7 @@ uint8_t *qjs_compile(const char *code, size_t code_len, const char *filename,
  */
 __attribute__((export_name("qjs_eval_bytecode")))
 JSValue *qjs_eval_bytecode(const uint8_t *buf, size_t buf_len) {
+    guest_started = true;
     JSValue obj = JS_ReadObject(ctx, buf, buf_len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj)) {
         return jsvalue_to_heap(obj);
@@ -1043,7 +1070,7 @@ int qjs_is_object(JSValue *val) {
 
 __attribute__((export_name("qjs_is_array")))
 int qjs_is_array(JSValue *val) {
-    return JS_IsArray(*val);
+    return BRIDGE_IS_ARRAY(*val);
 }
 
 __attribute__((export_name("qjs_is_function")))
@@ -1053,7 +1080,7 @@ int qjs_is_function(JSValue *val) {
 
 __attribute__((export_name("qjs_is_error")))
 int qjs_is_error(JSValue *val) {
-    return JS_IsError(*val);
+    return BRIDGE_IS_ERROR(*val);
 }
 
 __attribute__((export_name("qjs_is_promise")))
@@ -1068,7 +1095,7 @@ int qjs_is_symbol(JSValue *val) {
 
 __attribute__((export_name("qjs_is_big_int")))
 int qjs_is_big_int(JSValue *val) {
-    return JS_IsBigInt(*val);
+    return BRIDGE_IS_BIGINT(*val);
 }
 
 /* ---- Brand checks (engine-level, trap-free) ----
@@ -1284,6 +1311,7 @@ int qjs_set_prop_uint32(JSValue *obj, unsigned int idx, JSValue *val) {
  */
 __attribute__((export_name("qjs_call_constructor")))
 JSValue *qjs_call_constructor(JSValue *func, int argc, JSValue **argv) {
+    guest_started = true;
     /* Convert pointer-to-pointer argv to array of JSValues */
     JSValue *args = NULL;
     if (argc > 0) {
@@ -1299,6 +1327,7 @@ JSValue *qjs_call_constructor(JSValue *func, int argc, JSValue **argv) {
 
 __attribute__((export_name("qjs_call")))
 JSValue *qjs_call(JSValue *func, JSValue *this_val, int argc, JSValue **argv) {
+    guest_started = true;
     /* Convert pointer-to-pointer argv to array of JSValues */
     JSValue *args = NULL;
     if (argc > 0) {
@@ -1498,6 +1527,8 @@ static size_t read_leb128(const uint8_t *p, const uint8_t *end, uint32_t *out) {
     return 0;
 }
 
+#define BIGINT_BYTECODE_HEADER_SIZE 5
+
 /* Parse a JS_WriteObject() serialization of a single BigInt, returning a
    pointer to its two's complement payload and writing its length. */
 static const uint8_t *bigint_payload(const uint8_t *buf, size_t size,
@@ -1506,9 +1537,9 @@ static const uint8_t *bigint_payload(const uint8_t *buf, size_t size,
     const uint8_t *p = buf, *end = buf + size;
     uint32_t atom_count;
     size_t n;
-    if (size < 5) return NULL;
+    if (size < BIGINT_BYTECODE_HEADER_SIZE) return NULL;
     if (version_out) *version_out = p[0];
-    p += 5; /* version + checksum */
+    p += BIGINT_BYTECODE_HEADER_SIZE;
     n = read_leb128(p, end, &atom_count);
     if (!n || atom_count != 0) return NULL;
     p += n;
@@ -1538,12 +1569,12 @@ JSValue *qjs_new_big_int_bytes(const uint8_t *bytes, size_t len) {
     if (!tmpl) return jsvalue_to_heap(JS_EXCEPTION);
     const uint8_t *ok = bigint_payload(tmpl, size, &version, &tag, &zero_len);
     js_free(ctx, tmpl);
-    if (!ok || len > UINT32_MAX) {
+    if (!ok || len > UINT32_MAX || len > SIZE_MAX - (BIGINT_BYTECODE_HEADER_SIZE + 7)) {
         return jsvalue_to_heap(JS_ThrowInternalError(ctx, "unsupported BigInt serialization"));
     }
 
-    /* header (1 + 4 + 1 + 1) + leb128 length (<= 5) + payload */
-    uint8_t *buf = malloc(12 + len);
+    /* Version header, atom count, tag, leb128 length, payload. */
+    uint8_t *buf = malloc(BIGINT_BYTECODE_HEADER_SIZE + 7 + len);
     if (!buf) return jsvalue_to_heap(JS_ThrowOutOfMemory(ctx));
     size_t pos = 0;
     buf[pos++] = version;
@@ -1562,7 +1593,7 @@ JSValue *qjs_new_big_int_bytes(const uint8_t *bytes, size_t len) {
 
     JSValue result = JS_ReadObject(ctx, buf, pos, 0);
     free(buf);
-    if (!JS_IsException(result) && !JS_IsBigInt(result)) {
+    if (!JS_IsException(result) && !BRIDGE_IS_BIGINT(result)) {
         JS_FreeValue(ctx, result);
         result = JS_ThrowInternalError(ctx, "unsupported BigInt serialization");
     }
@@ -1580,7 +1611,7 @@ uint8_t *qjs_get_big_int_bytes(JSValue *val, size_t *len_out) {
     size_t size;
     uint32_t len;
     *len_out = 0;
-    if (!JS_IsBigInt(*val)) return NULL;
+    if (!BRIDGE_IS_BIGINT(*val)) return NULL;
     uint8_t *buf = JS_WriteObject(ctx, &size, *val, 0);
     if (!buf) return NULL;
     const uint8_t *payload = bigint_payload(buf, size, NULL, NULL, &len);
@@ -2011,4 +2042,91 @@ void *wasm_malloc(size_t size) {
 __attribute__((export_name("wasm_free")))
 void wasm_free(void *ptr) {
     free(ptr);
+}
+
+/* Checkpoints contain trusted executable bytecode. The caller is responsible
+ * for authenticating persisted bytes and selecting the matching engine build. */
+__attribute__((export_name("qjs_get_checkpoint_helper")))
+JSValue *qjs_get_checkpoint_helper(void)
+{
+    if (guest_started && JS_IsUndefined(checkpoint_helper))
+        return jsvalue_to_heap(JS_ThrowTypeError(ctx, "prepare checkpoints before running guest code"));
+    return jsvalue_to_heap(JS_DupValue(ctx, checkpoint_helper));
+}
+
+__attribute__((export_name("qjs_set_checkpoint_helper")))
+void qjs_set_checkpoint_helper(JSValue *helper)
+{
+    JS_FreeValue(ctx, checkpoint_helper);
+    checkpoint_helper = JS_DupValue(ctx, *helper);
+}
+
+__attribute__((export_name("qjs_set_continuation_realm_references")))
+JSValue *qjs_set_continuation_realm_references(JSValue *values)
+{
+    if (!JS_IsUndefined(checkpoint_helper))
+        return jsvalue_to_heap(JS_ThrowTypeError(ctx, "checkpoint already prepared"));
+    if (JS_SetContinuationRealmReferences(ctx, *values) < 0)
+        return jsvalue_to_heap(JS_EXCEPTION);
+    return jsvalue_to_heap(JS_UNDEFINED);
+}
+
+__attribute__((export_name("qjs_get_changed_continuation_realm_references")))
+JSValue *qjs_get_changed_continuation_realm_references(void)
+{
+    return jsvalue_to_heap(JS_GetChangedContinuationRealmReferences(ctx));
+}
+
+__attribute__((export_name("qjs_load_continuation_code")))
+JSValue *qjs_load_continuation_code(const char *code, size_t len, const char *filename)
+{
+    if (!JS_IsUndefined(checkpoint_helper))
+        return jsvalue_to_heap(JS_ThrowTypeError(ctx, "checkpoint already prepared"));
+    if (JS_LoadContinuationCode(ctx, code, len, filename) < 0)
+        return jsvalue_to_heap(JS_EXCEPTION);
+    return jsvalue_to_heap(JS_UNDEFINED);
+}
+
+__attribute__((export_name("qjs_run_continuation_code")))
+JSValue *qjs_run_continuation_code(void)
+{
+    guest_started = true;
+    return jsvalue_to_heap(JS_RunContinuationCode(ctx));
+}
+
+__attribute__((export_name("qjs_get_global_lexical_object")))
+JSValue *qjs_get_global_lexical_object(void)
+{
+    return jsvalue_to_heap(JS_GetGlobalLexicalObject(ctx));
+}
+
+__attribute__((export_name("qjs_restore_global_lexical_object")))
+JSValue *qjs_restore_global_lexical_object(JSValue *value)
+{
+    if (JS_RestoreGlobalLexicalObject(ctx, *value) < 0)
+        return jsvalue_to_heap(JS_EXCEPTION);
+    return jsvalue_to_heap(JS_UNDEFINED);
+}
+
+__attribute__((export_name("qjs_write_continuation")))
+JSValue *qjs_write_continuation(JSValue *root)
+{
+    size_t size;
+    uint8_t *bytes = JS_WriteContinuation(ctx, &size, *root);
+    if (!bytes)
+        return jsvalue_to_heap(JS_EXCEPTION);
+    JSValue result = JS_NewArrayBufferCopy(ctx, bytes, size);
+    js_free(ctx, bytes);
+    return jsvalue_to_heap(result);
+}
+
+__attribute__((export_name("qjs_read_continuation")))
+JSValue *qjs_read_continuation(JSValue *buffer)
+{
+    guest_started = true;
+    size_t size;
+    uint8_t *bytes = JS_GetArrayBuffer(ctx, &size, *buffer);
+    if (!bytes)
+        return jsvalue_to_heap(JS_EXCEPTION);
+    return jsvalue_to_heap(JS_ReadContinuation(ctx, bytes, size));
 }

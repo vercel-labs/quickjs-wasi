@@ -25,7 +25,7 @@
  *   - https://developer.mozilla.org/en-US/docs/Web/API/Headers
  */
 
-#include "quickjs.h"
+#include "../engine-compat.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -385,7 +385,7 @@ static int fill_headers(JSContext *ctx, HeadersData *h, JSValueConst init) {
     }
 
     /* Check if it's iterable (sequence<sequence<ByteString>>) */
-    int is_array = JS_IsArray(init);
+    int is_array = QJS_EXTENSION_IS_ARRAY(ctx, init);
     if (is_array) {
         /* Sequence: each element must be a 2-element sequence [name, value] */
         JSValue length_val = JS_GetPropertyStr(ctx, init, "length");
@@ -997,6 +997,78 @@ static const JSCFunctionListEntry js_headers_proto_funcs[] = {
     JS_CFUNC_DEF("forEach", 1, js_headers_forEach),
 };
 
+static JSValue headers_checkpoint_write(JSContext *ctx, JSValueConst obj)
+{
+    HeadersData *headers = JS_GetOpaque2(ctx, obj, js_headers_class_id);
+    if (!headers)
+        return JS_EXCEPTION;
+    if (headers->count > UINT32_MAX / 2)
+        return JS_ThrowRangeError(ctx, "too many headers to checkpoint");
+    JSValue fields = JS_NewArray(ctx);
+    if (JS_IsException(fields))
+        return fields;
+    for (uint32_t i = 0; i < headers->count; i++) {
+        const HeaderEntry *entry = &headers->entries[i];
+        JSValue name = JS_NewString(ctx, entry->name);
+        if (JS_IsException(name) ||
+            JS_DefinePropertyValueUint32(ctx, fields, 2 * i, name, JS_PROP_C_W_E) < 0)
+            goto fail;
+        JSValue value = JS_NewString(ctx, entry->value);
+        if (JS_IsException(value) ||
+            JS_DefinePropertyValueUint32(ctx, fields, 2 * i + 1, value, JS_PROP_C_W_E) < 0)
+            goto fail;
+    }
+    return fields;
+
+ fail:
+    JS_FreeValue(ctx, fields);
+    return JS_EXCEPTION;
+}
+
+static int headers_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst fields)
+{
+    uint32_t length;
+    if (!JS_IsArray(fields))
+        goto invalid;
+    JSValue len = JS_GetPropertyStr(ctx, fields, "length");
+    int status = JS_ToUint32(ctx, &length, len);
+    JS_FreeValue(ctx, len);
+    if (status < 0)
+        return -1;
+    if (length % 2)
+        goto invalid;
+    HeadersData *headers = headers_new(ctx);
+    if (!headers)
+        return -1;
+    for (uint32_t i = 0; i < length; i += 2) {
+        JSValue name = JS_GetPropertyUint32(ctx, fields, i);
+        JSValue value = JS_GetPropertyUint32(ctx, fields, i + 1);
+        size_t name_len, value_len;
+        const char *name_str = JS_IsString(name) ? JS_ToCStringLen(ctx, &name_len, name) : NULL;
+        const char *value_str = JS_IsString(value) ? JS_ToCStringLen(ctx, &value_len, value) : NULL;
+        status = name_str && value_str &&
+            is_valid_name(name_str, name_len) && strlen(value_str) == value_len
+            ? headers_append(ctx, headers, name_str, name_len, value_str, value_len)
+            : -1;
+        JS_FreeCString(ctx, name_str);
+        JS_FreeCString(ctx, value_str);
+        JS_FreeValue(ctx, name);
+        JS_FreeValue(ctx, value);
+        if (status < 0) {
+            headers_free(ctx, headers);
+            if (JS_HasException(ctx))
+                return -1;
+            goto invalid;
+        }
+    }
+    JS_SetOpaque(obj, headers);
+    return 0;
+
+ invalid:
+    JS_ThrowTypeError(ctx, "invalid Headers checkpoint");
+    return -1;
+}
+
 /* ---- Extension entry point ---- */
 
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
@@ -1006,8 +1078,16 @@ int qjs_ext_headers_init(JSContext *ctx, JSRuntime *rt) {
     JSValue global = JS_GetGlobalObject(ctx);
 
     /* Register Headers class */
-    JS_NewClassID(rt, &js_headers_class_id);
-    JS_NewClass(rt, js_headers_class_id, &js_headers_class);
+    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_headers_class_id);
+    if (JS_NewClass(rt, js_headers_class_id, &js_headers_class) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
+    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:headers:v1", js_headers_class_id,
+                                     headers_checkpoint_write, headers_checkpoint_read) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
 
     JSValue ctor = JS_NewCFunction2(ctx, js_headers_constructor,
                                      "Headers", 0,
