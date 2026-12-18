@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { it, expect } from 'vitest';
-import { QuickJS } from '../src/index.ts';
+import { JSException, QuickJS } from '../src/index.ts';
 import { wasmBytes as wasm } from './helpers.ts';
 
 async function createWithReferences(wasm: Uint8Array) {
@@ -9,6 +9,43 @@ async function createWithReferences(wasm: Uint8Array) {
   vm.experimental_setContinuationRealmReferences(references);
   return vm;
 }
+
+it('interrupts native weak collection traversal and can retry in the same VM', async () => {
+  let armed = false;
+  let polls = 0;
+  using vm = await QuickJS.create({
+    wasm,
+    // Allow the entry check. Cancel while the native writer owns temporary state.
+    interruptHandler: () => armed && ++polls === 3,
+  });
+  using refs = vm.evalCode('[Object]');
+  vm.experimental_setContinuationRealmReferences(refs);
+  using root = vm.evalCode(`
+    const keys = Array.from({ length: 32000 }, () => ({}));
+    const cache = new WeakMap(keys.map((key, i) => [key, i]));
+    ({ cache, kept: keys[42] })
+  `);
+  // Keep the other keys alive in the source VM, outside the checkpoint.
+  armed = true;
+  try {
+    vm.experimental_writeContinuation(root);
+    expect.unreachable('expected the writer to be interrupted');
+  } catch (error) {
+    expect(error).toBeInstanceOf(JSException);
+    using exception = error as JSException;
+    expect(exception.message).toContain('interrupted');
+  } finally {
+    armed = false;
+  }
+  expect(polls).toBe(3);
+  vm.runGC();
+  const bytes = vm.experimental_writeContinuation(root);
+  using reader = await createWithReferences(wasm);
+  using restored = reader.experimental_readContinuation(bytes);
+  reader.global.setProp('restored', restored);
+  using result = reader.evalCode('restored.cache.get(restored.kept)');
+  expect(result.toNumber()).toBe(42);
+});
 
 it('restores a suspended promise and its Error stack in a fresh WASI VM', async () => {
   let bytes: Uint8Array;

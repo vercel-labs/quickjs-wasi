@@ -17,12 +17,6 @@
     "./headers.so": "./extensions/headers/headers.so",
     "./crypto.so": "./extensions/crypto/crypto.so",
     "./structured-clone.so": "./extensions/structured-clone/structured-clone.so",
-    "./compact/quickjs.wasm": "./quickjs.wasm",
-    "./compact/url.so": "./extensions/url/url.so",
-    "./compact/encoding.so": "./extensions/encoding/encoding.so",
-    "./compact/headers.so": "./extensions/headers/headers.so",
-    "./compact/crypto.so": "./extensions/crypto/crypto.so",
-    "./compact/structured-clone.so": "./extensions/structured-clone/structured-clone.so",
     "./package.json": "./package.json"
   },
   "files": [
@@ -45,7 +39,6 @@
     "setup": "make setup",
     "build:wasm": "make",
     "build:ts": "tsc",
-    "build:compact": "make compact compact-extensions",
     "build": "pnpm run build:wasm && pnpm run build:ts",
     "test": "vitest run",
     "test:checkpoint:test262": "node test/checkpoint-test262.mjs",

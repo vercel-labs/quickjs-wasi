@@ -115,6 +115,14 @@ save         constructor: bool
 save         line_num: int
 save         col_num: int
 
+[JSClass]
+realm        class_id: uint32_t
+realm        class_name: JSAtom
+host         finalizer: JSClassFinalizer *
+host         gc_mark: JSClassGCMark *
+host         call: JSClassCall *
+host         exotic: const JSClassExoticMethods *
+
 [JSClosureVar]
 save         closure_type: uint8_t : 3
 save         is_lexical: uint8_t : 1

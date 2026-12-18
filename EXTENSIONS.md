@@ -362,9 +362,10 @@ if (JS_RegisterContinuationClass(ctx, "myext:MyClass:v1", my_class_id,
 
 - `write_state` returns an owned guest value describing the native state, or `JS_EXCEPTION`. Save data, not pointers. The engine handles JavaScript properties and shared references.
 - `read_state` receives the allocated instance and borrowed state after the graph has been rebuilt. Reconstruct the native payload, attach it with `JS_SetOpaque`, and return `0`. On failure, throw a QuickJS exception and return `-1`. The finalizer must tolerate a partially initialized object.
+- For stateless native classes or realm singletons with no opaque C state and no `finalizer`, `gc_mark`, `call`, or `exotic` hooks (such as `Crypto` and `SubtleCrypto` in [crypto.c](./extensions/crypto/crypto.c)), pass `NULL, NULL` for `write` and `read`. Passing only one `NULL` callback or registering a class with those hooks as stateless is rejected.
 - Use a stable, versioned name in both VMs. Change the version if the representation becomes incompatible. A reachable unregistered native class prevents checkpointing.
 
-See [encoding.c](./extensions/encoding/encoding.c) for a `TextDecoder` that preserves a partially decoded character, and [url.c](./extensions/url/url.c) for `URL` and `URLSearchParams`.
+See [encoding.c](./extensions/encoding/encoding.c) for a `TextDecoder` that preserves a partially decoded character, [url.c](./extensions/url/url.c) for `URL` and `URLSearchParams`, and [crypto.c](./extensions/crypto/crypto.c) for stateless singletons.
 
 ### Compiler flags
 

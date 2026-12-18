@@ -256,12 +256,13 @@ export interface QuickJSOptions {
    */
   maxStackSize?: number;
   /**
-   * Called periodically during JS execution. Return `true` to interrupt
+   * Called periodically during JS execution and compact checkpoint capture.
+   * Return `true` to interrupt
    * the current execution with an `InternalError: interrupted` exception.
    * Useful for implementing execution timeouts or step limits.
    *
-   * The handler is called approximately once per JS bytecode instruction,
-   * so it should be fast.
+   * Keep the handler fast. Native checkpoint traversal uses the same
+   * cooperative interrupt mechanism as the interpreter.
    */
   interruptHandler?: () => boolean;
   /**
@@ -3575,7 +3576,6 @@ export class JSValueHandle {
     } finally {
       e.wasm_free(out);
     }
-
   }
 
   /**

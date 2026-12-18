@@ -308,6 +308,32 @@ test("weak collections keep only reachable keys", () => {
     same(s.refs[0].deref(), s.sym);
 });
 
+test("weak owners waiting for object and symbol keys", () => {
+    const root = {}, item = {}, tag = Symbol("tag"), token = Symbol("token");
+    const registry = new FinalizationRegistry(() => {});
+    const unregister = {};
+    registry.register(item, "item", unregister);
+    // The property name reaches tag. Its value in tokens reaches another
+    // symbol, without allocating an object node. Several owners need item.
+    return {
+        registry, unregister, ref: new WeakRef(item),
+        members: new WeakSet([item, tag, token]),
+        labels: new WeakMap([[token, "ready"]]),
+        tokens: new WeakMap([[tag, token]]),
+        parents: new WeakMap([[item, root]]),
+        children: new WeakMap([[root, { [tag]: item }]]), root,
+    };
+}, s => {
+    const child = s.children.get(s.root);
+    const [tag] = Object.getOwnPropertySymbols(child);
+    const item = child[tag], token = s.tokens.get(tag);
+    same(s.ref.deref(), item);
+    same(s.parents.get(item), s.root);
+    same(s.labels.get(token), "ready");
+    same(s.members.has(item) && s.members.has(tag) && s.members.has(token), true);
+    same(s.registry.unregister(s.unregister), true);
+});
+
 test("finalization registries", () => {
     const log = [], registry = new FinalizationRegistry(v => log.push(v));
     const kept = {}, token = {}, hidden = {};
