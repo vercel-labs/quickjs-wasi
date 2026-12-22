@@ -1649,27 +1649,39 @@ void *qjs_get_value_ptr(JSValue *val) {
 /* ---- Property Enumeration ---- */
 
 /*
- * Get the own enumerable string property names of an object as a QuickJS Array.
- * Returns a heap-allocated JSValue* pointing to the array, or JS_EXCEPTION on failure.
+ * Collect the own property keys selected by the JS_GPN_* flags into a
+ * QuickJS Array. Elements are defined rather than set, so accessors on
+ * Array.prototype cannot run guest code or drop keys.
  */
-__attribute__((export_name("qjs_get_own_property_names")))
-JSValue *qjs_get_own_property_names(JSValue *obj) {
+static JSValue *own_property_keys_to_array(JSValue *obj, int flags) {
     JSPropertyEnum *tab;
     uint32_t len;
-    int flags = JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY;
 
     if (JS_GetOwnPropertyNames(ctx, &tab, &len, *obj, flags) < 0) {
         return jsvalue_to_heap(JS_EXCEPTION);
     }
 
     JSValue arr = JS_NewArray(ctx);
-    for (uint32_t i = 0; i < len; i++) {
-        JSValue key = JS_AtomToString(ctx, tab[i].atom);
-        JS_SetPropertyUint32(ctx, arr, i, key);
+    for (uint32_t i = 0; i < len && !JS_IsException(arr); i++) {
+        JSValue key = JS_AtomToValue(ctx, tab[i].atom);
+        if (JS_IsException(key) ||
+            JS_DefinePropertyValueUint32(ctx, arr, i, key, JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, arr);
+            arr = JS_EXCEPTION;
+        }
     }
 
     JS_FreePropertyEnum(ctx, tab, len);
     return jsvalue_to_heap(arr);
+}
+
+/*
+ * Get the own enumerable string property names of an object as a QuickJS Array.
+ * Returns a heap-allocated JSValue* pointing to the array, or JS_EXCEPTION on failure.
+ */
+__attribute__((export_name("qjs_get_own_property_names")))
+JSValue *qjs_get_own_property_names(JSValue *obj) {
+    return own_property_keys_to_array(obj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY);
 }
 
 /*
@@ -1678,22 +1690,7 @@ JSValue *qjs_get_own_property_names(JSValue *obj) {
  */
 __attribute__((export_name("qjs_get_own_property_names_all")))
 JSValue *qjs_get_own_property_names_all(JSValue *obj) {
-    JSPropertyEnum *tab;
-    uint32_t len;
-    int flags = JS_GPN_STRING_MASK;
-
-    if (JS_GetOwnPropertyNames(ctx, &tab, &len, *obj, flags) < 0) {
-        return jsvalue_to_heap(JS_EXCEPTION);
-    }
-
-    JSValue arr = JS_NewArray(ctx);
-    for (uint32_t i = 0; i < len; i++) {
-        JSValue key = JS_AtomToString(ctx, tab[i].atom);
-        JS_SetPropertyUint32(ctx, arr, i, key);
-    }
-
-    JS_FreePropertyEnum(ctx, tab, len);
-    return jsvalue_to_heap(arr);
+    return own_property_keys_to_array(obj, JS_GPN_STRING_MASK);
 }
 
 /*
@@ -1708,22 +1705,7 @@ JSValue *qjs_get_own_property_names_all(JSValue *obj) {
  */
 __attribute__((export_name("qjs_get_own_property_keys")))
 JSValue *qjs_get_own_property_keys(JSValue *obj) {
-    JSPropertyEnum *tab;
-    uint32_t len;
-    int flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
-
-    if (JS_GetOwnPropertyNames(ctx, &tab, &len, *obj, flags) < 0) {
-        return jsvalue_to_heap(JS_EXCEPTION);
-    }
-
-    JSValue arr = JS_NewArray(ctx);
-    for (uint32_t i = 0; i < len; i++) {
-        JSValue key = JS_AtomToValue(ctx, tab[i].atom);
-        JS_SetPropertyUint32(ctx, arr, i, key);
-    }
-
-    JS_FreePropertyEnum(ctx, tab, len);
-    return jsvalue_to_heap(arr);
+    return own_property_keys_to_array(obj, JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK);
 }
 
 /*

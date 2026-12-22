@@ -2485,7 +2485,13 @@ export class QuickJS {
         keyHandle.dispose();
 
         const valHandle = handle.getProp(key);
-        obj[key] = this._dump(valHandle, visited);
+        // Define rather than assign, so an own "__proto__" key stays a data property.
+        Object.defineProperty(obj, key, {
+          value: this._dump(valHandle, visited),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
         valHandle.dispose();
       }
       keysHandle.dispose();
@@ -2603,7 +2609,8 @@ export class QuickJS {
         for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
           const valHandle = this.hostToHandle(val);
           try {
-            obj.setProp(key, valHandle);
+            // Define rather than set, so guest prototype setters never see host values.
+            obj.defineProp(key, valHandle, { writable: true, enumerable: true, configurable: true });
           } finally {
             valHandle.dispose();
           }
