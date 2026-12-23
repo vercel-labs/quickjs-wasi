@@ -306,14 +306,6 @@ static uint8_t *get_buffer_data(JSContext *ctx, JSValueConst val,
 }
 
 /* ================================================================
- * Helper: create a resolved Promise wrapping a value
- * ================================================================ */
-
-static JSValue new_resolved_promise(JSContext *ctx, JSValue val) {
-    return JS_NewSettledPromise(ctx, false, val);
-}
-
-/* ================================================================
  * Helper: create a rejected Promise with an error message
  * ================================================================ */
 
@@ -575,7 +567,7 @@ static JSValue js_subtle_digest(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, hash_buf, actual_len);
     js_free(ctx, hash_buf);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -903,7 +895,7 @@ static JSValue js_subtle_generateKey(JSContext *ctx, JSValueConst this_val,
         JS_DefinePropertyValueStr(ctx, pair, "privateKey", priv_obj, JS_PROP_C_W_E);
         JS_DefinePropertyValueStr(ctx, pair, "publicKey", pub_obj, JS_PROP_C_W_E);
 
-        JSValue result = new_resolved_promise(ctx, pair);
+        JSValue result = JS_NewSettledPromise(ctx, false, pair);
         JS_FreeValue(ctx, pair);
         return result;
     }
@@ -927,7 +919,7 @@ static JSValue js_subtle_generateKey(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
 
     JSValue key_obj = make_cryptokey(ctx, kd);
-    JSValue result = new_resolved_promise(ctx, key_obj);
+    JSValue result = JS_NewSettledPromise(ctx, false, key_obj);
     JS_FreeValue(ctx, key_obj);
     return result;
 }
@@ -1157,7 +1149,7 @@ static JSValue js_subtle_importKey(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
 
     JSValue key_obj = make_cryptokey(ctx, kd);
-    JSValue result = new_resolved_promise(ctx, key_obj);
+    JSValue result = JS_NewSettledPromise(ctx, false, key_obj);
     JS_FreeValue(ctx, key_obj);
     return result;
 }
@@ -1210,7 +1202,7 @@ static JSValue js_subtle_exportKey(JSContext *ctx, JSValueConst this_val,
     }
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, buf, out_len);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1287,7 +1279,7 @@ static JSValue js_subtle_sign(JSContext *ctx, JSValueConst this_val,
     }
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, sig_buf, sig_len);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1356,7 +1348,7 @@ static JSValue js_subtle_verify(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
 
     JSValue bool_val = JS_NewBool(ctx, status == PSA_SUCCESS);
-    JSValue result = new_resolved_promise(ctx, bool_val);
+    JSValue result = JS_NewSettledPromise(ctx, false, bool_val);
     JS_FreeValue(ctx, bool_val);
     return result;
 }
@@ -1590,7 +1582,7 @@ static JSValue js_subtle_encrypt(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, out_len);
     js_free(ctx, out_buf);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1772,7 +1764,7 @@ static JSValue js_subtle_decrypt(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, out_len);
     js_free(ctx, out_buf);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1913,7 +1905,7 @@ static JSValue js_subtle_deriveBits(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, length_bytes);
     js_free(ctx, out_buf);
-    JSValue result2 = new_resolved_promise(ctx, ab);
+    JSValue result2 = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result2;
 }
