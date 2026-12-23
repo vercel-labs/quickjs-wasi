@@ -1,0 +1,29 @@
+name: Setup
+description: Install Node.js, pnpm and dependencies, and optionally download the build output
+
+inputs:
+  build-output:
+    description: Set to "true" to download what the Build job produced
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup pnpm
+      uses: pnpm/action-setup@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 24
+        cache: pnpm
+
+    - name: Install dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    - name: Download build output
+      if: inputs.build-output == 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: build-output

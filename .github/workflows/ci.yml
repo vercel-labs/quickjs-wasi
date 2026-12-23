@@ -7,30 +7,17 @@ on:
     branches: [main]
 
 jobs:
-  build-and-test:
-    name: Build & Test
+  build:
+    name: Build
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: true
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Check the pinned QuickJS-NG engine under ASan and UBSan
-        run: make test-checkpoint-native
+      - name: Setup
+        uses: ./.github/actions/setup
 
       - name: Setup wasi-sdk
         run: make setup
@@ -44,19 +31,79 @@ jobs:
       - name: Build TypeScript
         run: pnpm run build:ts
 
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: |
+            quickjs.wasm
+            dist
+            extensions/*/*.so
+          if-no-files-found: error
+          retention-days: 1
+
+  test-engine:
+    name: Test engine (ASan, UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Check the pinned QuickJS-NG engine under ASan and UBSan
+        run: make test-checkpoint-native
+
+  test-core:
+    name: Test core
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          build-output: "true"
+
       - name: Resume a continuation from a build-time heap in a fresh process
         run: |
+          mkdir -p build
           node examples/checkpoint.mjs build
           node examples/checkpoint.mjs start
           test "$(node examples/checkpoint.mjs resume)" = 42
 
       - name: Run WASM tests including checkpoint parity
-        run: pnpm test
-
-      - name: Run the official Web Crypto tests
-        run: pnpm test:webcrypto:wpt
+        run: pnpm test --project core
 
       - name: Run checkpoint cases from QuickJS-NG's pinned Test262 revision
         run: |
           git -C quickjs-ng submodule update --init --checkout --depth 1 test262
           pnpm test:checkpoint:test262
+
+  test-extension:
+    name: Test ${{ matrix.extension }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        extension: [crypto, encoding, headers, structured-clone, url]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          build-output: "true"
+
+      - name: Run WASM tests
+        run: pnpm test --project ${{ matrix.extension }}
+
+      - name: Run the official Web Crypto tests
+        if: matrix.extension == 'crypto'
+        run: pnpm test:webcrypto:wpt
