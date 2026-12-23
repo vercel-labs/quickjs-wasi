@@ -272,6 +272,15 @@ Extensions can call any function exported by the main module. This includes:
 - Sorting: `qsort`, `bsearch`
 - Other: `strerror`, `abort`
 
+### Using built-ins safely
+
+Guest code can replace any global or prototype method, so don't look built-ins up while handling a call. A guest that replaces `Promise.resolve` or defines its own `byteLength` would otherwise control what your extension does.
+
+- Use the C API where it exists: `JS_FreezeObject`, `JS_NewSettledPromise`, `JS_NewTypedArray`, `JS_NewDate`, `JS_ThrowDOMException`.
+- Capture anything else in your init function, which runs before guest code. `extensions/intrinsics.h` has `ext_capture_global()` and `ext_capture_method()` for this. Snapshots preserve captured references.
+- Read binary data with `qjs_get_bytes()`, also declared in `extensions/intrinsics.h`. It checks bounds without calling guest code. The pointer is valid until the next VM call.
+- Fill new objects with `JS_DefinePropertyValue*` rather than `JS_SetProperty*`, which runs setters on built-in prototypes.
+
 ### Registering a class
 
 The typical pattern for registering a custom class with opaque C data:

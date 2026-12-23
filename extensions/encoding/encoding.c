@@ -22,7 +22,7 @@
  * to correctly handle JavaScript strings containing embedded null bytes.
  */
 
-#include "../engine-compat.h"
+#include "../intrinsics.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -980,63 +980,16 @@ static JSValue js_text_decoder_decode(JSContext *ctx, JSValueConst this_val,
 
     if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
         /* Accept ArrayBuffer, TypedArray, or DataView */
-        if (JS_IsArrayBuffer(argv[0])) {
-            input = JS_GetArrayBuffer(ctx, &input_len, argv[0]);
-        } else {
-            /* Try TypedArray first */
-            size_t byte_offset, byte_length, bpe;
-            JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[0],
-                                                 &byte_offset, &byte_length, &bpe);
-            if (JS_IsException(ab)) {
-                /* Clear the exception and try DataView */
-                JSValue exc = JS_GetException(ctx);
-                JS_FreeValue(ctx, exc); /* consume the pending exception */
-
-                if (JS_IsDataView(argv[0])) {
-                    /* Get buffer, byteOffset, byteLength from the DataView */
-                    JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
-                    JSValue off_val = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
-                    JSValue len_val = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-
-                    if (JS_IsException(buf_val) || JS_IsException(off_val) || JS_IsException(len_val)) {
-                        JS_FreeValue(ctx, buf_val);
-                        JS_FreeValue(ctx, off_val);
-                        JS_FreeValue(ctx, len_val);
-                        return JS_EXCEPTION;
-                    }
-
-                    size_t ab_size;
-                    uint8_t *ab_data = JS_GetArrayBuffer(ctx, &ab_size, buf_val);
-                    JS_FreeValue(ctx, buf_val);
-
-                    uint32_t dv_offset = 0, dv_length = 0;
-                    JS_ToUint32(ctx, &dv_offset, off_val);
-                    JS_ToUint32(ctx, &dv_length, len_val);
-                    JS_FreeValue(ctx, off_val);
-                    JS_FreeValue(ctx, len_val);
-
-                    if (ab_data) {
-                        input = ab_data + dv_offset;
-                        input_len = dv_length;
-                    } else {
-                        input = NULL;
-                        input_len = 0;
-                    }
-                } else {
-                    return JS_ThrowTypeError(ctx, "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
-                }
-            } else {
-                size_t ab_size;
-                uint8_t *ab_data = JS_GetArrayBuffer(ctx, &ab_size, ab);
-                JS_FreeValue(ctx, ab);
-                if (ab_data) {
-                    input = ab_data + byte_offset;
-                    input_len = byte_length;
-                } else {
-                    input = NULL;
-                    input_len = 0;
-                }
+        JSValue source = argv[0];
+        int err;
+        input = qjs_get_bytes(&source, &input_len, &err);
+        if (err) {
+            /* A detached or out-of-bounds buffer reads as empty. */
+            if (!JS_IsArrayBuffer(source) && !JS_IsDataView(source) &&
+                JS_GetTypedArrayType(source) < 0) {
+                return JS_ThrowTypeError(ctx, "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
             }
+            input_len = 0;
         }
     }
 
