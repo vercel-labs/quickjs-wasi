@@ -53,6 +53,9 @@ jobs:
       - name: Run WASM tests including checkpoint parity
         run: pnpm test
 
+      - name: Run the official Web Crypto tests
+        run: pnpm test:webcrypto:wpt
+
       - name: Run checkpoint cases from QuickJS-NG's pinned Test262 revision
         run: |
           git -C quickjs-ng submodule update --init --checkout --depth 1 test262

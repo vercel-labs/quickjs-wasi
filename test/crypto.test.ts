@@ -954,22 +954,16 @@ describe('CryptoKey properties', () => {
     expect(result.k2).toBe(false);
   });
 
-  it('CryptoKey.algorithm should be a frozen object', async () => {
-    expect(await evalStr(`(async () => {
+  it('caches algorithm and usages, and changing them does not change the key', async () => {
+    expect(await evalJSON(`(async () => {
       const key = await crypto.subtle.generateKey({name:'AES-GCM',length:256}, true, ['encrypt']);
-      const alg = key.algorithm;
-      try { alg.name = 'CHANGED'; } catch(e) {}
-      return alg.name;
-    })()`)).toBe('AES-GCM');
-  });
-
-  it('CryptoKey.usages should be a frozen array', async () => {
-    expect(await evalStr(`(async () => {
-      const key = await crypto.subtle.generateKey({name:'AES-GCM',length:256}, true, ['encrypt','decrypt']);
-      const u = key.usages;
-      try { u.push('sign'); } catch(e) {}
-      return u.length.toString();
-    })()`)).toBe('2');
+      const cached = key.algorithm === key.algorithm && key.usages === key.usages;
+      key.algorithm.name = 'HMAC';
+      key.usages.push('decrypt');
+      const params = { name: 'AES-GCM', iv: new Uint8Array(12) };
+      const data = await crypto.subtle.encrypt(params, key, new Uint8Array(1));
+      return [cached, await crypto.subtle.decrypt(params, key, data).catch(e => e.name)];
+    })()`)).toEqual([true, 'InvalidAccessError']);
   });
 
   it('CryptoKey should have Symbol.toStringTag = "CryptoKey"', async () => {
@@ -1038,5 +1032,142 @@ describe('SubtleCrypto.wrapKey() / unwrapKey()', () => {
       const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv:testIv}, unwrapped, ct);
       return pt.byteLength === 8 ? 'ok' : 'fail';
     })()`)).toBe('ok');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Specification details. `pnpm test:webcrypto:wpt` runs the full official suite.
+// Section numbers refer to https://w3c.github.io/webcrypto/
+// ═══════════════════════════════════════════════════════════════════════════════
+
+describe('Web Crypto specification', () => {
+  it.each([['SHA-1', 512], ['SHA-256', 512], ['SHA-384', 1024], ['SHA-512', 1024]])(
+    '31.6.3: HMAC with %s generates a %i-bit key by default', async (hash, length) => {
+      expect(await evalJSON(`(async () => {
+        const key = await crypto.subtle.generateKey({ name: 'HMAC', hash: '${hash}' }, true, ['sign']);
+        return [key.algorithm.length, (await crypto.subtle.exportKey('raw', key)).byteLength * 8];
+      })()`)).toEqual([length, length]);
+    }
+  );
+
+  it.each([
+    [`{ name: 'ECDSA', namedCurve: 'P-256' }`, ['sign', 'verify'], ['sign'], ['verify']],
+    [`{ name: 'ECDH', namedCurve: 'P-256' }`, ['deriveKey', 'deriveBits'], ['deriveKey', 'deriveBits'], []],
+    [`'X25519'`, ['deriveBits'], ['deriveBits'], []],
+    [`{ name: 'RSA-OAEP', hash: 'SHA-256', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) }`,
+      ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], ['decrypt', 'unwrapKey'], ['encrypt', 'wrapKey']],
+  ])('splits key pair usages for %s', async (algorithm, usages, privateUsages, publicUsages) => {
+    expect(await evalJSON(`(async () => {
+      const pair = await crypto.subtle.generateKey(${algorithm}, false, ${JSON.stringify(usages)});
+      return [pair.privateKey.usages, pair.publicKey.usages, pair.privateKey.extractable, pair.publicKey.extractable];
+    })()`)).toEqual([privateUsages, publicUsages, false, true]);
+  });
+
+  it.each([
+    ['18.4.4: unknown algorithm', `crypto.subtle.digest('MD5', data)`, 'NotSupportedError'],
+    ['18.4.4: Ed25519 is not available', `crypto.subtle.generateKey('Ed25519', true, ['sign'])`, 'NotSupportedError'],
+    ['14.3.6: empty usages', `crypto.subtle.generateKey(aes, true, [])`, 'SyntaxError'],
+    ['27.7.3: usage of another algorithm', `crypto.subtle.generateKey(aes, true, ['sign'])`, 'SyntaxError'],
+    ['27.7.3: AES key length', `crypto.subtle.generateKey({ ...aes, length: 100 }, true, ['encrypt'])`, 'OperationError'],
+    ['14.3.10: not extractable', `key(false, ['encrypt']).then(k => crypto.subtle.exportKey('raw', k))`, 'InvalidAccessError'],
+    ['14.3.2: usage not granted', `key(true, ['encrypt']).then(k => crypto.subtle.decrypt(gcm, k, new Uint8Array(16)))`, 'InvalidAccessError'],
+    ['14.3.1: key of another algorithm', `key(true, ['encrypt']).then(k => crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, k, data))`, 'InvalidAccessError'],
+    ['29.4.2: wrong tag', `key(true, ['decrypt']).then(k => crypto.subtle.decrypt(gcm, k, new Uint8Array(16)))`, 'OperationError'],
+    ['27.7.4: bad raw key length', `crypto.subtle.importKey('raw', data, 'AES-GCM', true, ['encrypt'])`, 'DataError'],
+    ['14.3: Web IDL errors reject', `crypto.subtle.digest('SHA-256', 'text')`, 'TypeError'],
+  ])('%s', async (_name, expression, expected) => {
+    expect(await evalStr(`(async () => {
+      const data = new Uint8Array(4), aes = { name: 'AES-GCM', length: 128 };
+      const gcm = { name: 'AES-GCM', iv: new Uint8Array(12) };
+      const key = (extractable, usages) => crypto.subtle.generateKey(aes, extractable, usages);
+      const error = await (${expression}).then(() => null, e => e);
+      return error && (error instanceof DOMException || error instanceof TypeError) ? error.name : 'none';
+    })()`)).toBe(expected);
+  });
+
+  it('10.1.1: getRandomValues() errors are DOMExceptions', async () => {
+    expect(await evalJSON(`(() => {
+      const attempt = (array) => { try { crypto.getRandomValues(array) } catch (e) { return e.name } };
+      return [attempt(new Uint8Array(65537)), attempt(new Float32Array(1)), attempt([])];
+    })()`)).toEqual(['QuotaExceededError', 'TypeMismatchError', 'TypeError']);
+  });
+
+  it.each(['spki', 'pkcs8', 'jwk'] as const)('interoperates with Node.js through %s', async (format) => {
+    using vm = await createVM();
+    const usages = format === 'spki' ? ['verify'] : ['sign'];
+    const run = async (code: string) => {
+      vm.evalCode(`globalThis.__testResult__ = undefined; (async () => ${code})()
+        .then(v => { __testResult__ = v }, e => { __testResult__ = String(e) })`).dispose();
+      vm.executePendingJobs();
+      return vm.evalCode('__testResult__').consume(h => vm.dump(h));
+    };
+    for (const algorithm of [
+      { name: 'ECDSA', namedCurve: 'P-384' },
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
+    ]) {
+      const pair = await crypto.subtle.generateKey(algorithm, true, ['sign', 'verify']) as CryptoKeyPair;
+      const key = format === 'spki' ? pair.publicKey : pair.privateKey;
+      const exported = await crypto.subtle.exportKey(format as 'jwk', key) as unknown;
+      const { publicExponent: _, ...guestAlgorithm } = algorithm as typeof algorithm & { publicExponent?: unknown };
+      using data = vm.hostToHandle(exported);
+      vm.global.setProp('data', data);
+      const result = await run(`{
+        const algorithm = ${JSON.stringify(guestAlgorithm)};
+        const key = await crypto.subtle.importKey('${format}', data, algorithm, true, ${JSON.stringify(usages)});
+        return crypto.subtle.exportKey('${format}', key);
+      }`);
+      const imported = await crypto.subtle.importKey(format as 'jwk', result as JsonWebKey, algorithm, true, usages as KeyUsage[]);
+      expect(await crypto.subtle.exportKey('jwk', imported)).toEqual(await crypto.subtle.exportKey('jwk', key));
+    }
+  });
+
+  it('14.3.11: wrapping a JWK does not run guest toJSON methods', async () => {
+    expect(await evalJSON(`(async () => {
+      let calls = 0;
+      Object.prototype.toJSON = String.prototype.toJSON = () => { calls++; return 'x'; };
+      const wrapper = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 128 }, false, ['wrapKey', 'unwrapKey']);
+      const key = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign']);
+      const params = { name: 'AES-GCM', iv: new Uint8Array(12) };
+      const wrapped = await crypto.subtle.wrapKey('jwk', key, wrapper, params);
+      const copy = await crypto.subtle.unwrapKey('jwk', wrapped, wrapper, params, { name: 'HMAC', hash: 'SHA-256' }, true, ['sign']);
+      const raw = async k => Array.from(new Uint8Array(await crypto.subtle.exportKey('raw', k))).join();
+      const same = await raw(key) === await raw(copy);
+      delete Object.prototype.toJSON; delete String.prototype.toJSON;
+      return [calls, same];
+    })()`)).toEqual([0, true]);
+  });
+
+  it('27.7.1: AES-CTR wraps only the counter bits', async () => {
+    // Node.js is the reference for a counter that wraps partway through the data.
+    const raw = new Uint8Array(16).fill(7), counter = new Uint8Array(16).fill(0xff), data = new Uint8Array(100).fill(3);
+    const key = await crypto.subtle.importKey('raw', raw, 'AES-CTR', false, ['encrypt']);
+    for (const length of [4, 32, 64, 65, 128]) {
+      const expected = await crypto.subtle.encrypt({ name: 'AES-CTR', counter, length }, key, data);
+      expect(await evalJSON(`(async () => {
+        const key = await crypto.subtle.importKey('raw', new Uint8Array(16).fill(7), 'AES-CTR', false, ['encrypt']);
+        const params = { name: 'AES-CTR', counter: new Uint8Array(16).fill(0xff), length: ${length} };
+        return Array.from(new Uint8Array(await crypto.subtle.encrypt(params, key, new Uint8Array(100).fill(3))));
+      })()`)).toEqual([...new Uint8Array(expected)]);
+    }
+  });
+
+  it('keeps CryptoKeys usable across a snapshot', async () => {
+    const extensions = [{ name: 'crypto', wasm: cryptoExtBytes }];
+    let snapshot;
+    {
+      using vm = await QuickJS.create({ wasm: wasmBytes, extensions });
+      vm.evalCode(`crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify'])
+        .then(pair => { globalThis.pair = pair })`).dispose();
+      vm.executePendingJobs();
+      snapshot = vm.snapshot();
+    }
+    using vm = await QuickJS.restore(snapshot, { wasm: wasmBytes, extensions });
+    vm.evalCode(`(async () => {
+      const algorithm = { name: 'ECDSA', hash: 'SHA-256' }, data = new Uint8Array(3);
+      const signature = await crypto.subtle.sign(algorithm, pair.privateKey, data);
+      globalThis.valid = await crypto.subtle.verify(algorithm, pair.publicKey, signature, data);
+    })()`).dispose();
+    vm.executePendingJobs();
+    expect(vm.evalCode('valid').consume(h => h.toBoolean())).toBe(true);
   });
 });

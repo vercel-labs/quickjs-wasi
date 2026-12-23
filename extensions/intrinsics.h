@@ -20,6 +20,15 @@
  */
 extern uint8_t *qjs_get_bytes(JSValue *val, size_t *len, int *err);
 
+/*
+ * Exported by the main module. Extensions whose objects are serializable
+ * register a function that copies one, and structuredClone() calls it.
+ * qjs_clone_object returns undefined if the object's class has none.
+ */
+typedef JSValue QJSCloneFunc(JSContext *ctx, JSValueConst value);
+extern int qjs_register_clone(JSClassID class_id, QJSCloneFunc *clone);
+extern void qjs_clone_object(JSValue *result, JSValue *value);
+
 /* Init only: the global `name`, or undefined if that intrinsic is disabled. */
 static inline JSValue ext_capture_global(JSContext *ctx, const char *name) {
     JSValue global = JS_GetGlobalObject(ctx);

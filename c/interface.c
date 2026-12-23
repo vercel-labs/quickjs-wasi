@@ -1968,6 +1968,28 @@ failed:
     return NULL;
 }
 
+/* Clone functions for extension classes, declared in extensions/intrinsics.h */
+typedef JSValue QJSCloneFunc(JSContext *ctx, JSValueConst value);
+static struct { JSClassID class_id; QJSCloneFunc *clone; } clone_functions[16];
+static int clone_function_count;
+
+__attribute__((export_name("qjs_register_clone")))
+int qjs_register_clone(JSClassID class_id, QJSCloneFunc *clone) {
+    if (clone_function_count == sizeof(clone_functions) / sizeof(clone_functions[0])) return -1;
+    clone_functions[clone_function_count].class_id = class_id;
+    clone_functions[clone_function_count++].clone = clone;
+    return 0;
+}
+
+__attribute__((export_name("qjs_clone_object")))
+void qjs_clone_object(JSValue *result, JSValue *value) {
+    JSClassID class_id = JS_GetClassID(*value);
+    *result = JS_UNDEFINED;
+    for (int i = 0; i < clone_function_count; i++) {
+        if (clone_functions[i].class_id == class_id) *result = clone_functions[i].clone(ctx, *value);
+    }
+}
+
 /*
  * Create a new Uint8Array by copying data from the given pointer.
  */

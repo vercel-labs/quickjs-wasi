@@ -145,13 +145,13 @@ describe('own property definition in extensions', () => {
       crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
         .then(pair => { out.ec = { curve: pair.publicKey.algorithm.namedCurve, canSign: pair.privateKey.usages.includes('sign') }; });
       crypto.subtle.digest('nope', new Uint8Array(1))
-        .catch(error => { out.message = Object.hasOwn(error, 'message'); });
+        .catch(error => { out.error = error.name; });
     `).dispose();
     vm.executePendingJobs();
     expect(vm.evalCode('out').consume(h => vm.dump(h))).toEqual({
       hmac: { algorithm: { name: 'HMAC', hash: { name: 'SHA-256' }, length: 256 }, usages: ['sign', 'verify'] },
       ec: { curve: 'P-256', canSign: true },
-      message: true,
+      error: 'NotSupportedError',
     });
     expect(vm.evalCode('calls').consume(h => h.toNumber())).toBe(0);
   });

@@ -24,21 +24,33 @@ const vm = await QuickJS.create({
 
 ### `crypto.subtle` (SubtleCrypto)
 
-- `digest(algorithm, data)`: SHA-1, SHA-256, SHA-384, SHA-512
-- `generateKey(algorithm, extractable, keyUsages)`: HMAC, AES-CBC/CTR/GCM/KW, ECDSA (P-256/P-384/P-521), ECDH, Ed25519, X25519, RSA-OAEP/PKCS1v1.5/PSS
-- `importKey(format, keyData, algorithm, extractable, keyUsages)`: raw, pkcs8, spki formats
-- `exportKey(format, key)`: raw, pkcs8, spki formats
-- `sign(algorithm, key, data)` / `verify(algorithm, key, signature, data)`: HMAC, ECDSA, Ed25519, RSA
-- `encrypt(algorithm, key, data)` / `decrypt(algorithm, key, data)`: AES-GCM, AES-CBC, AES-CTR, RSA-OAEP
-- `deriveBits(algorithm, baseKey, length)` / `deriveKey(...)`: HKDF, PBKDF2, ECDH, X25519
-- `wrapKey(format, key, wrappingKey, algorithm)` / `unwrapKey(...)`: key wrapping via encrypt/decrypt
+All methods follow the [Web Cryptography API](https://w3c.github.io/webcrypto/) and return promises. Errors reject with the `DOMException` or `TypeError` that the specification names.
 
-All SubtleCrypto methods return Promises.
+| Algorithm | Operations | Key formats |
+| --- | --- | --- |
+| SHA-1, SHA-256, SHA-384, SHA-512 | `digest` | |
+| HMAC | `sign`, `verify` | raw, jwk |
+| AES-CBC, AES-CTR, AES-GCM | `encrypt`, `decrypt`, `wrapKey`, `unwrapKey` | raw, jwk |
+| AES-KW | `wrapKey`, `unwrapKey` | raw, jwk |
+| RSASSA-PKCS1-v1_5, RSA-PSS | `sign`, `verify` | pkcs8, spki, jwk |
+| RSA-OAEP | `encrypt`, `decrypt`, `wrapKey`, `unwrapKey` | pkcs8, spki, jwk |
+| ECDSA (P-256, P-384, P-521) | `sign`, `verify` | pkcs8, spki, jwk, raw |
+| ECDH (P-256, P-384, P-521), X25519 | `deriveBits`, `deriveKey` | pkcs8, spki, jwk, raw |
+| HKDF, PBKDF2 | `deriveBits`, `deriveKey` | raw (import only) |
+
+Every algorithm except the hashes, HKDF and PBKDF2 also supports `generateKey`.
+
+Limits:
+
+- Ed25519 is not available, because the bundled mbedTLS does not provide it. Using it rejects with `NotSupportedError`.
+- `generateKey` for RSA needs an even modulus length of at least 1024 bits and a public exponent below 2^31.
+- RSA keys with more than two primes are not supported.
 
 ### `CryptoKey`
 
-- Properties: `type` (`"secret"`, `"public"`, `"private"`), `extractable`, `algorithm` (frozen), `usages` (frozen)
-- `Symbol.toStringTag` = `"CryptoKey"`
+- Properties: `type` (`"secret"`, `"public"`, `"private"`), `extractable`, `algorithm`, `usages`
+- `algorithm` and `usages` return the same object each time. Changing that object does not change the key.
+- With the structured-clone extension loaded, `structuredClone()` copies `CryptoKey` objects.
 
 ### Global constructors
 
@@ -65,4 +77,11 @@ const vm = await QuickJS.create({
 
 ```bash
 make  # builds quickjs.wasm and extensions/crypto/crypto.so
+```
+
+## Testing
+
+```bash
+pnpm run build
+pnpm test:webcrypto:wpt  # official web-platform-tests, fetched on first use
 ```

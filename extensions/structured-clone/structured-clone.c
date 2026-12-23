@@ -569,6 +569,17 @@ static JSValue structured_clone_internal(JSContext *ctx, JSValue value, CloneMem
         return result;
     }
 
+    /* Objects that other extensions made serializable */
+    {
+        JSValue result;
+        qjs_clone_object(&result, &value);
+        if (JS_IsException(result)) return JS_EXCEPTION;
+        if (!JS_IsUndefined(result)) {
+            memory_add(ctx, mem, value, result);
+            return result;
+        }
+    }
+
     /* Array */
     if (QJS_EXTENSION_IS_ARRAY(ctx, value)) {
         JSValue result = JS_NewArray(ctx);

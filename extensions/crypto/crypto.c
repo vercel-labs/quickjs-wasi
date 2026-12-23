@@ -1,2369 +1,2939 @@
 /*
  * QuickJS Extension: Web Crypto API
  *
- * W3C Web Cryptography API implementation backed by mbedTLS 4.0 PSA Crypto.
+ * Implements https://w3c.github.io/webcrypto/ on top of mbedTLS 4.0
+ * (TF-PSA-Crypto). Section numbers in comments refer to that document.
  *
- * Implements:
- *   - crypto.getRandomValues(typedArray)
- *   - crypto.randomUUID()
- *   - crypto.subtle.digest(algorithm, data)
- *   - crypto.subtle.generateKey(algorithm, extractable, keyUsages)
- *   - crypto.subtle.importKey(format, keyData, algorithm, extractable, keyUsages)
- *   - crypto.subtle.exportKey(format, key)
- *   - crypto.subtle.sign(algorithm, key, data)
- *   - crypto.subtle.verify(algorithm, key, signature, data)
- *   - crypto.subtle.encrypt(algorithm, key, data)
- *   - crypto.subtle.decrypt(algorithm, key, data)
- *   - crypto.subtle.deriveBits(algorithm, baseKey, length)
- *   - crypto.subtle.deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages)
- *   - crypto.subtle.wrapKey(format, key, wrappingKey, wrapAlgorithm)
- *   - crypto.subtle.unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlgorithm,
- *                             unwrappedKeyAlgorithm, extractable, keyUsages)
- *   - CryptoKey (type, extractable, algorithm, usages)
+ * Every algorithm in the specification is supported except Ed25519, which the
+ * bundled mbedTLS does not provide. As the specification requires for
+ * unsupported algorithms, using it rejects with NotSupportedError.
  *
- * References:
- *   - https://w3c.github.io/webcrypto/#crypto-interface
- *   - https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API
+ * Conventions: functions that return int or a pointer signal failure with
+ * -1 or NULL and leave a JS exception pending. SubtleCrypto methods turn that
+ * exception into a rejected promise in one place, js_subtle_method().
  */
 
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+
 #include "../intrinsics.h"
-#include <string.h>
 #include <stdlib.h>
-#include <stdio.h>
+#include <string.h>
 
 #include "psa/crypto.h"
+#include "mbedtls/nist_kw.h"
+#include "mbedtls/platform_util.h"
+#include "mbedtls/private/ecp.h"
+#include "mbedtls/private/rsa.h"
+#include "rsa_internal.h"
+
+#define countof(x) (sizeof(x) / sizeof((x)[0]))
 
 /* ================================================================
- * WASI random_get, used as the external RNG for mbedTLS PSA
+ * Randomness, backed by WASI random_get
  * ================================================================ */
 
-/* WASI random_get syscall */
 extern int __wasi_random_get(void *buf, size_t buf_len)
     __attribute__((__import_module__("wasi_snapshot_preview1"),
                    __import_name__("random_get")));
 
-/* mbedTLS external RNG callback, called by PSA internals */
 psa_status_t mbedtls_psa_external_get_random(
     mbedtls_psa_external_random_context_t *context,
     uint8_t *output, size_t output_size, size_t *output_length)
 {
     (void)context;
-    int rc = __wasi_random_get(output, output_size);
-    if (rc != 0) return PSA_ERROR_HARDWARE_FAILURE;
+    if (__wasi_random_get(output, output_size) != 0) return PSA_ERROR_HARDWARE_FAILURE;
     *output_length = output_size;
     return PSA_SUCCESS;
 }
 
+static int mbedtls_rng(void *context, unsigned char *output, size_t size) {
+    (void)context;
+    return __wasi_random_get(output, size) == 0 ? 0 : -1;
+}
+
 /* ================================================================
- * Forward declarations and class IDs
+ * Registries: algorithms, operations, usages, curves, hashes
+ * ================================================================ */
+
+enum Operation {
+    OP_ENCRYPT, OP_DECRYPT, OP_SIGN, OP_VERIFY, OP_DIGEST, OP_GENERATE_KEY,
+    OP_DERIVE_BITS, OP_IMPORT_KEY, OP_GET_KEY_LENGTH, OP_WRAP_KEY, OP_UNWRAP_KEY,
+    OP_COUNT,
+};
+
+/* The IDL dictionary an operation's parameters convert to. Zero: not registered. */
+enum ParamsType {
+    PARAMS_UNSUPPORTED, PARAMS_NONE, PARAMS_HASH, PARAMS_RSA_GEN, PARAMS_RSA_PSS,
+    PARAMS_RSA_OAEP, PARAMS_EC, PARAMS_ECDH, PARAMS_AES_LENGTH, PARAMS_AES_CTR,
+    PARAMS_AES_CBC, PARAMS_AES_GCM, PARAMS_HMAC, PARAMS_HKDF, PARAMS_PBKDF2,
+};
+
+enum Algorithm {
+    ALG_NONE, ALG_RSASSA, ALG_RSA_PSS, ALG_RSA_OAEP, ALG_ECDSA, ALG_ECDH, ALG_X25519,
+    ALG_AES_CTR, ALG_AES_CBC, ALG_AES_GCM, ALG_AES_KW, ALG_HMAC,
+    ALG_SHA1, ALG_SHA256, ALG_SHA384, ALG_SHA512, ALG_HKDF, ALG_PBKDF2,
+    ALG_COUNT,
+};
+
+/* 18.4.4: the supportedAlgorithms registry */
+static const struct { const char *name; uint8_t params[OP_COUNT]; } algorithms[ALG_COUNT] = {
+    [ALG_RSASSA] = { "RSASSA-PKCS1-v1_5", {
+        [OP_SIGN] = PARAMS_NONE, [OP_VERIFY] = PARAMS_NONE,
+        [OP_GENERATE_KEY] = PARAMS_RSA_GEN, [OP_IMPORT_KEY] = PARAMS_HASH } },
+    [ALG_RSA_PSS] = { "RSA-PSS", {
+        [OP_SIGN] = PARAMS_RSA_PSS, [OP_VERIFY] = PARAMS_RSA_PSS,
+        [OP_GENERATE_KEY] = PARAMS_RSA_GEN, [OP_IMPORT_KEY] = PARAMS_HASH } },
+    [ALG_RSA_OAEP] = { "RSA-OAEP", {
+        [OP_ENCRYPT] = PARAMS_RSA_OAEP, [OP_DECRYPT] = PARAMS_RSA_OAEP,
+        [OP_GENERATE_KEY] = PARAMS_RSA_GEN, [OP_IMPORT_KEY] = PARAMS_HASH } },
+    [ALG_ECDSA] = { "ECDSA", {
+        [OP_SIGN] = PARAMS_HASH, [OP_VERIFY] = PARAMS_HASH,
+        [OP_GENERATE_KEY] = PARAMS_EC, [OP_IMPORT_KEY] = PARAMS_EC } },
+    [ALG_ECDH] = { "ECDH", {
+        [OP_GENERATE_KEY] = PARAMS_EC, [OP_DERIVE_BITS] = PARAMS_ECDH,
+        [OP_IMPORT_KEY] = PARAMS_EC } },
+    [ALG_X25519] = { "X25519", {
+        [OP_GENERATE_KEY] = PARAMS_NONE, [OP_DERIVE_BITS] = PARAMS_ECDH,
+        [OP_IMPORT_KEY] = PARAMS_NONE } },
+    [ALG_AES_CTR] = { "AES-CTR", {
+        [OP_ENCRYPT] = PARAMS_AES_CTR, [OP_DECRYPT] = PARAMS_AES_CTR,
+        [OP_GENERATE_KEY] = PARAMS_AES_LENGTH, [OP_IMPORT_KEY] = PARAMS_NONE,
+        [OP_GET_KEY_LENGTH] = PARAMS_AES_LENGTH } },
+    [ALG_AES_CBC] = { "AES-CBC", {
+        [OP_ENCRYPT] = PARAMS_AES_CBC, [OP_DECRYPT] = PARAMS_AES_CBC,
+        [OP_GENERATE_KEY] = PARAMS_AES_LENGTH, [OP_IMPORT_KEY] = PARAMS_NONE,
+        [OP_GET_KEY_LENGTH] = PARAMS_AES_LENGTH } },
+    [ALG_AES_GCM] = { "AES-GCM", {
+        [OP_ENCRYPT] = PARAMS_AES_GCM, [OP_DECRYPT] = PARAMS_AES_GCM,
+        [OP_GENERATE_KEY] = PARAMS_AES_LENGTH, [OP_IMPORT_KEY] = PARAMS_NONE,
+        [OP_GET_KEY_LENGTH] = PARAMS_AES_LENGTH } },
+    [ALG_AES_KW] = { "AES-KW", {
+        [OP_WRAP_KEY] = PARAMS_NONE, [OP_UNWRAP_KEY] = PARAMS_NONE,
+        [OP_GENERATE_KEY] = PARAMS_AES_LENGTH, [OP_IMPORT_KEY] = PARAMS_NONE,
+        [OP_GET_KEY_LENGTH] = PARAMS_AES_LENGTH } },
+    [ALG_HMAC] = { "HMAC", {
+        [OP_SIGN] = PARAMS_NONE, [OP_VERIFY] = PARAMS_NONE,
+        [OP_GENERATE_KEY] = PARAMS_HMAC, [OP_IMPORT_KEY] = PARAMS_HMAC,
+        [OP_GET_KEY_LENGTH] = PARAMS_HMAC } },
+    [ALG_SHA1] = { "SHA-1", { [OP_DIGEST] = PARAMS_NONE } },
+    [ALG_SHA256] = { "SHA-256", { [OP_DIGEST] = PARAMS_NONE } },
+    [ALG_SHA384] = { "SHA-384", { [OP_DIGEST] = PARAMS_NONE } },
+    [ALG_SHA512] = { "SHA-512", { [OP_DIGEST] = PARAMS_NONE } },
+    [ALG_HKDF] = { "HKDF", {
+        [OP_DERIVE_BITS] = PARAMS_HKDF, [OP_IMPORT_KEY] = PARAMS_NONE,
+        [OP_GET_KEY_LENGTH] = PARAMS_NONE } },
+    [ALG_PBKDF2] = { "PBKDF2", {
+        [OP_DERIVE_BITS] = PARAMS_PBKDF2, [OP_IMPORT_KEY] = PARAMS_NONE,
+        [OP_GET_KEY_LENGTH] = PARAMS_NONE } },
+};
+
+static int is_rsa(int alg) { return alg >= ALG_RSASSA && alg <= ALG_RSA_OAEP; }
+static int is_aes(int alg) { return alg >= ALG_AES_CTR && alg <= ALG_AES_KW; }
+
+/* 13.2, in the order the specification lists them */
+static const char *const usage_names[] = {
+    "encrypt", "decrypt", "sign", "verify",
+    "deriveKey", "deriveBits", "wrapKey", "unwrapKey",
+};
+enum {
+    USAGE_ENCRYPT = 1, USAGE_DECRYPT = 2, USAGE_SIGN = 4, USAGE_VERIFY = 8,
+    USAGE_DERIVE_KEY = 16, USAGE_DERIVE_BITS = 32, USAGE_WRAP = 64, USAGE_UNWRAP = 128,
+    USAGE_DERIVE = USAGE_DERIVE_KEY | USAGE_DERIVE_BITS,
+    USAGE_WRAPPING = USAGE_WRAP | USAGE_UNWRAP,
+};
+
+/* Usages each algorithm allows on its secret or private key, and its public key */
+static const struct { uint8_t secret, public; } allowed_usages[ALG_COUNT] = {
+    [ALG_RSASSA] = { USAGE_SIGN, USAGE_VERIFY },
+    [ALG_RSA_PSS] = { USAGE_SIGN, USAGE_VERIFY },
+    [ALG_RSA_OAEP] = { USAGE_DECRYPT | USAGE_UNWRAP, USAGE_ENCRYPT | USAGE_WRAP },
+    [ALG_ECDSA] = { USAGE_SIGN, USAGE_VERIFY },
+    [ALG_ECDH] = { USAGE_DERIVE, 0 },
+    [ALG_X25519] = { USAGE_DERIVE, 0 },
+    [ALG_AES_CTR] = { USAGE_ENCRYPT | USAGE_DECRYPT | USAGE_WRAPPING, 0 },
+    [ALG_AES_CBC] = { USAGE_ENCRYPT | USAGE_DECRYPT | USAGE_WRAPPING, 0 },
+    [ALG_AES_GCM] = { USAGE_ENCRYPT | USAGE_DECRYPT | USAGE_WRAPPING, 0 },
+    [ALG_AES_KW] = { USAGE_WRAPPING, 0 },
+    [ALG_HMAC] = { USAGE_SIGN | USAGE_VERIFY, 0 },
+    [ALG_HKDF] = { USAGE_DERIVE, 0 },
+    [ALG_PBKDF2] = { USAGE_DERIVE, 0 },
+};
+
+enum KeyFormat { FORMAT_RAW, FORMAT_PKCS8, FORMAT_SPKI, FORMAT_JWK };
+static const char *const format_names[] = { "raw", "pkcs8", "spki", "jwk" };
+
+enum KeyType { KEY_SECRET, KEY_PRIVATE, KEY_PUBLIC };
+static const char *const type_names[] = { "secret", "private", "public" };
+
+#define HASH_MAX_SIZE 64
+
+/* Indexed by algorithm - ALG_SHA1. The JWK names are from the JWA mappings, A.1. */
+static const struct {
+    psa_algorithm_t psa;
+    mbedtls_md_type_t md;
+    uint8_t size, block_size;
+    const char *hmac_jwk, *rsassa_jwk, *pss_jwk, *oaep_jwk;
+} hashes[] = {
+    { PSA_ALG_SHA_1, MBEDTLS_MD_SHA1, 20, 64, "HS1", "RS1", "PS1", "RSA-OAEP" },
+    { PSA_ALG_SHA_256, MBEDTLS_MD_SHA256, 32, 64, "HS256", "RS256", "PS256", "RSA-OAEP-256" },
+    { PSA_ALG_SHA_384, MBEDTLS_MD_SHA384, 48, 128, "HS384", "RS384", "PS384", "RSA-OAEP-384" },
+    { PSA_ALG_SHA_512, MBEDTLS_MD_SHA512, 64, 128, "HS512", "RS512", "PS512", "RSA-OAEP-512" },
+};
+#define HASH(alg) (hashes[(alg) - ALG_SHA1])
+
+/* DER-encoded object identifiers, contents only */
+typedef struct { uint8_t size; uint8_t bytes[9]; } Oid;
+static const Oid oid_rsa = { 9, { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 } };
+static const Oid oid_ec = { 7, { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 } };
+static const Oid oid_x25519 = { 3, { 0x2b, 0x65, 0x6e } };
+
+enum Curve { CURVE_UNKNOWN, CURVE_P256, CURVE_P384, CURVE_P521, CURVE_COUNT };
+static const struct {
+    const char *name, *jwk_alg;
+    uint16_t bits;
+    uint8_t size; /* bytes in a field element or scalar */
+    mbedtls_ecp_group_id group;
+    Oid oid;
+} curves[CURVE_COUNT] = {
+    [CURVE_P256] = { "P-256", "ES256", 256, 32, MBEDTLS_ECP_DP_SECP256R1,
+        { 8, { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 } } },
+    [CURVE_P384] = { "P-384", "ES384", 384, 48, MBEDTLS_ECP_DP_SECP384R1,
+        { 5, { 0x2b, 0x81, 0x04, 0x00, 0x22 } } },
+    [CURVE_P521] = { "P-521", "ES512", 521, 66, MBEDTLS_ECP_DP_SECP521R1,
+        { 5, { 0x2b, 0x81, 0x04, 0x00, 0x23 } } },
+};
+#define EC_SCALAR_MAX 66
+#define X25519_SIZE 32
+
+/* ================================================================
+ * Errors and byte sequences
+ * ================================================================ */
+
+static int has_dom_exception;
+
+/* Throw a DOMException, or an Error with the same name if that intrinsic is disabled. */
+static int fail(JSContext *ctx, const char *name, const char *message) {
+    if (has_dom_exception) {
+        JS_ThrowDOMException(ctx, name, "%s", message);
+        return -1;
+    }
+    JSValue error = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, error, "name", JS_NewString(ctx, name),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, error, "message", JS_NewString(ctx, message),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_Throw(ctx, error);
+    return -1;
+}
+
+static int type_error(JSContext *ctx, const char *message) {
+    JS_ThrowTypeError(ctx, "%s", message);
+    return -1;
+}
+
+typedef struct { uint8_t *data; size_t size; } Bytes;
+
+/* Zero-filled. `data` is never NULL on success and is followed by a NUL byte. */
+static int bytes_alloc(JSContext *ctx, Bytes *bytes, size_t size) {
+    bytes->data = js_mallocz(ctx, size + 1);
+    bytes->size = bytes->data ? size : 0;
+    return bytes->data ? 0 : -1;
+}
+
+/* For sizes the caller chose: running out of memory fails the operation, not the VM. */
+static int bytes_alloc_output(JSContext *ctx, Bytes *bytes, size_t size) {
+    bytes->data = js_mallocz_rt(JS_GetRuntime(ctx), size + 1);
+    bytes->size = bytes->data ? size : 0;
+    return bytes->data ? 0 : fail(ctx, "OperationError", "The requested length is too large");
+}
+
+/* Drop unused space from the end, keeping the NUL byte. */
+static void bytes_truncate(Bytes *bytes, size_t size) {
+    mbedtls_platform_zeroize(bytes->data + size, bytes->size - size);
+    bytes->size = size;
+}
+
+static int bytes_copy(JSContext *ctx, Bytes *bytes, const uint8_t *data, size_t size) {
+    if (bytes_alloc(ctx, bytes, size) < 0) return -1;
+    if (size > 0) memcpy(bytes->data, data, size);
+    return 0;
+}
+
+static void bytes_free_rt(JSRuntime *rt, Bytes *bytes) {
+    if (bytes->data) {
+        mbedtls_platform_zeroize(bytes->data, bytes->size);
+        js_free_rt(rt, bytes->data);
+    }
+    bytes->data = NULL;
+    bytes->size = 0;
+}
+
+static void bytes_free(JSContext *ctx, Bytes *bytes) {
+    bytes_free_rt(JS_GetRuntime(ctx), bytes);
+}
+
+/* Consumes `bytes`. */
+static JSValue bytes_to_array_buffer(JSContext *ctx, Bytes *bytes) {
+    JSValue buffer = JS_NewArrayBufferCopy(ctx, bytes->data, bytes->size);
+    bytes_free(ctx, bytes);
+    return buffer;
+}
+
+/* ================================================================
+ * Web IDL conversions
+ * ================================================================ */
+
+static JSValue dataview_buffer = JS_UNDEFINED;
+static JSAtom iterator_atom;
+
+/* BufferSource without [AllowShared] */
+static int is_buffer_source(JSContext *ctx, JSValueConst value) {
+    JSValue buffer;
+    if (JS_IsArrayBuffer(value)) return 1;
+    if (JS_GetTypedArrayType(value) >= 0) {
+        buffer = JS_GetTypedArrayBuffer(ctx, value, NULL, NULL, NULL);
+    } else if (JS_IsDataView(value)) {
+        buffer = JS_Call(ctx, dataview_buffer, value, 0, NULL);
+    } else {
+        return 0;
+    }
+    if (JS_IsException(buffer)) {
+        /* Detached, so not shared */
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 1;
+    }
+    int result = JS_IsArrayBuffer(buffer);
+    JS_FreeValue(ctx, buffer);
+    return result;
+}
+
+static int require_buffer_source(JSContext *ctx, JSValueConst value, const char *message) {
+    return is_buffer_source(ctx, value) ? 0 : type_error(ctx, message);
+}
+
+/* Get a copy of the bytes held by a buffer source. Detached buffers are empty. */
+static int copy_buffer_source(JSContext *ctx, JSValueConst value, Bytes *out) {
+    size_t size;
+    int err;
+    uint8_t *data = qjs_get_bytes(&value, &size, &err);
+    return bytes_copy(ctx, out, data, err ? 0 : size);
+}
+
+static int string_equals(const char *string, size_t size, const char *expected) {
+    return strlen(expected) == size && memcmp(string, expected, size) == 0;
+}
+
+static int string_equals_ignore_case(const char *string, size_t size, const char *expected) {
+    if (strlen(expected) != size) return 0;
+    for (size_t i = 0; i < size; i++) {
+        char a = string[i], b = expected[i];
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* Returns the index of an enumeration value, or -1 with a TypeError. */
+static int to_enum(JSContext *ctx, JSValueConst value, const char *const *names, int count,
+                   const char *message) {
+    size_t size;
+    const char *string = JS_ToCStringLen(ctx, &size, value);
+    if (!string) return -1;
+    int result = -1;
+    for (int i = 0; i < count && result < 0; i++)
+        if (string_equals(string, size, names[i])) result = i;
+    JS_FreeCString(ctx, string);
+    return result < 0 ? type_error(ctx, message) : result;
+}
+
+/* [EnforceRange] unsigned integer */
+static int to_integer(JSContext *ctx, JSValueConst value, uint32_t max, uint32_t *out) {
+    double number;
+    if (JS_ToFloat64(ctx, &number, value) < 0) return -1;
+    if (!(number > -1 && number < (double)max + 1))
+        return type_error(ctx, "Value is outside the allowed range");
+    *out = (uint32_t)number;
+    return 0;
+}
+
+/* (object or DOMString): returns an object or a string */
+static JSValue to_algorithm_identifier(JSContext *ctx, JSValueConst value) {
+    return JS_IsObject(value) ? JS_DupValue(ctx, value) : JS_ToString(ctx, value);
+}
+
+typedef int ItemCallback(JSContext *ctx, JSValueConst item, void *opaque);
+
+/* sequence<T>. A native array was built by JSON parsing, so the guest's
+ * iteration protocol must not run on it. */
+static int convert_sequence(JSContext *ctx, JSValueConst value, int native,
+                            ItemCallback *callback, void *opaque) {
+    if (!JS_IsObject(value)) return type_error(ctx, "Value is not a sequence");
+    if (native) {
+        int64_t length;
+        if (!JS_IsArray(value)) return type_error(ctx, "Value is not a sequence");
+        if (JS_GetLength(ctx, value, &length) < 0) return -1;
+        for (int64_t i = 0; i < length; i++) {
+            JSValue item = JS_GetPropertyUint32(ctx, value, (uint32_t)i);
+            int status = JS_IsException(item) ? -1 : callback(ctx, item, opaque);
+            JS_FreeValue(ctx, item);
+            if (status < 0) return -1;
+        }
+        return 0;
+    }
+
+    JSValue method = JS_GetProperty(ctx, value, iterator_atom);
+    if (JS_IsException(method)) return -1;
+    if (!JS_IsFunction(ctx, method)) {
+        JS_FreeValue(ctx, method);
+        return type_error(ctx, "Value is not a sequence");
+    }
+    JSValue iterator = JS_Call(ctx, method, value, 0, NULL);
+    JS_FreeValue(ctx, method);
+    if (JS_IsException(iterator)) return -1;
+    int status = -1;
+    JSValue next = JS_UNDEFINED;
+    if (!JS_IsObject(iterator)) {
+        type_error(ctx, "Iterator is not an object");
+        goto done;
+    }
+    next = JS_GetPropertyStr(ctx, iterator, "next");
+    if (JS_IsException(next)) goto done;
+    for (;;) {
+        JSValue result = JS_Call(ctx, next, iterator, 0, NULL);
+        if (JS_IsException(result)) goto done;
+        if (!JS_IsObject(result)) {
+            JS_FreeValue(ctx, result);
+            type_error(ctx, "Iterator result is not an object");
+            goto done;
+        }
+        JSValue is_done = JS_GetPropertyStr(ctx, result, "done");
+        int finished = JS_IsException(is_done) ? -1 : JS_ToBool(ctx, is_done);
+        JS_FreeValue(ctx, is_done);
+        JSValue item = finished == 0 ? JS_GetPropertyStr(ctx, result, "value") : JS_UNDEFINED;
+        JS_FreeValue(ctx, result);
+        if (finished != 0) {
+            status = finished < 0 ? -1 : 0;
+            goto done;
+        }
+        int item_status = JS_IsException(item) ? -1 : callback(ctx, item, opaque);
+        JS_FreeValue(ctx, item);
+        if (item_status < 0) goto done;
+    }
+done:
+    JS_FreeValue(ctx, next);
+    JS_FreeValue(ctx, iterator);
+    return status;
+}
+
+static int add_usage(JSContext *ctx, JSValueConst item, void *opaque) {
+    int usage = to_enum(ctx, item, usage_names, countof(usage_names), "Invalid key usage");
+    if (usage < 0) return -1;
+    *(uint32_t *)opaque |= 1u << usage;
+    return 0;
+}
+
+/* sequence<KeyUsage>. The bit set is the normalized value of the list. */
+static int to_usages(JSContext *ctx, JSValueConst value, uint32_t *out) {
+    *out = 0;
+    return convert_sequence(ctx, value, 0, add_usage, out);
+}
+
+/* ================================================================
+ * CryptoKey (13)
  * ================================================================ */
 
 static JSClassID js_cryptokey_class_id;
 static JSClassID js_subtle_class_id;
 static JSClassID js_crypto_class_id;
 
-#define countof(x) (sizeof(x) / sizeof((x)[0]))
-
-/* ================================================================
- * Algorithm identifier constants
- * ================================================================ */
-
-enum {
-    ALG_SHA1 = 1,
-    ALG_SHA256,
-    ALG_SHA384,
-    ALG_SHA512,
-    ALG_HMAC,
-    ALG_AES_CBC,
-    ALG_AES_CTR,
-    ALG_AES_GCM,
-    ALG_AES_KW,
-    ALG_RSA_OAEP,
-    ALG_RSASSA_PKCS1_V1_5,
-    ALG_RSA_PSS,
-    ALG_ECDSA,
-    ALG_ECDH,
-    ALG_ED25519,
-    ALG_X25519,
-    ALG_HKDF,
-    ALG_PBKDF2,
-};
-
-/* ================================================================
- * CryptoKey opaque data
- * ================================================================ */
-
 typedef struct {
-    psa_key_id_t key_id;        /* PSA key handle */
-    int algorithm;              /* Our ALG_* enum */
-    char *alg_name;             /* Algorithm name string (e.g. "AES-GCM") */
+    int algorithm;
+    int type;
     int extractable;
-    JSValue usages_array;       /* Frozen JS array of usage strings */
-    uint32_t psa_usage_flags;   /* PSA usage flags */
-    psa_algorithm_t psa_alg;    /* PSA algorithm used for this key */
-    psa_key_type_t key_type;    /* PSA key type */
-    size_t key_bits;            /* Key size in bits */
-    /* For RSA/EC: hash algorithm used */
-    int hash_alg;               /* ALG_SHA* for RSA/EC algorithms */
-    /* For EC: named curve */
-    char *named_curve;          /* "P-256", "P-384", "P-521" */
-    /* For HMAC: hash + length */
-    size_t hmac_length;
-} CryptoKeyData;
+    uint32_t usages;
+    int hash;        /* RSA and HMAC */
+    int curve;       /* ECDSA and ECDH */
+    uint32_t length; /* bits: AES and HMAC keys, RSA modulus */
+    Bytes exponent;  /* RSA */
+    /* Secret bytes, EC scalar, X25519 private key, or RSAPrivateKey DER */
+    Bytes secret;
+    /* Uncompressed EC point, X25519 public key, or RSAPublicKey DER */
+    Bytes public;
+    JSValue algorithm_cached, usages_cached;
+} CryptoKey;
 
-/* ================================================================
- * Helper: case-insensitive string compare
- * ================================================================ */
-
-static int str_eq_nocase(const char *a, const char *b) {
-    while (*a && *b) {
-        char ca = *a, cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca += 32;
-        if (cb >= 'A' && cb <= 'Z') cb += 32;
-        if (ca != cb) return 0;
-        a++; b++;
-    }
-    return *a == *b;
+static CryptoKey *key_new(JSContext *ctx, int algorithm, int type) {
+    CryptoKey *key = js_mallocz(ctx, sizeof(*key));
+    if (!key) return NULL;
+    key->algorithm = algorithm;
+    key->type = type;
+    key->algorithm_cached = JS_UNDEFINED;
+    key->usages_cached = JS_UNDEFINED;
+    return key;
 }
 
-/* ================================================================
- * Helper: resolve hash algorithm name -> ALG_* and PSA algorithm
- * ================================================================ */
-
-static int resolve_hash_alg(const char *name) {
-    if (str_eq_nocase(name, "SHA-1"))   return ALG_SHA1;
-    if (str_eq_nocase(name, "SHA-256")) return ALG_SHA256;
-    if (str_eq_nocase(name, "SHA-384")) return ALG_SHA384;
-    if (str_eq_nocase(name, "SHA-512")) return ALG_SHA512;
-    return 0;
+static void key_free_rt(JSRuntime *rt, CryptoKey *key) {
+    if (!key) return;
+    bytes_free_rt(rt, &key->exponent);
+    bytes_free_rt(rt, &key->secret);
+    bytes_free_rt(rt, &key->public);
+    JS_FreeValueRT(rt, key->algorithm_cached);
+    JS_FreeValueRT(rt, key->usages_cached);
+    js_free_rt(rt, key);
 }
 
-static psa_algorithm_t hash_to_psa(int h) {
-    switch (h) {
-    case ALG_SHA1:   return PSA_ALG_SHA_1;
-    case ALG_SHA256: return PSA_ALG_SHA_256;
-    case ALG_SHA384: return PSA_ALG_SHA_384;
-    case ALG_SHA512: return PSA_ALG_SHA_512;
-    default:         return PSA_ALG_NONE;
-    }
-}
-
-static const char *hash_to_name(int h) {
-    switch (h) {
-    case ALG_SHA1:   return "SHA-1";
-    case ALG_SHA256: return "SHA-256";
-    case ALG_SHA384: return "SHA-384";
-    case ALG_SHA512: return "SHA-512";
-    default:         return "unknown";
-    }
-}
-
-/* ================================================================
- * Helper: extract algorithm name from JS argument
- * The algorithm parameter can be a string or {name: "..."} object
- * ================================================================ */
-
-static const char *get_algorithm_name(JSContext *ctx, JSValueConst arg, JSValue *free_val) {
-    *free_val = JS_UNDEFINED;
-    if (JS_IsString(arg)) {
-        return JS_ToCString(ctx, arg);
-    }
-    if (JS_IsObject(arg)) {
-        JSValue name_val = JS_GetPropertyStr(ctx, arg, "name");
-        if (JS_IsException(name_val)) return NULL;
-        *free_val = name_val;
-        return JS_ToCString(ctx, name_val);
-    }
-    JS_ThrowTypeError(ctx, "Algorithm must be a string or object with 'name' property");
+/* Returns NULL, for use as `return key_discard(ctx, key)` on failure. */
+static CryptoKey *key_discard(JSContext *ctx, CryptoKey *key) {
+    key_free_rt(JS_GetRuntime(ctx), key);
     return NULL;
 }
 
-/* ================================================================
- * Helper: get hash algorithm from algorithm param object
- * e.g. { name: "HMAC", hash: "SHA-256" } or { name: "HMAC", hash: { name: "SHA-256" } }
- * ================================================================ */
-
-static int get_hash_from_algorithm(JSContext *ctx, JSValueConst alg_obj) {
-    JSValue hash_val = JS_GetPropertyStr(ctx, alg_obj, "hash");
-    if (JS_IsUndefined(hash_val) || JS_IsException(hash_val)) {
-        JS_FreeValue(ctx, hash_val);
-        return 0;
-    }
-    const char *hash_name;
-    JSValue free_val;
-    hash_name = get_algorithm_name(ctx, hash_val, &free_val);
-    JS_FreeValue(ctx, hash_val);
-    if (!hash_name) return 0;
-    int h = resolve_hash_alg(hash_name);
-    JS_FreeCString(ctx, hash_name);
-    if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-    return h;
-}
-
-/* ================================================================
- * Helper: resolve named curve -> PSA ECC family + bits
- * ================================================================ */
-
-static int resolve_named_curve(const char *curve, psa_ecc_family_t *family, size_t *bits) {
-    if (str_eq_nocase(curve, "P-256")) {
-        *family = PSA_ECC_FAMILY_SECP_R1; *bits = 256; return 1;
-    }
-    if (str_eq_nocase(curve, "P-384")) {
-        *family = PSA_ECC_FAMILY_SECP_R1; *bits = 384; return 1;
-    }
-    if (str_eq_nocase(curve, "P-521")) {
-        *family = PSA_ECC_FAMILY_SECP_R1; *bits = 521; return 1;
-    }
-    return 0;
-}
-
-/* ================================================================
- * Helper: parse key usages array -> PSA usage flags
- * ================================================================ */
-
-static uint32_t parse_key_usages(JSContext *ctx, JSValueConst usages_arr, int *ok) {
-    uint32_t flags = 0;
-    *ok = 1;
-    if (!QJS_EXTENSION_IS_ARRAY(ctx, usages_arr)) {
-        JS_ThrowTypeError(ctx, "keyUsages must be an array");
-        *ok = 0;
-        return 0;
-    }
-    JSValue len_val = JS_GetPropertyStr(ctx, usages_arr, "length");
-    uint32_t len;
-    JS_ToUint32(ctx, &len, len_val);
-    JS_FreeValue(ctx, len_val);
-
-    for (uint32_t i = 0; i < len; i++) {
-        JSValue v = JS_GetPropertyUint32(ctx, usages_arr, i);
-        const char *s = JS_ToCString(ctx, v);
-        JS_FreeValue(ctx, v);
-        if (!s) { *ok = 0; return 0; }
-
-        if (strcmp(s, "encrypt") == 0)       flags |= PSA_KEY_USAGE_ENCRYPT;
-        else if (strcmp(s, "decrypt") == 0)   flags |= PSA_KEY_USAGE_DECRYPT;
-        else if (strcmp(s, "sign") == 0)      flags |= PSA_KEY_USAGE_SIGN_MESSAGE | PSA_KEY_USAGE_SIGN_HASH;
-        else if (strcmp(s, "verify") == 0)    flags |= PSA_KEY_USAGE_VERIFY_MESSAGE | PSA_KEY_USAGE_VERIFY_HASH;
-        else if (strcmp(s, "deriveKey") == 0)  flags |= PSA_KEY_USAGE_DERIVE;
-        else if (strcmp(s, "deriveBits") == 0) flags |= PSA_KEY_USAGE_DERIVE;
-        else if (strcmp(s, "wrapKey") == 0)    flags |= PSA_KEY_USAGE_ENCRYPT;
-        else if (strcmp(s, "unwrapKey") == 0)  flags |= PSA_KEY_USAGE_DECRYPT;
-        else {
-            JS_ThrowTypeError(ctx, "Invalid key usage: '%s'", s);
-            JS_FreeCString(ctx, s);
-            *ok = 0;
-            return 0;
-        }
-        JS_FreeCString(ctx, s);
-    }
-    return flags;
-}
-
-/* ================================================================
- * Helper: create a frozen JS array of usage strings from flags
- * ================================================================ */
-
-static JSValue usages_from_flags(JSContext *ctx, uint32_t flags) {
-    JSValue arr = JS_NewArray(ctx);
-    uint32_t idx = 0;
-    if (flags & PSA_KEY_USAGE_ENCRYPT)
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "encrypt"), JS_PROP_C_W_E);
-    if (flags & PSA_KEY_USAGE_DECRYPT)
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "decrypt"), JS_PROP_C_W_E);
-    if (flags & (PSA_KEY_USAGE_SIGN_MESSAGE | PSA_KEY_USAGE_SIGN_HASH))
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "sign"), JS_PROP_C_W_E);
-    if (flags & (PSA_KEY_USAGE_VERIFY_MESSAGE | PSA_KEY_USAGE_VERIFY_HASH))
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "verify"), JS_PROP_C_W_E);
-    if (flags & PSA_KEY_USAGE_DERIVE) {
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveKey"), JS_PROP_C_W_E);
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveBits"), JS_PROP_C_W_E);
-    }
-    if (JS_FreezeObject(ctx, arr) < 0) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    return arr;
-}
-
-/* ================================================================
- * Helper: get ArrayBuffer data from various buffer types
- * Handles ArrayBuffer, TypedArray, DataView
- * ================================================================ */
-
-static uint8_t *get_buffer_data(JSContext *ctx, JSValueConst val,
-                                size_t *plen, JSValue *pfree) {
-    static uint8_t empty[1];
-    int err;
-    uint8_t *data = qjs_get_bytes(&val, plen, &err);
-    if (err) {
-        *plen = 0;
-        *pfree = JS_UNDEFINED;
-        JS_ThrowTypeError(ctx, "Expected BufferSource (ArrayBuffer, TypedArray, or DataView)");
-        return NULL;
-    }
-    *pfree = JS_DupValue(ctx, val);
-    return data ? data : empty;
-}
-
-/* ================================================================
- * Helper: create a rejected Promise with an error message
- * ================================================================ */
-
-static JSValue new_rejected_promise(JSContext *ctx, const char *msg) {
-    JSValue err = JS_NewError(ctx);
-    JS_DefinePropertyValueStr(ctx, err, "message", JS_NewString(ctx, msg), JS_PROP_C_W_E);
-    JSValue result = JS_NewSettledPromise(ctx, true, err);
-    JS_FreeValue(ctx, err);
-    return result;
-}
-
-/* ================================================================
- * CryptoKey class
- * ================================================================ */
-
 static void js_cryptokey_finalizer(JSRuntime *rt, JSValue val) {
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(val, js_cryptokey_class_id);
-    if (kd) {
-        if (kd->key_id != 0) {
-            psa_destroy_key(kd->key_id);
-        }
-        if (kd->alg_name) js_free_rt(rt, kd->alg_name);
-        if (kd->named_curve) js_free_rt(rt, kd->named_curve);
-        JS_FreeValueRT(rt, kd->usages_array);
-        js_free_rt(rt, kd);
-    }
+    key_free_rt(rt, JS_GetOpaque(val, js_cryptokey_class_id));
+}
+
+static void js_cryptokey_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func) {
+    CryptoKey *key = JS_GetOpaque(val, js_cryptokey_class_id);
+    if (!key) return;
+    JS_MarkValue(rt, key->algorithm_cached, mark_func);
+    JS_MarkValue(rt, key->usages_cached, mark_func);
 }
 
 static JSClassDef js_cryptokey_class = {
     "CryptoKey",
     .finalizer = js_cryptokey_finalizer,
+    .gc_mark = js_cryptokey_mark,
 };
 
-/* CryptoKey.type getter */
-static JSValue js_cryptokey_get_type(JSContext *ctx, JSValueConst this_val) {
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(this_val, js_cryptokey_class_id);
-    if (!kd) return JS_EXCEPTION;
-    /* Determine type from PSA key type */
-    if (PSA_KEY_TYPE_IS_PUBLIC_KEY(kd->key_type))
-        return JS_NewString(ctx, "public");
-    if (PSA_KEY_TYPE_IS_KEY_PAIR(kd->key_type))
-        return JS_NewString(ctx, "private");
-    return JS_NewString(ctx, "secret");
-}
-
-/* CryptoKey.extractable getter */
-static JSValue js_cryptokey_get_extractable(JSContext *ctx, JSValueConst this_val) {
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(this_val, js_cryptokey_class_id);
-    if (!kd) return JS_EXCEPTION;
-    return JS_NewBool(ctx, kd->extractable);
-}
-
-/* CryptoKey.algorithm getter: returns a frozen algorithm object */
-static JSValue js_cryptokey_get_algorithm(JSContext *ctx, JSValueConst this_val) {
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(this_val, js_cryptokey_class_id);
-    if (!kd) return JS_EXCEPTION;
-
-    JSValue obj = JS_NewObject(ctx);
-    JS_DefinePropertyValueStr(ctx, obj, "name", JS_NewString(ctx, kd->alg_name), JS_PROP_C_W_E);
-
-    switch (kd->algorithm) {
-    case ALG_HMAC:
-        if (kd->hash_alg) {
-            JSValue hash_obj = JS_NewObject(ctx);
-            JS_DefinePropertyValueStr(ctx, hash_obj, "name",
-                              JS_NewString(ctx, hash_to_name(kd->hash_alg)), JS_PROP_C_W_E);
-            JS_DefinePropertyValueStr(ctx, obj, "hash", hash_obj, JS_PROP_C_W_E);
-        }
-        JS_DefinePropertyValueStr(ctx, obj, "length",
-                          JS_NewInt64(ctx, (int64_t)kd->key_bits), JS_PROP_C_W_E);
-        break;
-
-    case ALG_AES_CBC: case ALG_AES_CTR: case ALG_AES_GCM: case ALG_AES_KW:
-        JS_DefinePropertyValueStr(ctx, obj, "length",
-                          JS_NewInt64(ctx, (int64_t)kd->key_bits), JS_PROP_C_W_E);
-        break;
-
-    case ALG_RSA_OAEP: case ALG_RSASSA_PKCS1_V1_5: case ALG_RSA_PSS:
-        JS_DefinePropertyValueStr(ctx, obj, "modulusLength",
-                          JS_NewInt64(ctx, (int64_t)kd->key_bits), JS_PROP_C_W_E);
-        /* publicExponent: typically 65537 */
-        {
-            uint8_t exp_bytes[] = {0x01, 0x00, 0x01}; /* 65537 */
-            JSValue u8 = JS_NewUint8ArrayCopy(ctx, exp_bytes, sizeof(exp_bytes));
-            JS_DefinePropertyValueStr(ctx, obj, "publicExponent", u8, JS_PROP_C_W_E);
-        }
-        if (kd->hash_alg) {
-            JSValue hash_obj = JS_NewObject(ctx);
-            JS_DefinePropertyValueStr(ctx, hash_obj, "name",
-                              JS_NewString(ctx, hash_to_name(kd->hash_alg)), JS_PROP_C_W_E);
-            JS_DefinePropertyValueStr(ctx, obj, "hash", hash_obj, JS_PROP_C_W_E);
-        }
-        break;
-
-    case ALG_ECDSA: case ALG_ECDH:
-        if (kd->named_curve)
-            JS_DefinePropertyValueStr(ctx, obj, "namedCurve",
-                              JS_NewString(ctx, kd->named_curve), JS_PROP_C_W_E);
-        break;
-
-    case ALG_ED25519: case ALG_X25519:
-        /* No extra properties */
-        break;
-
-    case ALG_HKDF: case ALG_PBKDF2:
-        if (kd->hash_alg) {
-            JSValue hash_obj = JS_NewObject(ctx);
-            JS_DefinePropertyValueStr(ctx, hash_obj, "name",
-                              JS_NewString(ctx, hash_to_name(kd->hash_alg)), JS_PROP_C_W_E);
-            JS_DefinePropertyValueStr(ctx, obj, "hash", hash_obj, JS_PROP_C_W_E);
-        }
-        break;
-    }
-
-    if (JS_FreezeObject(ctx, obj) < 0) {
-        JS_FreeValue(ctx, obj);
-        return JS_EXCEPTION;
-    }
-    return obj;
-}
-
-/* CryptoKey.usages getter */
-static JSValue js_cryptokey_get_usages(JSContext *ctx, JSValueConst this_val) {
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(this_val, js_cryptokey_class_id);
-    if (!kd) return JS_EXCEPTION;
-    return JS_DupValue(ctx, kd->usages_array);
-}
-
-static const JSCFunctionListEntry js_cryptokey_proto_funcs[] = {
-    JS_CGETSET_DEF("type", js_cryptokey_get_type, NULL),
-    JS_CGETSET_DEF("extractable", js_cryptokey_get_extractable, NULL),
-    JS_CGETSET_DEF("algorithm", js_cryptokey_get_algorithm, NULL),
-    JS_CGETSET_DEF("usages", js_cryptokey_get_usages, NULL),
-};
-
-/* Helper: create a new CryptoKey JS object from CryptoKeyData */
-static JSValue make_cryptokey(JSContext *ctx, CryptoKeyData *kd) {
+/* Consumes `key`. */
+static JSValue key_to_js(JSContext *ctx, CryptoKey *key) {
+    if (!key) return JS_EXCEPTION;
     JSValue proto = JS_GetClassProto(ctx, js_cryptokey_class_id);
     JSValue obj = JS_NewObjectProtoClass(ctx, proto, js_cryptokey_class_id);
     JS_FreeValue(ctx, proto);
-    if (JS_IsException(obj)) return obj;
-    JS_SetOpaque(obj, kd);
+    if (JS_IsException(obj)) key_discard(ctx, key);
+    else JS_SetOpaque(obj, key);
     return obj;
 }
 
-/* ================================================================
- * Crypto.getRandomValues(typedArray)
- * ================================================================ */
-
-static JSValue js_crypto_getRandomValues(JSContext *ctx, JSValueConst this_val,
-                                          int argc, JSValueConst *argv) {
-    if (argc < 1)
-        return JS_ThrowTypeError(ctx, "getRandomValues requires 1 argument");
-
-    JSValue arg = argv[0];
-
-    /* Must be an integer typed array */
-    size_t len;
-    int err;
-    if (JS_GetTypedArrayType(arg) < 0)
-        return JS_ThrowTypeError(ctx, "Argument must be an integer typed array");
-    uint8_t *ptr = qjs_get_bytes(&arg, &len, &err);
-    if (err)
-        return JS_ThrowTypeError(ctx, "Could not access ArrayBuffer data");
-
-    /* Check byteLength <= 65536 */
-    if (len > 65536) {
-        return JS_ThrowRangeError(ctx,
-            "The ArrayBufferView's byte length (%zu) exceeds the number of bytes "
-            "of entropy available via this API (65536)", len);
+/* 13.5: serialization and deserialization, in one step */
+static JSValue clone_key(JSContext *ctx, JSValueConst value) {
+    const CryptoKey *source = JS_GetOpaque(value, js_cryptokey_class_id);
+    CryptoKey *key = key_new(ctx, source->algorithm, source->type);
+    if (!key) return JS_EXCEPTION;
+    key->extractable = source->extractable;
+    key->usages = source->usages;
+    key->hash = source->hash;
+    key->curve = source->curve;
+    key->length = source->length;
+    if (bytes_copy(ctx, &key->exponent, source->exponent.data, source->exponent.size) < 0 ||
+        bytes_copy(ctx, &key->secret, source->secret.data, source->secret.size) < 0 ||
+        bytes_copy(ctx, &key->public, source->public.data, source->public.size) < 0) {
+        key_discard(ctx, key);
+        return JS_EXCEPTION;
     }
+    return key_to_js(ctx, key);
+}
 
-    /* Fill with random bytes via WASI */
-    if (len > 0 && __wasi_random_get(ptr, len) != 0)
-        return JS_ThrowInternalError(ctx, "random_get failed");
+static CryptoKey *to_key(JSContext *ctx, JSValueConst value) {
+    CryptoKey *key = JS_GetOpaque(value, js_cryptokey_class_id);
+    if (!key) type_error(ctx, "Argument is not a CryptoKey");
+    return key;
+}
 
-    return JS_DupValue(ctx, arg);
+static void define(JSContext *ctx, JSValue obj, const char *name, JSValue value) {
+    JS_DefinePropertyValueStr(ctx, obj, name, value, JS_PROP_C_W_E);
+}
+
+static JSValue usages_to_js(JSContext *ctx, uint32_t usages) {
+    JSValue array = JS_NewArray(ctx);
+    if (JS_IsException(array)) return array;
+    uint32_t count = 0;
+    for (size_t i = 0; i < countof(usage_names); i++) {
+        if (usages & (1u << i))
+            JS_DefinePropertyValueUint32(ctx, array, count++, JS_NewString(ctx, usage_names[i]),
+                                         JS_PROP_C_W_E);
+    }
+    return array;
+}
+
+static JSValue js_cryptokey_get_type(JSContext *ctx, JSValueConst this_val) {
+    CryptoKey *key = JS_GetOpaque2(ctx, this_val, js_cryptokey_class_id);
+    return key ? JS_NewString(ctx, type_names[key->type]) : JS_EXCEPTION;
+}
+
+static JSValue js_cryptokey_get_extractable(JSContext *ctx, JSValueConst this_val) {
+    CryptoKey *key = JS_GetOpaque2(ctx, this_val, js_cryptokey_class_id);
+    return key ? JS_NewBool(ctx, key->extractable) : JS_EXCEPTION;
+}
+
+/* The cached ECMAScript objects (9) are ordinary mutable objects. Changing them
+ * does not change the key, which only uses its internal fields. */
+static JSValue js_cryptokey_get_algorithm(JSContext *ctx, JSValueConst this_val) {
+    CryptoKey *key = JS_GetOpaque2(ctx, this_val, js_cryptokey_class_id);
+    if (!key) return JS_EXCEPTION;
+    if (JS_IsUndefined(key->algorithm_cached)) {
+        JSValue obj = JS_NewObject(ctx);
+        if (JS_IsException(obj)) return obj;
+        define(ctx, obj, "name", JS_NewString(ctx, algorithms[key->algorithm].name));
+        if (is_rsa(key->algorithm)) {
+            define(ctx, obj, "modulusLength", JS_NewUint32(ctx, key->length));
+            define(ctx, obj, "publicExponent",
+                   JS_NewUint8ArrayCopy(ctx, key->exponent.data, key->exponent.size));
+        }
+        if (key->hash) {
+            JSValue hash = JS_NewObject(ctx);
+            define(ctx, hash, "name", JS_NewString(ctx, algorithms[key->hash].name));
+            define(ctx, obj, "hash", hash);
+        }
+        if (is_aes(key->algorithm) || key->algorithm == ALG_HMAC)
+            define(ctx, obj, "length", JS_NewUint32(ctx, key->length));
+        if (key->curve)
+            define(ctx, obj, "namedCurve", JS_NewString(ctx, curves[key->curve].name));
+        key->algorithm_cached = obj;
+    }
+    return JS_DupValue(ctx, key->algorithm_cached);
+}
+
+static JSValue js_cryptokey_get_usages(JSContext *ctx, JSValueConst this_val) {
+    CryptoKey *key = JS_GetOpaque2(ctx, this_val, js_cryptokey_class_id);
+    if (!key) return JS_EXCEPTION;
+    if (JS_IsUndefined(key->usages_cached)) {
+        JSValue usages = usages_to_js(ctx, key->usages);
+        if (JS_IsException(usages)) return usages;
+        key->usages_cached = usages;
+    }
+    return JS_DupValue(ctx, key->usages_cached);
 }
 
 /* ================================================================
- * Crypto.randomUUID()
- * Returns a v4 UUID string: "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx"
+ * Algorithm normalization (18.4.4)
  * ================================================================ */
 
-static JSValue js_crypto_randomUUID(JSContext *ctx, JSValueConst this_val,
-                                     int argc, JSValueConst *argv) {
-    uint8_t bytes[16];
-    int rc = __wasi_random_get(bytes, 16);
-    if (rc != 0)
-        return JS_ThrowInternalError(ctx, "random_get failed");
+typedef struct {
+    int algorithm;
+    int hash;
+    int curve;
+    int has_length;
+    uint32_t length; /* key, counter or RSA modulus length in bits */
+    uint32_t salt_length, iterations;
+    int has_tag_length;
+    uint32_t tag_length;
+    Bytes iv; /* AES-CBC and AES-GCM iv, AES-CTR counter */
+    Bytes additional_data, label, salt, info, exponent;
+    JSValue public_key;
+} Params;
 
-    /* Set version 4 */
-    bytes[6] = (bytes[6] & 0x0F) | 0x40;
-    /* Set variant 1 */
-    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+static void params_free(JSContext *ctx, Params *params) {
+    bytes_free(ctx, &params->iv);
+    bytes_free(ctx, &params->additional_data);
+    bytes_free(ctx, &params->label);
+    bytes_free(ctx, &params->salt);
+    bytes_free(ctx, &params->info);
+    bytes_free(ctx, &params->exponent);
+    JS_FreeValue(ctx, params->public_key);
+    memset(params, 0, sizeof(*params));
+    params->public_key = JS_UNDEFINED;
+}
 
-    static const char hex[] = "0123456789abcdef";
-    char uuid[37];
-    int p = 0;
-    for (int i = 0; i < 16; i++) {
-        if (i == 4 || i == 6 || i == 8 || i == 10)
-            uuid[p++] = '-';
-        uuid[p++] = hex[bytes[i] >> 4];
-        uuid[p++] = hex[bytes[i] & 0x0F];
+/* Members whose conversion finishes only after every member has been read */
+typedef struct { JSValue value; Bytes *bytes; int is_hash; } Deferred;
+typedef struct { Deferred items[3]; int count; } DeferredList;
+
+/* Returns 1 if present, 0 if absent, -1 on exception. */
+static int get_member(JSContext *ctx, JSValueConst obj, const char *name, int required,
+                      JSValue *out) {
+    *out = JS_GetPropertyStr(ctx, obj, name);
+    if (JS_IsException(*out)) return -1;
+    if (!JS_IsUndefined(*out)) return 1;
+    if (!required) return 0;
+    JS_ThrowTypeError(ctx, "Algorithm requires '%s'", name);
+    return -1;
+}
+
+static int get_integer(JSContext *ctx, JSValueConst obj, const char *name, int required,
+                       uint32_t max, uint32_t *out) {
+    JSValue value;
+    int present = get_member(ctx, obj, name, required, &value);
+    if (present > 0 && to_integer(ctx, value, max, out) < 0) present = -1;
+    JS_FreeValue(ctx, value);
+    return present;
+}
+
+static int get_buffer(JSContext *ctx, JSValueConst obj, const char *name, int required,
+                      Bytes *out, DeferredList *deferred) {
+    JSValue value;
+    int present = get_member(ctx, obj, name, required, &value);
+    if (present > 0) {
+        if (require_buffer_source(ctx, value, "Algorithm parameter is not a BufferSource") == 0) {
+            deferred->items[deferred->count++] = (Deferred){ value, out, 0 };
+            return 1;
+        }
+        present = -1;
     }
-    uuid[36] = '\0';
+    JS_FreeValue(ctx, value);
+    return present;
+}
 
-    return JS_NewStringLen(ctx, uuid, 36);
+static int get_hash(JSContext *ctx, JSValueConst obj, DeferredList *deferred) {
+    JSValue value;
+    if (get_member(ctx, obj, "hash", 1, &value) < 0) return -1;
+    JSValue identifier = to_algorithm_identifier(ctx, value);
+    JS_FreeValue(ctx, value);
+    if (JS_IsException(identifier)) return -1;
+    deferred->items[deferred->count++] = (Deferred){ identifier, NULL, 1 };
+    return 0;
+}
+
+static int get_curve(JSContext *ctx, JSValueConst obj, int *out) {
+    JSValue value;
+    if (get_member(ctx, obj, "namedCurve", 1, &value) < 0) return -1;
+    size_t size;
+    const char *name = JS_ToCStringLen(ctx, &size, value);
+    JS_FreeValue(ctx, value);
+    if (!name) return -1;
+    *out = CURVE_UNKNOWN;
+    for (int i = CURVE_P256; i < CURVE_COUNT; i++)
+        if (string_equals(name, size, curves[i].name)) *out = i;
+    JS_FreeCString(ctx, name);
+    return 0;
+}
+
+/* Members are read in Web IDL order: least derived dictionary first, then by name. */
+static int get_members(JSContext *ctx, JSValueConst obj, int type, Params *out,
+                       DeferredList *deferred) {
+    JSValue value;
+    switch (type) {
+    case PARAMS_NONE:
+        return 0;
+    case PARAMS_HASH:
+        return get_hash(ctx, obj, deferred);
+    case PARAMS_RSA_GEN:
+        if (get_integer(ctx, obj, "modulusLength", 1, UINT32_MAX, &out->length) < 0 ||
+            get_member(ctx, obj, "publicExponent", 1, &value) < 0)
+            return -1;
+        if (JS_GetTypedArrayType(value) != JS_TYPED_ARRAY_UINT8 ||
+            !is_buffer_source(ctx, value)) {
+            JS_FreeValue(ctx, value);
+            return type_error(ctx, "publicExponent must be a Uint8Array");
+        }
+        deferred->items[deferred->count++] = (Deferred){ value, &out->exponent, 0 };
+        return get_hash(ctx, obj, deferred);
+    case PARAMS_RSA_PSS:
+        return get_integer(ctx, obj, "saltLength", 1, UINT32_MAX, &out->salt_length);
+    case PARAMS_RSA_OAEP:
+        return get_buffer(ctx, obj, "label", 0, &out->label, deferred);
+    case PARAMS_EC:
+        return get_curve(ctx, obj, &out->curve);
+    case PARAMS_ECDH:
+        if (get_member(ctx, obj, "public", 1, &out->public_key) < 0) return -1;
+        return to_key(ctx, out->public_key) ? 0 : -1;
+    case PARAMS_AES_LENGTH:
+        return get_integer(ctx, obj, "length", 1, UINT16_MAX, &out->length);
+    case PARAMS_AES_CTR:
+        if (get_buffer(ctx, obj, "counter", 1, &out->iv, deferred) < 0) return -1;
+        return get_integer(ctx, obj, "length", 1, UINT8_MAX, &out->length);
+    case PARAMS_AES_CBC:
+        return get_buffer(ctx, obj, "iv", 1, &out->iv, deferred);
+    case PARAMS_AES_GCM:
+        if (get_buffer(ctx, obj, "additionalData", 0, &out->additional_data, deferred) < 0 ||
+            get_buffer(ctx, obj, "iv", 1, &out->iv, deferred) < 0)
+            return -1;
+        out->has_tag_length = get_integer(ctx, obj, "tagLength", 0, UINT8_MAX, &out->tag_length);
+        return out->has_tag_length;
+    case PARAMS_HMAC:
+        if (get_hash(ctx, obj, deferred) < 0) return -1;
+        out->has_length = get_integer(ctx, obj, "length", 0, UINT32_MAX, &out->length);
+        return out->has_length;
+    case PARAMS_HKDF:
+        if (get_hash(ctx, obj, deferred) < 0 ||
+            get_buffer(ctx, obj, "info", 1, &out->info, deferred) < 0)
+            return -1;
+        return get_buffer(ctx, obj, "salt", 1, &out->salt, deferred);
+    case PARAMS_PBKDF2:
+        if (get_hash(ctx, obj, deferred) < 0 ||
+            get_integer(ctx, obj, "iterations", 1, UINT32_MAX, &out->iterations) < 0)
+            return -1;
+        return get_buffer(ctx, obj, "salt", 1, &out->salt, deferred);
+    }
+    return -1;
+}
+
+static const char *get_algorithm_name(JSContext *ctx, JSValueConst obj, size_t *size) {
+    JSValue value;
+    if (get_member(ctx, obj, "name", 1, &value) < 0) return NULL;
+    const char *name = JS_ToCStringLen(ctx, size, value);
+    JS_FreeValue(ctx, value);
+    return name;
+}
+
+/* `identifier` is an object or a string. On failure `out` needs no cleanup. */
+static int normalize_algorithm(JSContext *ctx, JSValueConst identifier, int op, Params *out) {
+    memset(out, 0, sizeof(*out));
+    out->public_key = JS_UNDEFINED;
+
+    JSValue obj;
+    if (JS_IsObject(identifier)) {
+        obj = JS_DupValue(ctx, identifier);
+    } else {
+        obj = JS_NewObjectProto(ctx, JS_NULL);
+        if (JS_IsException(obj)) return -1;
+        define(ctx, obj, "name", JS_DupValue(ctx, identifier));
+    }
+
+    int status = -1;
+    DeferredList deferred = { .count = 0 };
+    size_t size;
+    const char *name = get_algorithm_name(ctx, obj, &size);
+    if (!name) goto done;
+    int type = PARAMS_UNSUPPORTED;
+    for (int i = ALG_NONE + 1; i < ALG_COUNT; i++) {
+        if (string_equals_ignore_case(name, size, algorithms[i].name)) {
+            out->algorithm = i;
+            type = algorithms[i].params[op];
+        }
+    }
+    JS_FreeCString(ctx, name);
+    if (type == PARAMS_UNSUPPORTED) {
+        fail(ctx, "NotSupportedError", "Unrecognized or unsupported algorithm name");
+        goto done;
+    }
+
+    /* Converting to the desired type reads the inherited name again. */
+    name = get_algorithm_name(ctx, obj, &size);
+    if (!name) goto done;
+    JS_FreeCString(ctx, name);
+    if (get_members(ctx, obj, type, out, &deferred) < 0) goto done;
+
+    for (int i = 0; i < deferred.count; i++) {
+        Deferred *item = &deferred.items[i];
+        if (item->is_hash) {
+            Params hash;
+            if (normalize_algorithm(ctx, item->value, OP_DIGEST, &hash) < 0) goto done;
+            out->hash = hash.algorithm;
+            params_free(ctx, &hash);
+        } else if (copy_buffer_source(ctx, item->value, item->bytes) < 0) {
+            goto done;
+        }
+    }
+    status = 0;
+done:
+    for (int i = 0; i < deferred.count; i++) JS_FreeValue(ctx, deferred.items[i].value);
+    JS_FreeValue(ctx, obj);
+    if (status < 0) params_free(ctx, out);
+    return status;
 }
 
 /* ================================================================
- * SubtleCrypto.digest(algorithm, data)
+ * DER (only what SubjectPublicKeyInfo, PrivateKeyInfo and the key
+ * structures inside them need; strict, as the specification requires)
  * ================================================================ */
 
-static JSValue js_subtle_digest(JSContext *ctx, JSValueConst this_val,
-                                 int argc, JSValueConst *argv) {
-    if (argc < 2)
-        return new_rejected_promise(ctx, "digest requires 2 arguments");
+enum {
+    DER_INTEGER = 0x02, DER_BIT_STRING = 0x03, DER_OCTET_STRING = 0x04, DER_NULL = 0x05,
+    DER_OID = 0x06, DER_SEQUENCE = 0x30, DER_CONTEXT_0 = 0xa0, DER_CONTEXT_1 = 0xa1,
+};
 
-    JSValue free_val;
-    const char *alg_name = get_algorithm_name(ctx, argv[0], &free_val);
-    if (!alg_name) return new_rejected_promise(ctx, "Invalid algorithm");
+typedef struct { const uint8_t *data; size_t size; } Slice;
 
-    int h = resolve_hash_alg(alg_name);
-    JS_FreeCString(ctx, alg_name);
-    if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
+static Slice slice(const Bytes *bytes) { return (Slice){ bytes->data, bytes->size }; }
 
-    if (!h)
-        return new_rejected_promise(ctx, "Unrecognized algorithm name for digest");
+static int der_peek(const Slice *in, uint8_t tag) { return in->size > 0 && in->data[0] == tag; }
 
-    psa_algorithm_t psa_hash = hash_to_psa(h);
-
-    size_t data_len;
-    JSValue data_free;
-    uint8_t *data = get_buffer_data(ctx, argv[1], &data_len, &data_free);
-    if (!data) {
-        /* Clear thrown exception, return rejected promise */
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid data argument for digest");
+/* Read one element with the given tag. Returns 0 if malformed. */
+static int der_read(Slice *in, uint8_t tag, Slice *out) {
+    if (in->size < 2 || in->data[0] != tag) return 0;
+    size_t length = in->data[1], header = 2;
+    if (length & 0x80) {
+        size_t count = length & 0x7f;
+        if (count == 0 || count > 4 || in->size < 2 + count || in->data[2] == 0) return 0;
+        length = 0;
+        for (size_t i = 0; i < count; i++) length = length << 8 | in->data[2 + i];
+        if (length < 0x80) return 0;
+        header += count;
     }
+    if (length > in->size - header) return 0;
+    *out = (Slice){ in->data + header, length };
+    in->data += header + length;
+    in->size -= header + length;
+    return 1;
+}
 
-    size_t hash_len = PSA_HASH_LENGTH(psa_hash);
-    uint8_t *hash_buf = js_malloc(ctx, hash_len);
-    if (!hash_buf) {
-        if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-        return new_rejected_promise(ctx, "Out of memory");
+/* A non-negative INTEGER, without its sign byte. Zero is one zero byte. */
+static int der_read_integer(Slice *in, Slice *out) {
+    if (!der_read(in, DER_INTEGER, out) || out->size == 0 || (out->data[0] & 0x80)) return 0;
+    if (out->size > 1 && out->data[0] == 0) {
+        if (!(out->data[1] & 0x80)) return 0;
+        out->data++;
+        out->size--;
     }
+    return 1;
+}
 
-    size_t actual_len = 0;
-    psa_status_t status = psa_hash_compute(psa_hash, data, data_len,
-                                            hash_buf, hash_len, &actual_len);
-    if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
+static int der_read_version(Slice *in, uint8_t version) {
+    Slice value;
+    return der_read_integer(in, &value) && value.size == 1 && value.data[0] == version;
+}
 
-    if (status != PSA_SUCCESS) {
-        js_free(ctx, hash_buf);
-        return new_rejected_promise(ctx, "Digest computation failed");
+static int der_read_bit_string(Slice *in, Slice *out) {
+    if (!der_read(in, DER_BIT_STRING, out) || out->size == 0 || out->data[0] != 0) return 0;
+    out->data++;
+    out->size--;
+    return 1;
+}
+
+static int oid_equals(const Slice *value, const Oid *oid) {
+    return value->size == oid->size && memcmp(value->data, oid->bytes, oid->size) == 0;
+}
+
+/* AlgorithmIdentifier. `parameters` is empty if absent. */
+static int der_read_algorithm(Slice *in, const Oid *oid, Slice *parameters) {
+    Slice id;
+    if (!der_read(in, DER_SEQUENCE, parameters) || !der_read(parameters, DER_OID, &id)) return 0;
+    if (!oid_equals(&id, oid)) return 0;
+    Slice rest = *parameters, element;
+    if (rest.size > 0 && (!der_read(&rest, rest.data[0], &element) || rest.size > 0)) return 0;
+    return 1;
+}
+
+static int parse_spki(const Bytes *data, const Oid *oid, Slice *parameters, Slice *key) {
+    Slice in = slice(data), spki;
+    return der_read(&in, DER_SEQUENCE, &spki) && in.size == 0 &&
+        der_read_algorithm(&spki, oid, parameters) &&
+        der_read_bit_string(&spki, key) && spki.size == 0;
+}
+
+static int parse_pkcs8(const Bytes *data, const Oid *oid, Slice *parameters, Slice *key) {
+    Slice in = slice(data), info, attributes;
+    return der_read(&in, DER_SEQUENCE, &info) && in.size == 0 &&
+        der_read_version(&info, 0) &&
+        der_read_algorithm(&info, oid, parameters) &&
+        der_read(&info, DER_OCTET_STRING, key) &&
+        (!der_peek(&info, DER_CONTEXT_0) || der_read(&info, DER_CONTEXT_0, &attributes)) &&
+        info.size == 0;
+}
+
+/* Writes backwards from the end of a buffer sized by the caller. */
+typedef struct { uint8_t *start, *cursor, *end; } DerWriter;
+
+static int der_writer_init(JSContext *ctx, DerWriter *w, size_t capacity) {
+    w->start = js_mallocz(ctx, capacity);
+    w->cursor = w->end = w->start + capacity;
+    return w->start ? 0 : -1;
+}
+
+static void der_write(DerWriter *w, const uint8_t *data, size_t size) {
+    w->cursor -= size;
+    memcpy(w->cursor, data, size);
+}
+
+/* Add a header for everything written since the cursor was at `end`. */
+static void der_wrap(DerWriter *w, uint8_t tag, const uint8_t *end) {
+    size_t length = (size_t)(end - w->cursor);
+    if (length < 0x80) {
+        *--w->cursor = (uint8_t)length;
+    } else {
+        uint8_t count = 0;
+        for (; length > 0; length >>= 8, count++) *--w->cursor = (uint8_t)length;
+        *--w->cursor = 0x80 | count;
     }
+    *--w->cursor = tag;
+}
 
-    JSValue ab = JS_NewArrayBufferCopy(ctx, hash_buf, actual_len);
-    js_free(ctx, hash_buf);
-    JSValue result = JS_NewSettledPromise(ctx, false, ab);
-    JS_FreeValue(ctx, ab);
+static void der_write_element(DerWriter *w, uint8_t tag, const uint8_t *data, size_t size) {
+    const uint8_t *end = w->cursor;
+    der_write(w, data, size);
+    der_wrap(w, tag, end);
+}
+
+static void der_write_bit_string(DerWriter *w, const Bytes *data) {
+    const uint8_t *end = w->cursor;
+    der_write(w, data->data, data->size);
+    *--w->cursor = 0;
+    der_wrap(w, DER_BIT_STRING, end);
+}
+
+static int der_finish(JSContext *ctx, DerWriter *w, Bytes *out) {
+    int status = bytes_copy(ctx, out, w->cursor, (size_t)(w->end - w->cursor));
+    mbedtls_platform_zeroize(w->start, (size_t)(w->end - w->start));
+    js_free(ctx, w->start);
+    return status;
+}
+
+/* ================================================================
+ * JSON Web Key (15)
+ * ================================================================ */
+
+/* The string members, in lexicographical order */
+enum {
+    JWK_ALG, JWK_CRV, JWK_D, JWK_DP, JWK_DQ, JWK_E, JWK_K, JWK_KTY, JWK_N,
+    JWK_P, JWK_Q, JWK_QI, JWK_USE, JWK_X, JWK_Y, JWK_STRING_COUNT,
+};
+static const char *const jwk_names[JWK_STRING_COUNT] = {
+    "alg", "crv", "d", "dp", "dq", "e", "k", "kty", "n", "p", "q", "qi", "use", "x", "y",
+};
+
+typedef struct {
+    struct { const char *string; size_t size; } members[JWK_STRING_COUNT]; /* NULL if absent */
+    int has_ext, ext;
+    int has_oth;
+    int has_key_ops, key_ops_count;
+    const char **key_ops;
+} Jwk;
+
+static void jwk_free(JSContext *ctx, Jwk *jwk) {
+    for (int i = 0; i < JWK_STRING_COUNT; i++)
+        if (jwk->members[i].string) JS_FreeCString(ctx, jwk->members[i].string);
+    for (int i = 0; i < jwk->key_ops_count; i++) JS_FreeCString(ctx, jwk->key_ops[i]);
+    js_free(ctx, jwk->key_ops);
+    memset(jwk, 0, sizeof(*jwk));
+}
+
+static int jwk_add_key_op(JSContext *ctx, JSValueConst item, void *opaque) {
+    Jwk *jwk = opaque;
+    const char **grown = js_realloc(ctx, jwk->key_ops,
+                                    (size_t)(jwk->key_ops_count + 1) * sizeof(*grown));
+    if (!grown) return -1;
+    jwk->key_ops = grown;
+    const char *string = JS_ToCString(ctx, item);
+    if (!string) return -1;
+    jwk->key_ops[jwk->key_ops_count++] = string;
+    return 0;
+}
+
+/* RsaOtherPrimesInfo. Multi-prime keys are rejected later, so only convert. */
+static int jwk_check_other_prime(JSContext *ctx, JSValueConst item, void *opaque) {
+    static const char *const names[] = { "d", "r", "t" };
+    (void)opaque;
+    if (JS_IsUndefined(item) || JS_IsNull(item)) return 0;
+    if (!JS_IsObject(item)) return type_error(ctx, "Invalid JsonWebKey 'oth' member");
+    for (size_t i = 0; i < countof(names); i++) {
+        JSValue value = JS_GetPropertyStr(ctx, item, names[i]);
+        if (JS_IsException(value)) return -1;
+        const char *string = JS_IsUndefined(value) ? NULL : JS_ToCString(ctx, value);
+        int failed = !string && !JS_IsUndefined(value);
+        if (string) JS_FreeCString(ctx, string);
+        JS_FreeValue(ctx, value);
+        if (failed) return -1;
+    }
+    return 0;
+}
+
+/* Convert to a JsonWebKey dictionary. On failure `out` needs no cleanup. */
+static int to_jwk(JSContext *ctx, JSValueConst obj, int native, Jwk *out) {
+    memset(out, 0, sizeof(*out));
+    if (JS_IsUndefined(obj) || JS_IsNull(obj)) return 0;
+    if (!JS_IsObject(obj)) return type_error(ctx, "Key data is not a JsonWebKey");
+
+    static const char *const order[] = {
+        "alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth",
+        "p", "q", "qi", "use", "x", "y",
+    };
+    int member = 0;
+    for (size_t i = 0; i < countof(order); i++) {
+        JSValue value = JS_GetPropertyStr(ctx, obj, order[i]);
+        int is_string = member < JWK_STRING_COUNT && strcmp(order[i], jwk_names[member]) == 0;
+        int status = JS_IsException(value) ? -1 : 0;
+        if (status == 0 && !JS_IsUndefined(value)) {
+            if (is_string) {
+                out->members[member].string =
+                    JS_ToCStringLen(ctx, &out->members[member].size, value);
+                if (!out->members[member].string) status = -1;
+            } else if (strcmp(order[i], "ext") == 0) {
+                out->has_ext = 1;
+                out->ext = JS_ToBool(ctx, value);
+            } else if (strcmp(order[i], "key_ops") == 0) {
+                out->has_key_ops = 1;
+                status = convert_sequence(ctx, value, native, jwk_add_key_op, out);
+            } else {
+                out->has_oth = 1;
+                status = convert_sequence(ctx, value, native, jwk_check_other_prime, NULL);
+            }
+        }
+        JS_FreeValue(ctx, value);
+        if (status < 0) {
+            jwk_free(ctx, out);
+            return -1;
+        }
+        member += is_string;
+    }
+    return 0;
+}
+
+/* Parse a JWK (9). The guest must not be able to observe or alter the result. */
+static int parse_jwk(JSContext *ctx, const Bytes *json, Jwk *out) {
+    JSValue obj = JS_ParseJSON(ctx, (const char *)json->data, json->size, "<jwk>");
+    if (JS_IsException(obj)) {
+        JSValue error = JS_GetException(ctx);
+        if (JS_IsUncatchableError(error)) {
+            JS_Throw(ctx, error);
+            return -1;
+        }
+        JS_FreeValue(ctx, error);
+        return fail(ctx, "DataError", "The unwrapped key is not valid JSON");
+    }
+    int status = -1;
+    if (!JS_IsObject(obj) || JS_SetPrototype(ctx, obj, JS_NULL) >= 0)
+        status = to_jwk(ctx, obj, 1, out);
+    JS_FreeValue(ctx, obj);
+    if (status == 0 && !out->members[JWK_KTY].string) {
+        jwk_free(ctx, out);
+        return fail(ctx, "DataError", "The unwrapped key has no 'kty' member");
+    }
+    return status;
+}
+
+static int jwk_has(const Jwk *jwk, int member) { return jwk->members[member].string != NULL; }
+
+static int jwk_is(const Jwk *jwk, int member, const char *expected) {
+    return jwk_has(jwk, member) &&
+        string_equals(jwk->members[member].string, jwk->members[member].size, expected);
+}
+
+static int jwk_has_key_op(const Jwk *jwk, const char *name) {
+    for (int i = 0; i < jwk->key_ops_count; i++)
+        if (strcmp(jwk->key_ops[i], name) == 0) return 1;
+    return 0;
+}
+
+/* The use, key_ops and ext checks shared by every import operation */
+static int jwk_check_usages(JSContext *ctx, const Jwk *jwk, uint32_t usages, int extractable,
+                            const char *use) {
+    if (usages && jwk_has(jwk, JWK_USE) && !jwk_is(jwk, JWK_USE, use))
+        return fail(ctx, "DataError", "The JWK 'use' member does not match the key usages");
+    if (jwk->has_key_ops) {
+        /* RFC 7517, 4.3: no duplicates, and consistent with "use" */
+        for (int i = 0; i < jwk->key_ops_count; i++)
+            for (int j = 0; j < i; j++)
+                if (strcmp(jwk->key_ops[i], jwk->key_ops[j]) == 0)
+                    return fail(ctx, "DataError", "The JWK 'key_ops' member has duplicates");
+        int signs = jwk_has_key_op(jwk, "sign") || jwk_has_key_op(jwk, "verify");
+        int encrypts = 0;
+        for (size_t i = 0; i < countof(usage_names); i++) {
+            int has = jwk_has_key_op(jwk, usage_names[i]);
+            if (has && !((1u << i) & (USAGE_SIGN | USAGE_VERIFY))) encrypts = 1;
+            if ((usages & (1u << i)) && !has)
+                return fail(ctx, "DataError", "The JWK 'key_ops' member lacks a requested usage");
+        }
+        if ((signs && jwk_is(jwk, JWK_USE, "enc")) || (encrypts && jwk_is(jwk, JWK_USE, "sig")))
+            return fail(ctx, "DataError", "The JWK 'use' and 'key_ops' members conflict");
+    }
+    if (jwk->has_ext && !jwk->ext && extractable)
+        return fail(ctx, "DataError", "The JWK is not extractable");
+    return 0;
+}
+
+static int base64url_value(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    return c == '-' ? 62 : c == '_' ? 63 : -1;
+}
+
+/* Decode a required base64url member. */
+static int jwk_decode(JSContext *ctx, const Jwk *jwk, int member, Bytes *out) {
+    const char *string = jwk->members[member].string;
+    size_t size = jwk->members[member].size;
+    if (!string || size % 4 == 1) goto invalid;
+    if (bytes_alloc(ctx, out, size * 3 / 4) < 0) return -1;
+    uint32_t bits = 0;
+    for (size_t i = 0, o = 0; i < size; i++) {
+        int value = base64url_value(string[i]);
+        if (value < 0) goto invalid;
+        bits = bits << 6 | (uint32_t)value;
+        if (i % 4 != 0) out->data[o++] = (uint8_t)(bits >> (6 - 2 * (i % 4)));
+    }
+    return 0;
+invalid:
+    bytes_free(ctx, out);
+    return fail(ctx, "DataError", "A required JWK member is missing or is not base64url");
+}
+
+/* Decode a member that must have a fixed size. */
+static int jwk_decode_fixed(JSContext *ctx, const Jwk *jwk, int member, size_t size, Bytes *out) {
+    if (jwk_decode(ctx, jwk, member, out) < 0) return -1;
+    if (out->size == size) return 0;
+    bytes_free(ctx, out);
+    return fail(ctx, "DataError", "A JWK member has the wrong length");
+}
+
+/* A JsonWebKey to export. Members hold base64url or constant ASCII strings. */
+typedef struct {
+    const char *members[JWK_STRING_COUNT];
+    char *owned[JWK_STRING_COUNT];
+    uint32_t key_ops;
+    int ext;
+} JwkOutput;
+
+static void jwk_output_free(JSContext *ctx, JwkOutput *jwk) {
+    for (int i = 0; i < JWK_STRING_COUNT; i++) {
+        if (!jwk->owned[i]) continue;
+        mbedtls_platform_zeroize(jwk->owned[i], strlen(jwk->owned[i]));
+        js_free(ctx, jwk->owned[i]);
+    }
+    memset(jwk, 0, sizeof(*jwk));
+}
+
+static int jwk_encode(JSContext *ctx, JwkOutput *jwk, int member, Slice data) {
+    static const char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    char *string = js_mallocz(ctx, (data.size * 4 + 2) / 3 + 1), *cursor = string;
+    if (!string) return -1;
+    uint32_t bits = 0;
+    int count = 0;
+    for (size_t i = 0; i < data.size; i++) {
+        bits = bits << 8 | data.data[i];
+        for (count += 8; count >= 6; count -= 6) *cursor++ = alphabet[bits >> (count - 6) & 63];
+    }
+    if (count > 0) *cursor++ = alphabet[bits << (6 - count) & 63];
+    jwk->members[member] = jwk->owned[member] = string;
+    return 0;
+}
+
+static JSValue jwk_output_to_js(JSContext *ctx, const JwkOutput *jwk) {
+    JSValue obj = JS_NewObject(ctx);
+    if (JS_IsException(obj)) return obj;
+    for (int i = 0; i < JWK_STRING_COUNT; i++) {
+        if (i == JWK_K) define(ctx, obj, "ext", JS_NewBool(ctx, jwk->ext));
+        if (i == JWK_KTY) define(ctx, obj, "key_ops", usages_to_js(ctx, jwk->key_ops));
+        if (jwk->members[i]) define(ctx, obj, jwk_names[i], JS_NewString(ctx, jwk->members[i]));
+    }
+    return obj;
+}
+
+static size_t append(char *out, size_t at, const char *string) {
+    size_t size = strlen(string);
+    if (out) memcpy(out + at, string, size);
+    return at + size;
+}
+
+/* Written natively because JSON.stringify would call a guest's toJSON. No
+ * member needs escaping. Pass NULL to measure. */
+static size_t jwk_output_write_json(const JwkOutput *jwk, char *out) {
+    size_t at = append(out, 0, "{");
+    for (int i = 0; i < JWK_STRING_COUNT; i++) {
+        if (!jwk->members[i]) continue;
+        at = append(out, at, "\"");
+        at = append(out, at, jwk_names[i]);
+        at = append(out, at, "\":\"");
+        at = append(out, at, jwk->members[i]);
+        at = append(out, at, "\",");
+    }
+    at = append(out, at, "\"key_ops\":[");
+    const char *separator = "\"";
+    for (size_t i = 0; i < countof(usage_names); i++) {
+        if (!(jwk->key_ops & (1u << i))) continue;
+        at = append(out, at, separator);
+        at = append(out, at, usage_names[i]);
+        at = append(out, at, "\"");
+        separator = ",\"";
+    }
+    return append(out, at, jwk->ext ? "],\"ext\":true}" : "],\"ext\":false}");
+}
+
+/* ================================================================
+ * PSA helpers. Key material lives in CryptoKey, so PSA keys only
+ * exist for the duration of an operation.
+ * ================================================================ */
+
+static psa_status_t psa_load(psa_key_type_t type, size_t bits, psa_algorithm_t alg,
+                             psa_key_usage_t usage, const uint8_t *data, size_t size,
+                             psa_key_id_t *id) {
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attributes, type);
+    psa_set_key_bits(&attributes, bits);
+    psa_set_key_algorithm(&attributes, alg);
+    psa_set_key_usage_flags(&attributes, usage);
+    return psa_import_key(&attributes, data, size, id);
+}
+
+static int operation_error(JSContext *ctx) {
+    return fail(ctx, "OperationError", "The operation failed");
+}
+
+static int digest(JSContext *ctx, int hash, const Bytes *data, uint8_t out[HASH_MAX_SIZE]) {
+    size_t size;
+    if (psa_hash_compute(HASH(hash).psa, data->data, data->size, out, HASH_MAX_SIZE, &size) !=
+        PSA_SUCCESS)
+        return operation_error(ctx);
+    return 0;
+}
+
+/* ================================================================
+ * RSA (20, 21, 22)
+ * ================================================================ */
+
+/* Big-endian integers; empty if absent */
+typedef struct { Slice n, e, d, p, q, dp, dq, qi; } RsaIntegers;
+
+static int parse_rsa_public(Slice in, RsaIntegers *out) {
+    Slice key;
+    memset(out, 0, sizeof(*out));
+    return der_read(&in, DER_SEQUENCE, &key) && in.size == 0 &&
+        der_read_integer(&key, &out->n) && der_read_integer(&key, &out->e) && key.size == 0;
+}
+
+static int parse_rsa_private(Slice in, RsaIntegers *out) {
+    Slice key;
+    memset(out, 0, sizeof(*out));
+    return der_read(&in, DER_SEQUENCE, &key) && in.size == 0 && der_read_version(&key, 0) &&
+        der_read_integer(&key, &out->n) && der_read_integer(&key, &out->e) &&
+        der_read_integer(&key, &out->d) && der_read_integer(&key, &out->p) &&
+        der_read_integer(&key, &out->q) && der_read_integer(&key, &out->dp) &&
+        der_read_integer(&key, &out->dq) && der_read_integer(&key, &out->qi) && key.size == 0;
+}
+
+/* Store the DER form of a validated RSA context in `key`. */
+static int rsa_store(JSContext *ctx, CryptoKey *key, const mbedtls_rsa_context *rsa) {
+    size_t size = mbedtls_rsa_get_len(rsa);
+    size_t capacity = (key->type == KEY_PRIVATE ? 5 : 2) * size + 128;
+    DerWriter w;
+    if (der_writer_init(ctx, &w, capacity) < 0) return -1;
+    int written = key->type == KEY_PRIVATE ? mbedtls_rsa_write_key(rsa, w.start, &w.cursor)
+                                           : mbedtls_rsa_write_pubkey(rsa, w.start, &w.cursor);
+    if (written < 0) w.cursor = w.end;
+    if (der_finish(ctx, &w, key->type == KEY_PRIVATE ? &key->secret : &key->public) < 0) return -1;
+    if (written < 0) return operation_error(ctx);
+    key->length = (uint32_t)mbedtls_rsa_get_bitlen(rsa);
+    return 0;
+}
+
+static int mpi_equals(const mbedtls_mpi *value, Slice expected) {
+    mbedtls_mpi other;
+    mbedtls_mpi_init(&other);
+    int equal = mbedtls_mpi_read_binary(&other, expected.data, expected.size) == 0 &&
+        mbedtls_mpi_cmp_mpi(value, &other) == 0;
+    mbedtls_mpi_free(&other);
+    return equal;
+}
+
+static int rsa_crt_matches(const mbedtls_rsa_context *rsa, const RsaIntegers *in) {
+    if (in->dp.size == 0) return 1;
+    mbedtls_mpi dp, dq, qi;
+    mbedtls_mpi_init(&dp);
+    mbedtls_mpi_init(&dq);
+    mbedtls_mpi_init(&qi);
+    int equal = mbedtls_rsa_export_crt(rsa, &dp, &dq, &qi) == 0 && mpi_equals(&dp, in->dp) &&
+        mpi_equals(&dq, in->dq) && mpi_equals(&qi, in->qi);
+    mbedtls_mpi_free(&dp);
+    mbedtls_mpi_free(&dq);
+    mbedtls_mpi_free(&qi);
+    return equal;
+}
+
+static const uint8_t *data_or_null(Slice s) { return s.size ? s.data : NULL; }
+
+static CryptoKey *rsa_import_integers(JSContext *ctx, const Params *params, const RsaIntegers *in) {
+    CryptoKey *key = key_new(ctx, params->algorithm, in->d.size ? KEY_PRIVATE : KEY_PUBLIC);
+    if (!key) return NULL;
+    key->hash = params->hash;
+
+    mbedtls_rsa_context rsa;
+    mbedtls_rsa_init(&rsa);
+    int valid = mbedtls_rsa_import_raw(&rsa, in->n.data, in->n.size,
+                                       data_or_null(in->p), in->p.size,
+                                       data_or_null(in->q), in->q.size,
+                                       data_or_null(in->d), in->d.size,
+                                       in->e.data, in->e.size) == 0 &&
+        mbedtls_rsa_complete(&rsa) == 0;
+    if (valid) {
+        valid = key->type == KEY_PRIVATE
+            ? mbedtls_rsa_check_privkey(&rsa) == 0 && rsa_crt_matches(&rsa, in)
+            : mbedtls_rsa_check_pubkey(&rsa) == 0;
+    }
+    int status = valid ? rsa_store(ctx, key, &rsa) : fail(ctx, "DataError", "Invalid RSA key");
+    mbedtls_rsa_free(&rsa);
+    if (status == 0) status = bytes_copy(ctx, &key->exponent, in->e.data, in->e.size);
+    return status < 0 ? key_discard(ctx, key) : key;
+}
+
+static const char *rsa_jwk_alg(int algorithm, int hash) {
+    switch (algorithm) {
+    case ALG_RSASSA: return HASH(hash).rsassa_jwk;
+    case ALG_RSA_PSS: return HASH(hash).pss_jwk;
+    default: return HASH(hash).oaep_jwk;
+    }
+}
+
+static CryptoKey *rsa_import_jwk(JSContext *ctx, const Params *params, const Jwk *jwk) {
+    if (jwk_has(jwk, JWK_ALG) &&
+        !jwk_is(jwk, JWK_ALG, rsa_jwk_alg(params->algorithm, params->hash))) {
+        fail(ctx, "DataError", "The JWK 'alg' member does not match the algorithm");
+        return NULL;
+    }
+    static const int members[] = {
+        JWK_N, JWK_E, JWK_D, JWK_P, JWK_Q, JWK_DP, JWK_DQ, JWK_QI,
+    };
+    /* RFC 7518, 6.3.2: the optional members come all together or not at all. */
+    int is_private = jwk_has(jwk, JWK_D);
+    int count = !is_private ? 2 : 3;
+    if (is_private) {
+        for (int i = 3; i < 8; i++)
+            if (jwk_has(jwk, members[i])) count = 8;
+        if (jwk->has_oth) {
+            fail(ctx, "DataError", "RSA keys with more than two primes are not supported");
+            return NULL;
+        }
+    }
+    CryptoKey *key = NULL;
+    Bytes decoded[8] = { 0 };
+    RsaIntegers in;
+    memset(&in, 0, sizeof(in));
+    Slice *slots[8] = { &in.n, &in.e, &in.d, &in.p, &in.q, &in.dp, &in.dq, &in.qi };
+    for (int i = 0; i < count; i++) {
+        if (jwk_decode(ctx, jwk, members[i], &decoded[i]) < 0) goto done;
+        /* Base64urlUInt is minimal. */
+        if (decoded[i].size == 0 || decoded[i].data[0] == 0) {
+            fail(ctx, "DataError", "Invalid integer in JWK");
+            goto done;
+        }
+        *slots[i] = slice(&decoded[i]);
+    }
+    key = rsa_import_integers(ctx, params, &in);
+done:
+    for (int i = 0; i < 8; i++) bytes_free(ctx, &decoded[i]);
+    return key;
+}
+
+static int rsa_generate(JSContext *ctx, const Params *params, CryptoKey *private_key,
+                        CryptoKey *public_key) {
+    int exponent = 0;
+    for (size_t i = 0; i < params->exponent.size; i++) exponent = exponent << 8 | params->exponent.data[i];
+    mbedtls_rsa_context rsa;
+    mbedtls_rsa_init(&rsa);
+    int status = mbedtls_rsa_gen_key(&rsa, mbedtls_rng, NULL, params->length, exponent) == 0
+        ? 0 : operation_error(ctx);
+    if (status == 0) status = rsa_store(ctx, private_key, &rsa);
+    if (status == 0) status = rsa_store(ctx, public_key, &rsa);
+    mbedtls_rsa_free(&rsa);
+    if (status == 0) status = bytes_copy(ctx, &private_key->exponent, params->exponent.data, params->exponent.size);
+    if (status == 0) status = bytes_copy(ctx, &public_key->exponent, params->exponent.data, params->exponent.size);
+    private_key->hash = public_key->hash = params->hash;
+    return status;
+}
+
+/* 20.5, plus the limits of mbedTLS: an even modulus length of at least 1024
+ * bits and an exponent below 2^31 */
+static int rsa_check_generation(JSContext *ctx, const Params *params) {
+    size_t start = 0, size = params->exponent.size;
+    const uint8_t *e = params->exponent.data;
+    while (start < size && e[start] == 0) start++;
+    int valid = size > start && size - start <= 4 && (size - start < 4 || e[start] < 0x80) &&
+        (e[size - 1] & 1) && !(size - start == 1 && e[start] < 3) &&
+        params->length >= MBEDTLS_RSA_GEN_KEY_MIN_BITS && params->length % 2 == 0 &&
+        params->length <= MBEDTLS_MPI_MAX_BITS;
+    return valid ? 0 : fail(ctx, "OperationError", "Unsupported RSA key generation parameters");
+}
+
+static int rsa_load(JSContext *ctx, const CryptoKey *key, mbedtls_rsa_context *rsa, int padding) {
+    mbedtls_rsa_init(rsa);
+    int status = key->type == KEY_PRIVATE
+        ? mbedtls_rsa_parse_key(rsa, key->secret.data, key->secret.size)
+        : mbedtls_rsa_parse_pubkey(rsa, key->public.data, key->public.size);
+    if (status == 0) status = mbedtls_rsa_set_padding(rsa, padding, HASH(key->hash).md);
+    if (status == 0) return 0;
+    mbedtls_rsa_free(rsa);
+    return operation_error(ctx);
+}
+
+static int rsa_sign(JSContext *ctx, const Params *params, const CryptoKey *key, const Bytes *data,
+                    Bytes *out) {
+    uint8_t hash[HASH_MAX_SIZE];
+    mbedtls_rsa_context rsa;
+    int pss = key->algorithm == ALG_RSA_PSS;
+    if (digest(ctx, key->hash, data, hash) < 0 ||
+        rsa_load(ctx, key, &rsa, pss ? MBEDTLS_RSA_PKCS_V21 : MBEDTLS_RSA_PKCS_V15) < 0)
+        return -1;
+    size_t size = mbedtls_rsa_get_len(&rsa);
+    int status = bytes_alloc(ctx, out, size);
+    if (status == 0) {
+        int result = -1;
+        if (!pss) {
+            result = mbedtls_rsa_rsassa_pkcs1_v15_sign(&rsa, mbedtls_rng, NULL, HASH(key->hash).md,
+                                                       HASH(key->hash).size, hash, out->data);
+        } else if (params->salt_length <= size) {
+            result = mbedtls_rsa_rsassa_pss_sign_ext(&rsa, mbedtls_rng, NULL, HASH(key->hash).md,
+                                                     HASH(key->hash).size, hash,
+                                                     (int)params->salt_length, out->data);
+        }
+        if (result != 0) status = operation_error(ctx);
+    }
+    mbedtls_rsa_free(&rsa);
+    return status;
+}
+
+/* Returns 1 if valid, 0 if not, -1 on exception. */
+static int rsa_verify(JSContext *ctx, const Params *params, const CryptoKey *key,
+                      const Bytes *signature, const Bytes *data) {
+    uint8_t hash[HASH_MAX_SIZE];
+    mbedtls_rsa_context rsa;
+    int pss = key->algorithm == ALG_RSA_PSS;
+    if (digest(ctx, key->hash, data, hash) < 0 ||
+        rsa_load(ctx, key, &rsa, pss ? MBEDTLS_RSA_PKCS_V21 : MBEDTLS_RSA_PKCS_V15) < 0)
+        return -1;
+    int valid = 0;
+    size_t size = mbedtls_rsa_get_len(&rsa);
+    if (signature->size == size) {
+        mbedtls_md_type_t md = HASH(key->hash).md;
+        if (!pss) {
+            valid = mbedtls_rsa_rsassa_pkcs1_v15_verify(&rsa, md, HASH(key->hash).size, hash,
+                                                        signature->data) == 0;
+        } else if (params->salt_length <= size) {
+            valid = mbedtls_rsa_rsassa_pss_verify_ext(&rsa, md, HASH(key->hash).size, hash, md,
+                                                      (int)params->salt_length,
+                                                      signature->data) == 0;
+        }
+    }
+    mbedtls_rsa_free(&rsa);
+    return valid;
+}
+
+static int rsa_oaep(JSContext *ctx, const Params *params, const CryptoKey *key, int encrypt,
+                    const Bytes *data, Bytes *out) {
+    static const uint8_t empty[1];
+    const uint8_t *label = params->label.data ? params->label.data : empty;
+    mbedtls_rsa_context rsa;
+    if (rsa_load(ctx, key, &rsa, MBEDTLS_RSA_PKCS_V21) < 0) return -1;
+    size_t size = mbedtls_rsa_get_len(&rsa);
+    int status = bytes_alloc(ctx, out, size);
+    if (status == 0) {
+        int result = -1;
+        if (encrypt) {
+            result = mbedtls_rsa_rsaes_oaep_encrypt(&rsa, mbedtls_rng, NULL, label,
+                                                    params->label.size, data->size, data->data,
+                                                    out->data);
+        } else if (data->size == size) {
+            size_t written = 0;
+            result = mbedtls_rsa_rsaes_oaep_decrypt(&rsa, mbedtls_rng, NULL, label,
+                                                    params->label.size, &written, data->data,
+                                                    out->data, size);
+            if (result == 0) bytes_truncate(out, written);
+        }
+        if (result != 0) status = operation_error(ctx);
+    }
+    mbedtls_rsa_free(&rsa);
+    return status;
+}
+
+/* ================================================================
+ * Elliptic curves (23, 24, 26)
+ * ================================================================ */
+
+static psa_key_type_t ec_family(const CryptoKey *key) {
+    return key->algorithm == ALG_X25519 ? PSA_ECC_FAMILY_MONTGOMERY : PSA_ECC_FAMILY_SECP_R1;
+}
+
+static size_t ec_bits(const CryptoKey *key) {
+    return key->algorithm == ALG_X25519 ? 255 : curves[key->curve].bits;
+}
+
+static psa_status_t ec_load(const CryptoKey *key, psa_algorithm_t alg, psa_key_usage_t usage,
+                            psa_key_id_t *id) {
+    int is_public = key->type == KEY_PUBLIC;
+    const Bytes *data = is_public ? &key->public : &key->secret;
+    return psa_load(is_public ? PSA_KEY_TYPE_ECC_PUBLIC_KEY(ec_family(key))
+                              : PSA_KEY_TYPE_ECC_KEY_PAIR(ec_family(key)),
+                    ec_bits(key), alg, usage, data->data, data->size, id);
+}
+
+/* Validate a private key and derive its public key. */
+static int ec_complete_private(JSContext *ctx, CryptoKey *key) {
+    psa_key_id_t id;
+    uint8_t public[1 + 2 * EC_SCALAR_MAX];
+    size_t size = 0;
+    if (ec_load(key, PSA_ALG_NONE, 0, &id) != PSA_SUCCESS)
+        return fail(ctx, "DataError", "Invalid private key");
+    psa_status_t status = psa_export_public_key(id, public, sizeof(public), &size);
+    psa_destroy_key(id);
+    if (status != PSA_SUCCESS) return fail(ctx, "DataError", "Invalid private key");
+    bytes_free(ctx, &key->public);
+    return bytes_copy(ctx, &key->public, public, size);
+}
+
+/* Decode a SEC 1 point, compressed or not, and store it uncompressed. */
+static int ec_store_point(JSContext *ctx, CryptoKey *key, Slice point) {
+    uint8_t out[1 + 2 * EC_SCALAR_MAX];
+    size_t size = 0;
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point q;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&q);
+    int valid = mbedtls_ecp_group_load(&group, curves[key->curve].group) == 0 &&
+        mbedtls_ecp_point_read_binary(&group, &q, point.data, point.size) == 0 &&
+        !mbedtls_ecp_is_zero(&q) &&
+        mbedtls_ecp_check_pubkey(&group, &q) == 0 &&
+        mbedtls_ecp_point_write_binary(&group, &q, MBEDTLS_ECP_PF_UNCOMPRESSED, &size, out,
+                                       sizeof(out)) == 0;
+    mbedtls_ecp_point_free(&q);
+    mbedtls_ecp_group_free(&group);
+    if (!valid) return fail(ctx, "DataError", "Invalid elliptic curve point");
+    return bytes_copy(ctx, &key->public, out, size);
+}
+
+/* ECPrivateKey, RFC 5915 */
+static int ec_parse_private(JSContext *ctx, CryptoKey *key, Slice in) {
+    Slice structure, scalar, parameters, id, public;
+    const Oid *oid = &curves[key->curve].oid;
+    int has_public = 0;
+    if (!der_read(&in, DER_SEQUENCE, &structure) || in.size > 0 ||
+        !der_read_version(&structure, 1) || !der_read(&structure, DER_OCTET_STRING, &scalar) ||
+        scalar.size != curves[key->curve].size)
+        return fail(ctx, "DataError", "Invalid ECPrivateKey");
+    if (der_peek(&structure, DER_CONTEXT_0) &&
+        (!der_read(&structure, DER_CONTEXT_0, &parameters) ||
+         !der_read(&parameters, DER_OID, &id) || parameters.size > 0 || !oid_equals(&id, oid)))
+        return fail(ctx, "DataError", "Invalid ECPrivateKey parameters");
+    if (der_peek(&structure, DER_CONTEXT_1)) {
+        Slice wrapper;
+        has_public = 1;
+        if (!der_read(&structure, DER_CONTEXT_1, &wrapper) ||
+            !der_read_bit_string(&wrapper, &public) || wrapper.size > 0)
+            return fail(ctx, "DataError", "Invalid ECPrivateKey public key");
+    }
+    if (structure.size > 0) return fail(ctx, "DataError", "Invalid ECPrivateKey");
+    if (bytes_copy(ctx, &key->secret, scalar.data, scalar.size) < 0) return -1;
+    if (!has_public) return ec_complete_private(ctx, key);
+
+    if (ec_store_point(ctx, key, public) < 0) return -1;
+    Bytes given = key->public;
+    key->public = (Bytes){ 0 };
+    int status = ec_complete_private(ctx, key);
+    if (status == 0 && (given.size != key->public.size ||
+                        memcmp(given.data, key->public.data, given.size) != 0))
+        status = fail(ctx, "DataError", "The public key does not match the private key");
+    bytes_free(ctx, &given);
+    return status;
+}
+
+/* CurvePrivateKey, RFC 8410 */
+static int x25519_parse_private(JSContext *ctx, CryptoKey *key, Slice in) {
+    Slice scalar;
+    if (!der_read(&in, DER_OCTET_STRING, &scalar) || in.size > 0 || scalar.size != X25519_SIZE)
+        return fail(ctx, "DataError", "Invalid CurvePrivateKey");
+    if (bytes_copy(ctx, &key->secret, scalar.data, scalar.size) < 0) return -1;
+    return ec_complete_private(ctx, key);
+}
+
+static int ec_import_jwk(JSContext *ctx, CryptoKey *key, const Jwk *jwk) {
+    int is_x25519 = key->algorithm == ALG_X25519;
+    size_t size = is_x25519 ? X25519_SIZE : curves[key->curve].size;
+    Bytes x = { 0 }, y = { 0 }, given = { 0 };
+    int status = -1;
+    if (jwk_decode_fixed(ctx, jwk, JWK_X, size, &x) < 0) goto done;
+    if (is_x25519) {
+        given = x;
+        x = (Bytes){ 0 };
+    } else {
+        if (jwk_decode_fixed(ctx, jwk, JWK_Y, size, &y) < 0 ||
+            bytes_alloc(ctx, &given, 1 + 2 * size) < 0)
+            goto done;
+        given.data[0] = 0x04;
+        memcpy(given.data + 1, x.data, size);
+        memcpy(given.data + 1 + size, y.data, size);
+    }
+    if (key->type == KEY_PUBLIC) {
+        status = is_x25519 ? bytes_copy(ctx, &key->public, given.data, given.size)
+                           : ec_store_point(ctx, key, slice(&given));
+        goto done;
+    }
+    if (jwk_decode_fixed(ctx, jwk, JWK_D, size, &key->secret) < 0 ||
+        ec_complete_private(ctx, key) < 0)
+        goto done;
+    if (memcmp(given.data, key->public.data, given.size) != 0) {
+        fail(ctx, "DataError", "The public key does not match the private key");
+        goto done;
+    }
+    status = 0;
+done:
+    bytes_free(ctx, &x);
+    bytes_free(ctx, &y);
+    bytes_free(ctx, &given);
+    return status;
+}
+
+static int ec_generate(JSContext *ctx, CryptoKey *private_key, CryptoKey *public_key) {
+    if (private_key->algorithm == ALG_X25519) {
+        if (bytes_alloc(ctx, &private_key->secret, X25519_SIZE) < 0) return -1;
+        if (__wasi_random_get(private_key->secret.data, X25519_SIZE) != 0)
+            return operation_error(ctx);
+    } else {
+        psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+        psa_key_id_t id;
+        uint8_t scalar[EC_SCALAR_MAX];
+        size_t size = 0;
+        psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+        psa_set_key_bits(&attributes, curves[private_key->curve].bits);
+        psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_EXPORT);
+        if (psa_generate_key(&attributes, &id) != PSA_SUCCESS) return operation_error(ctx);
+        psa_status_t status = psa_export_key(id, scalar, sizeof(scalar), &size);
+        psa_destroy_key(id);
+        if (status != PSA_SUCCESS) return operation_error(ctx);
+        int copied = bytes_copy(ctx, &private_key->secret, scalar, size);
+        mbedtls_platform_zeroize(scalar, sizeof(scalar));
+        if (copied < 0) return -1;
+    }
+    if (ec_complete_private(ctx, private_key) < 0) return -1;
+    return bytes_copy(ctx, &public_key->public, private_key->public.data, private_key->public.size);
+}
+
+static int ecdsa_sign(JSContext *ctx, const Params *params, const CryptoKey *key,
+                      const Bytes *data, Bytes *out) {
+    uint8_t hash[HASH_MAX_SIZE];
+    psa_key_id_t id;
+    psa_algorithm_t alg = PSA_ALG_ECDSA(HASH(params->hash).psa);
+    if (digest(ctx, params->hash, data, hash) < 0 ||
+        bytes_alloc(ctx, out, 2 * curves[key->curve].size) < 0)
+        return -1;
+    if (ec_load(key, alg, PSA_KEY_USAGE_SIGN_HASH, &id) != PSA_SUCCESS) return operation_error(ctx);
+    size_t size;
+    psa_status_t status = psa_sign_hash(id, alg, hash, HASH(params->hash).size, out->data,
+                                        out->size, &size);
+    psa_destroy_key(id);
+    return status == PSA_SUCCESS ? 0 : operation_error(ctx);
+}
+
+static int ecdsa_verify(JSContext *ctx, const Params *params, const CryptoKey *key,
+                        const Bytes *signature, const Bytes *data) {
+    uint8_t hash[HASH_MAX_SIZE];
+    psa_key_id_t id;
+    psa_algorithm_t alg = PSA_ALG_ECDSA(HASH(params->hash).psa);
+    if (digest(ctx, params->hash, data, hash) < 0) return -1;
+    if (signature->size != 2 * (size_t)curves[key->curve].size) return 0;
+    if (ec_load(key, alg, PSA_KEY_USAGE_VERIFY_HASH, &id) != PSA_SUCCESS)
+        return operation_error(ctx);
+    psa_status_t status = psa_verify_hash(id, alg, hash, HASH(params->hash).size,
+                                          signature->data, signature->size);
+    psa_destroy_key(id);
+    return status == PSA_SUCCESS;
+}
+
+/* 24.4.2 and 26.3.1. A negative length means null. */
+static int ecdh_derive_bits(JSContext *ctx, const Params *params, const CryptoKey *key,
+                            int64_t length, Bytes *out) {
+    const CryptoKey *peer = JS_GetOpaque(params->public_key, js_cryptokey_class_id);
+    if (peer->type != KEY_PUBLIC)
+        return fail(ctx, "InvalidAccessError", "'public' is not a public key");
+    if (peer->algorithm != params->algorithm)
+        return fail(ctx, "InvalidAccessError", "'public' is for a different algorithm");
+    size_t size = peer->algorithm == ALG_X25519 ? X25519_SIZE : curves[peer->curve].size;
+    if (length > (int64_t)size * 8)
+        return fail(ctx, "OperationError", "The requested length is too large");
+    if (key->type != KEY_PRIVATE)
+        return fail(ctx, "InvalidAccessError", "The base key is not a private key");
+    if (peer->curve != key->curve)
+        return fail(ctx, "InvalidAccessError", "'public' is on a different curve");
+
+    uint8_t secret[EC_SCALAR_MAX], zero = 0;
+    size_t written = 0;
+    psa_key_id_t id;
+    if (ec_load(key, PSA_ALG_ECDH, PSA_KEY_USAGE_DERIVE, &id) != PSA_SUCCESS)
+        return operation_error(ctx);
+    psa_status_t status = psa_raw_key_agreement(PSA_ALG_ECDH, id, peer->public.data,
+                                                peer->public.size, secret, sizeof(secret), &written);
+    psa_destroy_key(id);
+    /* An all-zero X25519 secret means a small-order public key. */
+    for (size_t i = 0; i < written; i++) zero |= secret[i];
+    int result;
+    if (status != PSA_SUCCESS || written != size || (key->algorithm == ALG_X25519 && zero == 0)) {
+        result = operation_error(ctx);
+    } else {
+        size_t bits = length < 0 ? size * 8 : (size_t)length;
+        result = bytes_copy(ctx, out, secret, (bits + 7) / 8);
+        if (result == 0 && bits % 8) out->data[out->size - 1] &= (uint8_t)(0xff << (8 - bits % 8));
+    }
+    mbedtls_platform_zeroize(secret, sizeof(secret));
     return result;
 }
 
 /* ================================================================
- * SubtleCrypto.generateKey(algorithm, extractable, keyUsages)
+ * AES (27, 28, 29, 30)
  * ================================================================ */
 
-static JSValue js_subtle_generateKey(JSContext *ctx, JSValueConst this_val,
-                                      int argc, JSValueConst *argv) {
-    if (argc < 3)
-        return new_rejected_promise(ctx, "generateKey requires 3 arguments");
+static int aes_load(JSContext *ctx, const CryptoKey *key, psa_algorithm_t alg, int encrypt,
+                    psa_key_id_t *id) {
+    if (psa_load(PSA_KEY_TYPE_AES, key->length, alg,
+                 encrypt ? PSA_KEY_USAGE_ENCRYPT : PSA_KEY_USAGE_DECRYPT, key->secret.data,
+                 key->secret.size, id) != PSA_SUCCESS)
+        return operation_error(ctx);
+    return 0;
+}
 
-    JSValue alg_obj = argv[0];
-    int extractable = JS_ToBool(ctx, argv[1]);
-    JSValue usages_arr = argv[2];
+/* One pass of an unauthenticated mode. `out` has room for `size` + 16 bytes. */
+static psa_status_t aes_cipher(psa_key_id_t id, psa_algorithm_t alg, int encrypt,
+                               const uint8_t iv[16], const uint8_t *data, size_t size,
+                               uint8_t *out, size_t *written) {
+    psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
+    size_t head = 0, tail = 0;
+    psa_status_t status = encrypt ? psa_cipher_encrypt_setup(&op, id, alg)
+                                  : psa_cipher_decrypt_setup(&op, id, alg);
+    if (status == PSA_SUCCESS) status = psa_cipher_set_iv(&op, iv, 16);
+    if (status == PSA_SUCCESS) status = psa_cipher_update(&op, data, size, out, size + 16, &head);
+    if (status == PSA_SUCCESS)
+        status = psa_cipher_finish(&op, out + head, size + 16 - head, &tail);
+    psa_cipher_abort(&op);
+    *written = head + tail;
+    return status;
+}
 
-    JSValue free_val;
-    const char *alg_name = get_algorithm_name(ctx, alg_obj, &free_val);
-    if (!alg_name) {
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid algorithm");
+static int aes_cbc(JSContext *ctx, const Params *params, const CryptoKey *key, int encrypt,
+                   const Bytes *data, Bytes *out) {
+    psa_key_id_t id;
+    if (params->iv.size != 16) return fail(ctx, "OperationError", "The iv must be 16 bytes");
+    if (!encrypt && (data->size == 0 || data->size % 16 != 0))
+        return fail(ctx, "OperationError", "The ciphertext length is not a multiple of 16");
+    if (bytes_alloc(ctx, out, data->size + 16) < 0 ||
+        aes_load(ctx, key, PSA_ALG_CBC_PKCS7, encrypt, &id) < 0)
+        return -1;
+    size_t written;
+    psa_status_t status = aes_cipher(id, PSA_ALG_CBC_PKCS7, encrypt, params->iv.data, data->data,
+                                     data->size, out->data, &written);
+    psa_destroy_key(id);
+    if (status != PSA_SUCCESS) return operation_error(ctx);
+    bytes_truncate(out, written);
+    return 0;
+}
+
+/* PSA increments the whole counter block, but only its low `length` bits may
+ * change, so split the data where those bits wrap. */
+static int aes_ctr(JSContext *ctx, const Params *params, const CryptoKey *key, const Bytes *data,
+                   Bytes *out) {
+    psa_key_id_t id;
+    if (params->iv.size != 16) return fail(ctx, "OperationError", "The counter must be 16 bytes");
+    if (params->length == 0 || params->length > 128)
+        return fail(ctx, "OperationError", "The counter length must be between 1 and 128");
+    uint64_t high = 0, low = 0;
+    for (int i = 0; i < 8; i++) {
+        high = high << 8 | params->iv.data[i];
+        low = low << 8 | params->iv.data[8 + i];
+    }
+    /* The bits of each half that belong to the counter */
+    uint64_t low_mask = params->length >= 64 ? UINT64_MAX : ((uint64_t)1 << params->length) - 1;
+    uint64_t high_mask = params->length <= 64 ? 0 : UINT64_MAX >> (128 - params->length);
+    size_t blocks = data->size / 16 + (data->size % 16 != 0);
+    if (blocks > 0 && !high_mask && blocks - 1 > low_mask)
+        return fail(ctx, "OperationError", "The data is too long for the counter length");
+    if (bytes_alloc(ctx, out, data->size + 16) < 0 ||
+        aes_load(ctx, key, PSA_ALG_CTR, 1, &id) < 0)
+        return -1;
+
+    /* Blocks until the counter wraps to zero. If it starts at zero, it never does. */
+    uint64_t until_wrap = -low & low_mask;
+    if ((~high + (low == 0)) & high_mask) until_wrap = 0; /* 2^64 or more */
+    size_t head = until_wrap == 0 || until_wrap >= blocks ? data->size : (size_t)until_wrap * 16;
+    size_t written;
+    psa_status_t status = aes_cipher(id, PSA_ALG_CTR, 1, params->iv.data, data->data, head,
+                                     out->data, &written);
+    if (status == PSA_SUCCESS && head < data->size) {
+        uint8_t wrapped[16];
+        high &= ~high_mask;
+        low &= ~low_mask;
+        for (int i = 7; i >= 0; i--, high >>= 8, low >>= 8) {
+            wrapped[i] = (uint8_t)high;
+            wrapped[8 + i] = (uint8_t)low;
+        }
+        status = aes_cipher(id, PSA_ALG_CTR, 1, wrapped, data->data + head, data->size - head,
+                            out->data + head, &written);
+    }
+    psa_destroy_key(id);
+    if (status != PSA_SUCCESS) return operation_error(ctx);
+    bytes_truncate(out, data->size);
+    return 0;
+}
+
+static int aes_gcm(JSContext *ctx, const Params *params, const CryptoKey *key, int encrypt,
+                   const Bytes *data, Bytes *out) {
+    uint32_t tag_bits = params->has_tag_length ? params->tag_length : 128;
+    if (tag_bits != 32 && tag_bits != 64 && (tag_bits < 96 || tag_bits > 128 || tag_bits % 8))
+        return fail(ctx, "OperationError", "Invalid tag length");
+    size_t tag = tag_bits / 8;
+    if (!encrypt && data->size < tag)
+        return fail(ctx, "OperationError", "The ciphertext is shorter than the tag");
+    psa_key_id_t id;
+    psa_algorithm_t alg = PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_GCM, tag);
+    if (bytes_alloc(ctx, out, encrypt ? data->size + tag : data->size) < 0 ||
+        aes_load(ctx, key, alg, encrypt, &id) < 0)
+        return -1;
+    size_t written = 0;
+    psa_status_t status = encrypt
+        ? psa_aead_encrypt(id, alg, params->iv.data, params->iv.size, params->additional_data.data,
+                           params->additional_data.size, data->data, data->size, out->data,
+                           out->size, &written)
+        : psa_aead_decrypt(id, alg, params->iv.data, params->iv.size, params->additional_data.data,
+                           params->additional_data.size, data->data, data->size, out->data,
+                           out->size, &written);
+    psa_destroy_key(id);
+    if (status != PSA_SUCCESS) return operation_error(ctx);
+    bytes_truncate(out, written);
+    return 0;
+}
+
+static int aes_kw(JSContext *ctx, const CryptoKey *key, int wrap, const Bytes *data, Bytes *out) {
+    psa_key_id_t id;
+    if (bytes_alloc(ctx, out, data->size + 8) < 0 ||
+        aes_load(ctx, key, PSA_ALG_ECB_NO_PADDING, wrap, &id) < 0)
+        return -1;
+    size_t written = 0;
+    psa_status_t status = wrap
+        ? mbedtls_nist_kw_wrap(id, MBEDTLS_KW_MODE_KW, data->data, data->size, out->data,
+                               out->size, &written)
+        : mbedtls_nist_kw_unwrap(id, MBEDTLS_KW_MODE_KW, data->data, data->size, out->data,
+                                 out->size, &written);
+    psa_destroy_key(id);
+    if (status != PSA_SUCCESS) return operation_error(ctx);
+    bytes_truncate(out, written);
+    return 0;
+}
+
+/* ================================================================
+ * HMAC (31) and key derivation (33, 34)
+ * ================================================================ */
+
+static int hmac_load(JSContext *ctx, const CryptoKey *key, psa_key_id_t *id) {
+    uint8_t hash[HASH_MAX_SIZE];
+    const uint8_t *data = key->secret.data;
+    size_t size = key->secret.size;
+    /* HMAC hashes longer keys. Doing so here avoids PSA's key size limit. */
+    if (size > HASH(key->hash).block_size) {
+        if (digest(ctx, key->hash, &key->secret, hash) < 0) return -1;
+        data = hash;
+        size = HASH(key->hash).size;
+    }
+    psa_status_t status = psa_load(PSA_KEY_TYPE_HMAC, 0, PSA_ALG_HMAC(HASH(key->hash).psa),
+                                   PSA_KEY_USAGE_SIGN_MESSAGE | PSA_KEY_USAGE_VERIFY_MESSAGE,
+                                   data, size, id);
+    mbedtls_platform_zeroize(hash, sizeof(hash));
+    return status == PSA_SUCCESS ? 0 : operation_error(ctx);
+}
+
+static int hmac_sign(JSContext *ctx, const CryptoKey *key, const Bytes *data, Bytes *out) {
+    psa_key_id_t id;
+    if (bytes_alloc(ctx, out, HASH(key->hash).size) < 0 || hmac_load(ctx, key, &id) < 0) return -1;
+    size_t size;
+    psa_status_t status = psa_mac_compute(id, PSA_ALG_HMAC(HASH(key->hash).psa), data->data,
+                                          data->size, out->data, out->size, &size);
+    psa_destroy_key(id);
+    return status == PSA_SUCCESS ? 0 : operation_error(ctx);
+}
+
+static int hmac_verify(JSContext *ctx, const CryptoKey *key, const Bytes *signature,
+                       const Bytes *data) {
+    psa_key_id_t id;
+    if (hmac_load(ctx, key, &id) < 0) return -1;
+    psa_status_t status = psa_mac_verify(id, PSA_ALG_HMAC(HASH(key->hash).psa), data->data,
+                                         data->size, signature->data, signature->size);
+    psa_destroy_key(id);
+    return status == PSA_SUCCESS;
+}
+
+static int kdf_derive_bits(JSContext *ctx, const Params *params, const CryptoKey *key,
+                           int64_t length, Bytes *out) {
+    int is_hkdf = key->algorithm == ALG_HKDF;
+    if (length < 0 || length % 8 != 0)
+        return fail(ctx, "OperationError", "The length must be a multiple of 8");
+    if (is_hkdf && length > 255 * 8 * (int64_t)HASH(params->hash).size)
+        return fail(ctx, "OperationError", "The requested length is too large");
+    if (!is_hkdf && params->iterations == 0)
+        return fail(ctx, "OperationError", "The iteration count must not be zero");
+    if (bytes_alloc_output(ctx, out, (size_t)(length / 8)) < 0) return -1;
+    if (length == 0) return 0;
+
+    psa_key_derivation_operation_t op = PSA_KEY_DERIVATION_OPERATION_INIT;
+    psa_algorithm_t hash = HASH(params->hash).psa;
+    psa_status_t status =
+        psa_key_derivation_setup(&op, is_hkdf ? PSA_ALG_HKDF(hash) : PSA_ALG_PBKDF2_HMAC(hash));
+    if (status == PSA_SUCCESS && !is_hkdf)
+        status = psa_key_derivation_input_integer(&op, PSA_KEY_DERIVATION_INPUT_COST,
+                                                  params->iterations);
+    if (status == PSA_SUCCESS)
+        status = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_SALT,
+                                                params->salt.data, params->salt.size);
+    if (status == PSA_SUCCESS)
+        status = psa_key_derivation_input_bytes(&op, is_hkdf ? PSA_KEY_DERIVATION_INPUT_SECRET
+                                                             : PSA_KEY_DERIVATION_INPUT_PASSWORD,
+                                                key->secret.data, key->secret.size);
+    if (status == PSA_SUCCESS && is_hkdf)
+        status = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_INFO,
+                                                params->info.data, params->info.size);
+    if (status == PSA_SUCCESS) status = psa_key_derivation_output_bytes(&op, out->data, out->size);
+    psa_key_derivation_abort(&op);
+    return status == PSA_SUCCESS ? 0 : operation_error(ctx);
+}
+
+/* ================================================================
+ * Operations, dispatched by algorithm
+ * ================================================================ */
+
+static int require_type(JSContext *ctx, const CryptoKey *key, int type) {
+    if (key->type == type) return 0;
+    return fail(ctx, "InvalidAccessError", "The key type does not support this operation");
+}
+
+static int perform_cipher(JSContext *ctx, const Params *params, const CryptoKey *key, int encrypt,
+                          const Bytes *data, Bytes *out) {
+    switch (params->algorithm) {
+    case ALG_AES_CBC: return aes_cbc(ctx, params, key, encrypt, data, out);
+    case ALG_AES_CTR: return aes_ctr(ctx, params, key, data, out);
+    case ALG_AES_GCM: return aes_gcm(ctx, params, key, encrypt, data, out);
+    case ALG_AES_KW: return aes_kw(ctx, key, encrypt, data, out);
+    default:
+        if (require_type(ctx, key, encrypt ? KEY_PUBLIC : KEY_PRIVATE) < 0) return -1;
+        return rsa_oaep(ctx, params, key, encrypt, data, out);
+    }
+}
+
+static int perform_sign(JSContext *ctx, const Params *params, const CryptoKey *key,
+                        const Bytes *data, Bytes *out) {
+    if (key->algorithm == ALG_HMAC) return hmac_sign(ctx, key, data, out);
+    if (require_type(ctx, key, KEY_PRIVATE) < 0) return -1;
+    return key->algorithm == ALG_ECDSA ? ecdsa_sign(ctx, params, key, data, out)
+                                       : rsa_sign(ctx, params, key, data, out);
+}
+
+static int perform_verify(JSContext *ctx, const Params *params, const CryptoKey *key,
+                          const Bytes *signature, const Bytes *data) {
+    if (key->algorithm == ALG_HMAC) return hmac_verify(ctx, key, signature, data);
+    if (require_type(ctx, key, KEY_PUBLIC) < 0) return -1;
+    return key->algorithm == ALG_ECDSA ? ecdsa_verify(ctx, params, key, signature, data)
+                                       : rsa_verify(ctx, params, key, signature, data);
+}
+
+static int perform_derive_bits(JSContext *ctx, const Params *params, const CryptoKey *key,
+                               int64_t length, Bytes *out) {
+    return params->algorithm == ALG_HKDF || params->algorithm == ALG_PBKDF2
+        ? kdf_derive_bits(ctx, params, key, length, out)
+        : ecdh_derive_bits(ctx, params, key, length, out);
+}
+
+static int check_usages(JSContext *ctx, uint32_t usages, uint32_t allowed) {
+    return usages & ~allowed ? fail(ctx, "SyntaxError", "Unsupported key usage for this algorithm")
+                             : 0;
+}
+
+static int check_aes_length(JSContext *ctx, uint32_t length) {
+    if (length == 128 || length == 192 || length == 256) return 0;
+    return fail(ctx, "OperationError", "AES key length must be 128, 192 or 256 bits");
+}
+
+/* Zero the bits of the last byte beyond `length`. */
+static void clear_unused_bits(Bytes *bytes, uint32_t length) {
+    if (length % 8) bytes->data[bytes->size - 1] &= (uint8_t)(0xff << (8 - length % 8));
+}
+
+/* The generate key operations. Returns a CryptoKey or a CryptoKeyPair. */
+static JSValue perform_generate_key(JSContext *ctx, const Params *params, int extractable,
+                                    uint32_t usages) {
+    int alg = params->algorithm;
+    uint32_t secret_usages = allowed_usages[alg].secret;
+    uint32_t public_usages = allowed_usages[alg].public;
+    if (check_usages(ctx, usages, secret_usages | public_usages) < 0) return JS_EXCEPTION;
+
+    uint32_t length = params->length;
+    if (is_aes(alg)) {
+        if (check_aes_length(ctx, length) < 0) return JS_EXCEPTION;
+    } else if (alg == ALG_HMAC) {
+        if (!params->has_length) {
+            length = HASH(params->hash).block_size * 8u;
+        } else if (length == 0) {
+            fail(ctx, "OperationError", "HMAC key length must not be zero");
+            return JS_EXCEPTION;
+        }
+    } else if (is_rsa(alg)) {
+        if (rsa_check_generation(ctx, params) < 0) return JS_EXCEPTION;
+    } else if (alg != ALG_X25519 && params->curve == CURVE_UNKNOWN) {
+        fail(ctx, "NotSupportedError", "Unsupported named curve");
+        return JS_EXCEPTION;
+    }
+    /* 14.3.6 checks this after generating, but the outcome is the same. */
+    if (!(usages & secret_usages)) {
+        fail(ctx, "SyntaxError", "The key usages must not be empty");
+        return JS_EXCEPTION;
     }
 
-    int ok;
-    uint32_t usage_flags = parse_key_usages(ctx, usages_arr, &ok);
-    if (!ok) {
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid key usages");
+    if (is_aes(alg) || alg == ALG_HMAC) {
+        CryptoKey *key = key_new(ctx, alg, KEY_SECRET);
+        if (!key) return JS_EXCEPTION;
+        key->extractable = extractable;
+        key->usages = usages;
+        key->hash = params->hash;
+        key->length = length;
+        if (bytes_alloc_output(ctx, &key->secret, length / 8 + (length % 8 != 0)) < 0) {
+            key_discard(ctx, key);
+            return JS_EXCEPTION;
+        }
+        if (__wasi_random_get(key->secret.data, key->secret.size) != 0) {
+            key_discard(ctx, key);
+            operation_error(ctx);
+            return JS_EXCEPTION;
+        }
+        clear_unused_bits(&key->secret, length);
+        return key_to_js(ctx, key);
     }
 
-    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
-    psa_key_id_t key_id = 0;
-    int alg_id = 0;
-    int hash_alg = 0;
-    char *curve_name = NULL;
-    size_t key_bits = 0;
-
-    /* --- HMAC --- */
-    if (str_eq_nocase(alg_name, "HMAC")) {
-        alg_id = ALG_HMAC;
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
-        if (!hash_alg) {
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            return new_rejected_promise(ctx, "HMAC requires a hash algorithm");
-        }
-        psa_algorithm_t psa_hash = hash_to_psa(hash_alg);
-
-        /* Optional length property */
-        JSValue len_val = JS_GetPropertyStr(ctx, alg_obj, "length");
-        if (!JS_IsUndefined(len_val) && !JS_IsException(len_val)) {
-            uint32_t len32;
-            JS_ToUint32(ctx, &len32, len_val);
-            key_bits = len32;
-        } else {
-            key_bits = PSA_HASH_LENGTH(psa_hash) * 8;
-        }
-        JS_FreeValue(ctx, len_val);
-
-        psa_set_key_type(&attributes, PSA_KEY_TYPE_HMAC);
-        psa_set_key_bits(&attributes, key_bits);
-        psa_set_key_algorithm(&attributes, PSA_ALG_HMAC(psa_hash));
-        psa_set_key_usage_flags(&attributes,
-            usage_flags | PSA_KEY_USAGE_EXPORT);
-        if (extractable) psa_set_key_usage_flags(&attributes,
-            psa_get_key_usage_flags(&attributes) | PSA_KEY_USAGE_EXPORT);
+    CryptoKey *private_key = key_new(ctx, alg, KEY_PRIVATE);
+    CryptoKey *public_key = private_key ? key_new(ctx, alg, KEY_PUBLIC) : NULL;
+    if (!public_key) {
+        key_discard(ctx, private_key);
+        return JS_EXCEPTION;
     }
-    /* --- AES-CBC, AES-CTR, AES-GCM, AES-KW --- */
-    else if (str_eq_nocase(alg_name, "AES-CBC") || str_eq_nocase(alg_name, "AES-CTR") ||
-             str_eq_nocase(alg_name, "AES-GCM") || str_eq_nocase(alg_name, "AES-KW")) {
-        if (str_eq_nocase(alg_name, "AES-CBC"))      alg_id = ALG_AES_CBC;
-        else if (str_eq_nocase(alg_name, "AES-CTR"))  alg_id = ALG_AES_CTR;
-        else if (str_eq_nocase(alg_name, "AES-GCM"))  alg_id = ALG_AES_GCM;
-        else                                           alg_id = ALG_AES_KW;
-
-        JSValue len_val = JS_GetPropertyStr(ctx, alg_obj, "length");
-        if (JS_IsUndefined(len_val) || JS_IsException(len_val)) {
-            JS_FreeValue(ctx, len_val);
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            return new_rejected_promise(ctx, "AES generateKey requires 'length' (128, 192, or 256)");
-        }
-        uint32_t len32;
-        JS_ToUint32(ctx, &len32, len_val);
-        JS_FreeValue(ctx, len_val);
-        key_bits = len32;
-
-        if (key_bits != 128 && key_bits != 192 && key_bits != 256) {
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            return new_rejected_promise(ctx, "AES key length must be 128, 192, or 256");
-        }
-
-        psa_algorithm_t psa_alg;
-        switch (alg_id) {
-        case ALG_AES_CBC: psa_alg = PSA_ALG_CBC_NO_PADDING; break;
-        case ALG_AES_CTR: psa_alg = PSA_ALG_CTR; break;
-        case ALG_AES_GCM: psa_alg = PSA_ALG_GCM; break;
-        case ALG_AES_KW:  psa_alg = PSA_ALG_ECB_NO_PADDING; break; /* AES-KW uses nist_kw */
-        default:          psa_alg = PSA_ALG_NONE; break;
-        }
-
-        psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
-        psa_set_key_bits(&attributes, key_bits);
-        psa_set_key_algorithm(&attributes, psa_alg);
-        uint32_t uf = usage_flags;
-        if (extractable) uf |= PSA_KEY_USAGE_EXPORT;
-        psa_set_key_usage_flags(&attributes, uf);
+    private_key->curve = public_key->curve = params->curve;
+    private_key->extractable = extractable;
+    public_key->extractable = 1;
+    private_key->usages = usages & secret_usages;
+    public_key->usages = usages & public_usages;
+    if ((is_rsa(alg) ? rsa_generate(ctx, params, private_key, public_key)
+                     : ec_generate(ctx, private_key, public_key)) < 0) {
+        key_discard(ctx, private_key);
+        key_discard(ctx, public_key);
+        return JS_EXCEPTION;
     }
-    /* --- RSA algorithms --- */
-    else if (str_eq_nocase(alg_name, "RSASSA-PKCS1-v1_5") ||
-             str_eq_nocase(alg_name, "RSA-PSS") ||
-             str_eq_nocase(alg_name, "RSA-OAEP")) {
-        if (str_eq_nocase(alg_name, "RSASSA-PKCS1-v1_5")) alg_id = ALG_RSASSA_PKCS1_V1_5;
-        else if (str_eq_nocase(alg_name, "RSA-PSS"))       alg_id = ALG_RSA_PSS;
-        else                                                alg_id = ALG_RSA_OAEP;
-
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
-        if (!hash_alg) {
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            return new_rejected_promise(ctx, "RSA requires a hash algorithm");
-        }
-        psa_algorithm_t psa_hash = hash_to_psa(hash_alg);
-
-        JSValue ml_val = JS_GetPropertyStr(ctx, alg_obj, "modulusLength");
-        uint32_t modulus_length = 2048;
-        if (!JS_IsUndefined(ml_val) && !JS_IsException(ml_val))
-            JS_ToUint32(ctx, &modulus_length, ml_val);
-        JS_FreeValue(ctx, ml_val);
-        key_bits = modulus_length;
-
-        psa_algorithm_t psa_alg;
-        switch (alg_id) {
-        case ALG_RSASSA_PKCS1_V1_5: psa_alg = PSA_ALG_RSA_PKCS1V15_SIGN(psa_hash); break;
-        case ALG_RSA_PSS:            psa_alg = PSA_ALG_RSA_PSS(psa_hash); break;
-        case ALG_RSA_OAEP:           psa_alg = PSA_ALG_RSA_OAEP(psa_hash); break;
-        default:                     psa_alg = PSA_ALG_NONE; break;
-        }
-
-        psa_set_key_type(&attributes, PSA_KEY_TYPE_RSA_KEY_PAIR);
-        psa_set_key_bits(&attributes, key_bits);
-        psa_set_key_algorithm(&attributes, psa_alg);
-        uint32_t uf = usage_flags;
-        if (extractable) uf |= PSA_KEY_USAGE_EXPORT;
-        psa_set_key_usage_flags(&attributes, uf);
-    }
-    /* --- ECDSA / ECDH --- */
-    else if (str_eq_nocase(alg_name, "ECDSA") || str_eq_nocase(alg_name, "ECDH")) {
-        alg_id = str_eq_nocase(alg_name, "ECDSA") ? ALG_ECDSA : ALG_ECDH;
-
-        JSValue curve_val = JS_GetPropertyStr(ctx, alg_obj, "namedCurve");
-        const char *curve_str = JS_ToCString(ctx, curve_val);
-        JS_FreeValue(ctx, curve_val);
-        if (!curve_str) {
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            return new_rejected_promise(ctx, "ECDSA/ECDH requires namedCurve");
-        }
-
-        psa_ecc_family_t family;
-        if (!resolve_named_curve(curve_str, &family, &key_bits)) {
-            JS_FreeCString(ctx, curve_str);
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            return new_rejected_promise(ctx, "Unsupported named curve");
-        }
-
-        size_t clen = strlen(curve_str);
-        curve_name = js_malloc(ctx, clen + 1);
-        if (curve_name) { memcpy(curve_name, curve_str, clen); curve_name[clen] = '\0'; }
-        JS_FreeCString(ctx, curve_str);
-
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
-
-        psa_algorithm_t psa_alg;
-        if (alg_id == ALG_ECDSA) {
-            psa_algorithm_t h = hash_alg ? hash_to_psa(hash_alg) : PSA_ALG_ANY_HASH;
-            psa_alg = PSA_ALG_ECDSA(h);
-        } else {
-            psa_alg = PSA_ALG_ECDH;
-        }
-
-        psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(family));
-        psa_set_key_bits(&attributes, key_bits);
-        psa_set_key_algorithm(&attributes, psa_alg);
-        uint32_t uf = usage_flags;
-        if (extractable) uf |= PSA_KEY_USAGE_EXPORT;
-        psa_set_key_usage_flags(&attributes, uf);
-    }
-    /* --- Ed25519 --- */
-    else if (str_eq_nocase(alg_name, "Ed25519")) {
-        alg_id = ALG_ED25519;
-        key_bits = 255;
-        psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_TWISTED_EDWARDS));
-        psa_set_key_bits(&attributes, key_bits);
-        psa_set_key_algorithm(&attributes, PSA_ALG_PURE_EDDSA);
-        uint32_t uf = usage_flags;
-        if (extractable) uf |= PSA_KEY_USAGE_EXPORT;
-        psa_set_key_usage_flags(&attributes, uf);
-    }
-    /* --- X25519 --- */
-    else if (str_eq_nocase(alg_name, "X25519")) {
-        alg_id = ALG_X25519;
-        key_bits = 255;
-        psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
-        psa_set_key_bits(&attributes, key_bits);
-        psa_set_key_algorithm(&attributes, PSA_ALG_ECDH);
-        uint32_t uf = usage_flags;
-        if (extractable) uf |= PSA_KEY_USAGE_EXPORT;
-        psa_set_key_usage_flags(&attributes, uf);
-    }
-    else {
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        return new_rejected_promise(ctx, "Unsupported algorithm for generateKey");
-    }
-
-    /* Generate the key */
-    psa_status_t status = psa_generate_key(&attributes, &key_id);
-    psa_algorithm_t final_alg = psa_get_key_algorithm(&attributes);
-    psa_key_type_t final_type = PSA_KEY_TYPE_NONE;
-    if (status == PSA_SUCCESS) {
-        psa_key_attributes_t ka = PSA_KEY_ATTRIBUTES_INIT;
-        psa_get_key_attributes(key_id, &ka);
-        final_type = psa_get_key_type(&ka);
-        key_bits = psa_get_key_bits(&ka);
-        psa_reset_key_attributes(&ka);
-    }
-
-    if (status != PSA_SUCCESS) {
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        if (curve_name) js_free(ctx, curve_name);
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "Key generation failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
-    }
-
-    /* For asymmetric algorithms, return CryptoKeyPair {publicKey, privateKey} */
-    int is_keypair = PSA_KEY_TYPE_IS_KEY_PAIR(final_type);
-
-    if (is_keypair) {
-        /* Export public key and re-import as public-only key */
-        uint8_t pub_buf[PSA_EXPORT_PUBLIC_KEY_MAX_SIZE];
-        size_t pub_len = 0;
-        psa_status_t ps = psa_export_public_key(key_id, pub_buf, sizeof(pub_buf), &pub_len);
-        if (ps != PSA_SUCCESS) {
-            psa_destroy_key(key_id);
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            if (curve_name) js_free(ctx, curve_name);
-            return new_rejected_promise(ctx, "Failed to export public key");
-        }
-
-        /* Import as public key */
-        psa_key_attributes_t pub_attr = PSA_KEY_ATTRIBUTES_INIT;
-        psa_key_type_t pub_type = PSA_KEY_TYPE_PUBLIC_KEY_OF_KEY_PAIR(final_type);
-        psa_set_key_type(&pub_attr, pub_type);
-        psa_set_key_bits(&pub_attr, key_bits);
-        psa_set_key_algorithm(&pub_attr, final_alg);
-        /* Public key: allow export + verify/encrypt */
-        uint32_t pub_usage = PSA_KEY_USAGE_EXPORT |
-                             PSA_KEY_USAGE_VERIFY_MESSAGE | PSA_KEY_USAGE_VERIFY_HASH |
-                             PSA_KEY_USAGE_ENCRYPT;
-        psa_set_key_usage_flags(&pub_attr, pub_usage);
-
-        psa_key_id_t pub_key_id = 0;
-        ps = psa_import_key(&pub_attr, pub_buf, pub_len, &pub_key_id);
-        if (ps != PSA_SUCCESS) {
-            psa_destroy_key(key_id);
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            if (curve_name) js_free(ctx, curve_name);
-            return new_rejected_promise(ctx, "Failed to import public key");
-        }
-
-        /* Build private CryptoKeyData */
-        CryptoKeyData *priv_kd = js_mallocz(ctx, sizeof(CryptoKeyData));
-        priv_kd->key_id = key_id;
-        priv_kd->algorithm = alg_id;
-        size_t nlen = strlen(alg_name);
-        priv_kd->alg_name = js_malloc(ctx, nlen + 1);
-        memcpy(priv_kd->alg_name, alg_name, nlen + 1);
-        priv_kd->extractable = extractable;
-        priv_kd->psa_usage_flags = usage_flags;
-        priv_kd->psa_alg = final_alg;
-        priv_kd->key_type = final_type;
-        priv_kd->key_bits = key_bits;
-        priv_kd->hash_alg = hash_alg;
-        priv_kd->named_curve = curve_name;
-        priv_kd->usages_array = usages_from_flags(ctx, usage_flags);
-
-        /* Build public CryptoKeyData */
-        CryptoKeyData *pub_kd = js_mallocz(ctx, sizeof(CryptoKeyData));
-        pub_kd->key_id = pub_key_id;
-        pub_kd->algorithm = alg_id;
-        pub_kd->alg_name = js_malloc(ctx, nlen + 1);
-        memcpy(pub_kd->alg_name, alg_name, nlen + 1);
-        pub_kd->extractable = 1; /* public keys are always extractable */
-        pub_kd->psa_usage_flags = pub_usage;
-        pub_kd->psa_alg = final_alg;
-        pub_kd->key_type = pub_type;
-        pub_kd->key_bits = key_bits;
-        pub_kd->hash_alg = hash_alg;
-        if (curve_name) {
-            size_t clen2 = strlen(curve_name);
-            pub_kd->named_curve = js_malloc(ctx, clen2 + 1);
-            memcpy(pub_kd->named_curve, curve_name, clen2 + 1);
-        }
-        pub_kd->usages_array = usages_from_flags(ctx, pub_usage);
-
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-
-        JSValue priv_obj = make_cryptokey(ctx, priv_kd);
-        JSValue pub_obj = make_cryptokey(ctx, pub_kd);
-
-        JSValue pair = JS_NewObject(ctx);
-        JS_DefinePropertyValueStr(ctx, pair, "privateKey", priv_obj, JS_PROP_C_W_E);
-        JS_DefinePropertyValueStr(ctx, pair, "publicKey", pub_obj, JS_PROP_C_W_E);
-
-        JSValue result = JS_NewSettledPromise(ctx, false, pair);
+    JSValue pair = JS_NewObject(ctx);
+    JSValue private_value = key_to_js(ctx, private_key), public_value = key_to_js(ctx, public_key);
+    if (JS_IsException(pair) || JS_IsException(private_value) || JS_IsException(public_value)) {
         JS_FreeValue(ctx, pair);
+        JS_FreeValue(ctx, private_value);
+        JS_FreeValue(ctx, public_value);
+        return JS_EXCEPTION;
+    }
+    define(ctx, pair, "privateKey", private_value);
+    define(ctx, pair, "publicKey", public_value);
+    return pair;
+}
+
+static CryptoKey *unsupported_format(JSContext *ctx) {
+    fail(ctx, "NotSupportedError", "Unsupported key format for this algorithm");
+    return NULL;
+}
+
+static const char *aes_jwk_alg(int algorithm, uint32_t length) {
+    static const char *const names[4][3] = {
+        { "A128CTR", "A192CTR", "A256CTR" }, { "A128CBC", "A192CBC", "A256CBC" },
+        { "A128GCM", "A192GCM", "A256GCM" }, { "A128KW", "A192KW", "A256KW" },
+    };
+    return names[algorithm - ALG_AES_CTR][length / 64 - 2];
+}
+
+static CryptoKey *import_secret(JSContext *ctx, const Params *params, int format,
+                                const Bytes *data, const Jwk *jwk, int extractable,
+                                uint32_t usages) {
+    int alg = params->algorithm;
+    int is_kdf = alg == ALG_HKDF || alg == ALG_PBKDF2;
+    if (alg == ALG_HMAC && params->has_length && params->length == 0) {
+        fail(ctx, "DataError", "HMAC key length must not be zero");
+        return NULL;
+    }
+    if (is_kdf && format != FORMAT_RAW) return unsupported_format(ctx);
+    if (check_usages(ctx, usages, allowed_usages[alg].secret) < 0) return NULL;
+    if (is_kdf && extractable) {
+        fail(ctx, "SyntaxError", "Key derivation keys cannot be extractable");
+        return NULL;
+    }
+    if (format != FORMAT_RAW && format != FORMAT_JWK) return unsupported_format(ctx);
+
+    CryptoKey *key = key_new(ctx, alg, KEY_SECRET);
+    if (!key) return NULL;
+    if (format == FORMAT_RAW) {
+        if (bytes_copy(ctx, &key->secret, data->data, data->size) < 0) return key_discard(ctx, key);
+    } else {
+        if (!jwk_is(jwk, JWK_KTY, "oct")) {
+            fail(ctx, "DataError", "The JWK 'kty' member must be 'oct'");
+            return key_discard(ctx, key);
+        }
+        if (jwk_decode(ctx, jwk, JWK_K, &key->secret) < 0) return key_discard(ctx, key);
+    }
+    if (is_kdf) return key;
+
+    size_t size = key->secret.size;
+    if (is_aes(alg)) {
+        if (size != 16 && size != 24 && size != 32) {
+            fail(ctx, "DataError", "AES keys must be 128, 192 or 256 bits");
+            return key_discard(ctx, key);
+        }
+        key->length = (uint32_t)size * 8;
+    }
+    if (format == FORMAT_JWK) {
+        const char *expected = is_aes(alg) ? aes_jwk_alg(alg, key->length)
+                                           : HASH(params->hash).hmac_jwk;
+        if (jwk_has(jwk, JWK_ALG) && !jwk_is(jwk, JWK_ALG, expected)) {
+            fail(ctx, "DataError", "The JWK 'alg' member does not match the algorithm");
+            return key_discard(ctx, key);
+        }
+        if (jwk_check_usages(ctx, jwk, usages, extractable, is_aes(alg) ? "enc" : "sig") < 0)
+            return key_discard(ctx, key);
+    }
+    if (alg == ALG_HMAC) {
+        uint64_t bits = (uint64_t)size * 8;
+        key->hash = params->hash;
+        if (bits == 0 || bits > UINT32_MAX ||
+            (params->has_length && (params->length > bits || params->length + 8ull <= bits))) {
+            fail(ctx, "DataError", "The key data does not match the HMAC key length");
+            return key_discard(ctx, key);
+        }
+        key->length = params->has_length ? params->length : (uint32_t)bits;
+        clear_unused_bits(&key->secret, key->length);
+    }
+    return key;
+}
+
+static CryptoKey *import_rsa(JSContext *ctx, const Params *params, int format, const Bytes *data,
+                             const Jwk *jwk, int extractable, uint32_t usages) {
+    if (format == FORMAT_RAW) return unsupported_format(ctx);
+    int is_private = format == FORMAT_PKCS8 || (format == FORMAT_JWK && jwk_has(jwk, JWK_D));
+    if (check_usages(ctx, usages, is_private ? allowed_usages[params->algorithm].secret
+                                             : allowed_usages[params->algorithm].public) < 0)
+        return NULL;
+    if (format == FORMAT_JWK) {
+        if (!jwk_is(jwk, JWK_KTY, "RSA")) {
+            fail(ctx, "DataError", "The JWK 'kty' member must be 'RSA'");
+            return NULL;
+        }
+        if (jwk_check_usages(ctx, jwk, usages, extractable,
+                             params->algorithm == ALG_RSA_OAEP ? "enc" : "sig") < 0)
+            return NULL;
+        return rsa_import_jwk(ctx, params, jwk);
+    }
+    Slice parameters, contents;
+    RsaIntegers integers;
+    if (is_private ? !parse_pkcs8(data, &oid_rsa, &parameters, &contents) ||
+                         !parse_rsa_private(contents, &integers)
+                   : !parse_spki(data, &oid_rsa, &parameters, &contents) ||
+                         !parse_rsa_public(contents, &integers)) {
+        fail(ctx, "DataError", "Invalid RSA key data");
+        return NULL;
+    }
+    return rsa_import_integers(ctx, params, &integers);
+}
+
+/* ECDSA, ECDH and X25519 */
+static CryptoKey *import_ec(JSContext *ctx, const Params *params, int format, const Bytes *data,
+                            const Jwk *jwk, int extractable, uint32_t usages) {
+    int alg = params->algorithm;
+    int is_x25519 = alg == ALG_X25519;
+    if (!is_x25519 && params->curve == CURVE_UNKNOWN) {
+        fail(ctx, "NotSupportedError", "Unsupported named curve");
+        return NULL;
+    }
+    int is_private = format == FORMAT_PKCS8 || (format == FORMAT_JWK && jwk_has(jwk, JWK_D));
+    if (check_usages(ctx, usages, is_private ? allowed_usages[alg].secret
+                                             : allowed_usages[alg].public) < 0)
+        return NULL;
+
+    CryptoKey *key = key_new(ctx, alg, is_private ? KEY_PRIVATE : KEY_PUBLIC);
+    if (!key) return NULL;
+    key->curve = params->curve;
+    const char *curve = is_x25519 ? "X25519" : curves[key->curve].name;
+    int status;
+    if (format == FORMAT_JWK) {
+        if (!jwk_is(jwk, JWK_KTY, is_x25519 ? "OKP" : "EC") || !jwk_is(jwk, JWK_CRV, curve)) {
+            status = fail(ctx, "DataError", "The JWK is for a different kind of key");
+        } else if (jwk_check_usages(ctx, jwk, usages, extractable,
+                                    alg == ALG_ECDSA ? "sig" : "enc") < 0) {
+            status = -1;
+        } else if (alg == ALG_ECDSA && jwk_has(jwk, JWK_ALG) &&
+                   !jwk_is(jwk, JWK_ALG, curves[key->curve].jwk_alg)) {
+            status = fail(ctx, "DataError", "The JWK 'alg' member does not match the curve");
+        } else {
+            status = ec_import_jwk(ctx, key, jwk);
+        }
+        return status < 0 ? key_discard(ctx, key) : key;
+    }
+
+    Slice contents = slice(data);
+    if (format != FORMAT_RAW) {
+        Slice parameters, id;
+        const Oid *oid = is_x25519 ? &oid_x25519 : &oid_ec;
+        int valid = is_private ? parse_pkcs8(data, oid, &parameters, &contents)
+                               : parse_spki(data, oid, &parameters, &contents);
+        if (valid) {
+            valid = is_x25519 ? parameters.size == 0
+                              : der_read(&parameters, DER_OID, &id) && parameters.size == 0 &&
+                                    oid_equals(&id, &curves[key->curve].oid);
+        }
+        if (!valid) {
+            fail(ctx, "DataError", "Invalid key data, or a key for a different curve");
+            return key_discard(ctx, key);
+        }
+    }
+    if (is_private) {
+        status = is_x25519 ? x25519_parse_private(ctx, key, contents)
+                           : ec_parse_private(ctx, key, contents);
+    } else if (!is_x25519) {
+        status = ec_store_point(ctx, key, contents);
+    } else if (contents.size != X25519_SIZE) {
+        status = fail(ctx, "DataError", "X25519 public keys must be 32 bytes");
+    } else {
+        status = bytes_copy(ctx, &key->public, contents.data, contents.size);
+    }
+    return status < 0 ? key_discard(ctx, key) : key;
+}
+
+/* The import key operations, and the steps every caller performs after them */
+static JSValue perform_import_key(JSContext *ctx, const Params *params, int format,
+                                  const Bytes *data, const Jwk *jwk, int extractable,
+                                  uint32_t usages) {
+    CryptoKey *key;
+    if (is_rsa(params->algorithm)) {
+        key = import_rsa(ctx, params, format, data, jwk, extractable, usages);
+    } else if (params->algorithm == ALG_ECDSA || params->algorithm == ALG_ECDH ||
+               params->algorithm == ALG_X25519) {
+        key = import_ec(ctx, params, format, data, jwk, extractable, usages);
+    } else {
+        key = import_secret(ctx, params, format, data, jwk, extractable, usages);
+    }
+    if (!key) return JS_EXCEPTION;
+    if (key->type != KEY_PUBLIC && usages == 0) {
+        key_discard(ctx, key);
+        fail(ctx, "SyntaxError", "The key usages must not be empty");
+        return JS_EXCEPTION;
+    }
+    key->extractable = extractable;
+    key->usages = usages;
+    return key_to_js(ctx, key);
+}
+
+/* SubjectPublicKeyInfo and PrivateKeyInfo */
+static int export_der(JSContext *ctx, const CryptoKey *key, int format, Bytes *out) {
+    DerWriter w;
+    const Oid *oid = is_rsa(key->algorithm) ? &oid_rsa
+        : key->algorithm == ALG_X25519 ? &oid_x25519 : &oid_ec;
+    if (der_writer_init(ctx, &w, key->secret.size + key->public.size + 128) < 0) return -1;
+
+    if (format == FORMAT_SPKI) {
+        der_write_bit_string(&w, &key->public);
+    } else {
+        const uint8_t *end = w.cursor;
+        if (is_rsa(key->algorithm)) {
+            der_write(&w, key->secret.data, key->secret.size);
+        } else if (key->algorithm == ALG_X25519) {
+            der_write_element(&w, DER_OCTET_STRING, key->secret.data, key->secret.size);
+        } else {
+            static const uint8_t version = 1;
+            const Oid *curve = &curves[key->curve].oid;
+            der_write_bit_string(&w, &key->public);
+            der_wrap(&w, DER_CONTEXT_1, end);
+            const uint8_t *parameters_end = w.cursor;
+            der_write_element(&w, DER_OID, curve->bytes, curve->size);
+            der_wrap(&w, DER_CONTEXT_0, parameters_end);
+            der_write_element(&w, DER_OCTET_STRING, key->secret.data, key->secret.size);
+            der_write_element(&w, DER_INTEGER, &version, 1);
+            der_wrap(&w, DER_SEQUENCE, end);
+        }
+        der_wrap(&w, DER_OCTET_STRING, end);
+    }
+    const uint8_t *algorithm_end = w.cursor;
+    if (is_rsa(key->algorithm))
+        der_write_element(&w, DER_NULL, NULL, 0);
+    else if (key->curve)
+        der_write_element(&w, DER_OID, curves[key->curve].oid.bytes, curves[key->curve].oid.size);
+    der_write_element(&w, DER_OID, oid->bytes, oid->size);
+    der_wrap(&w, DER_SEQUENCE, algorithm_end);
+    if (format == FORMAT_PKCS8) {
+        static const uint8_t version = 0;
+        der_write_element(&w, DER_INTEGER, &version, 1);
+    }
+    der_wrap(&w, DER_SEQUENCE, w.end);
+    return der_finish(ctx, &w, out);
+}
+
+static int export_jwk(JSContext *ctx, const CryptoKey *key, JwkOutput *out) {
+    memset(out, 0, sizeof(*out));
+    out->key_ops = key->usages;
+    out->ext = key->extractable;
+    int status = 0;
+    if (is_rsa(key->algorithm)) {
+        RsaIntegers in;
+        out->members[JWK_KTY] = "RSA";
+        out->members[JWK_ALG] = rsa_jwk_alg(key->algorithm, key->hash);
+        if (key->type == KEY_PRIVATE ? !parse_rsa_private(slice(&key->secret), &in)
+                                     : !parse_rsa_public(slice(&key->public), &in))
+            return operation_error(ctx);
+        status |= jwk_encode(ctx, out, JWK_N, in.n) | jwk_encode(ctx, out, JWK_E, in.e);
+        if (key->type == KEY_PRIVATE) {
+            status |= jwk_encode(ctx, out, JWK_D, in.d) | jwk_encode(ctx, out, JWK_P, in.p) |
+                jwk_encode(ctx, out, JWK_Q, in.q) | jwk_encode(ctx, out, JWK_DP, in.dp) |
+                jwk_encode(ctx, out, JWK_DQ, in.dq) | jwk_encode(ctx, out, JWK_QI, in.qi);
+        }
+    } else if (key->type == KEY_SECRET) {
+        out->members[JWK_KTY] = "oct";
+        out->members[JWK_ALG] = is_aes(key->algorithm) ? aes_jwk_alg(key->algorithm, key->length)
+                                                       : HASH(key->hash).hmac_jwk;
+        status = jwk_encode(ctx, out, JWK_K, slice(&key->secret));
+    } else {
+        if (key->algorithm == ALG_X25519) {
+            out->members[JWK_KTY] = "OKP";
+            out->members[JWK_CRV] = "X25519";
+            status = jwk_encode(ctx, out, JWK_X, slice(&key->public));
+        } else {
+            size_t size = curves[key->curve].size;
+            out->members[JWK_KTY] = "EC";
+            out->members[JWK_CRV] = curves[key->curve].name;
+            status = jwk_encode(ctx, out, JWK_X, (Slice){ key->public.data + 1, size }) |
+                jwk_encode(ctx, out, JWK_Y, (Slice){ key->public.data + 1 + size, size });
+        }
+        if (key->type == KEY_PRIVATE)
+            status |= jwk_encode(ctx, out, JWK_D, slice(&key->secret));
+    }
+    if (status < 0) jwk_output_free(ctx, out);
+    return status;
+}
+
+/* The export key operations for every format except JWK */
+static int export_bytes(JSContext *ctx, const CryptoKey *key, int format, Bytes *out) {
+    int is_secret = key->type == KEY_SECRET;
+    if (is_secret ? format != FORMAT_RAW : is_rsa(key->algorithm) && format == FORMAT_RAW) {
+        unsupported_format(ctx);
+        return -1;
+    }
+    if (is_secret) return bytes_copy(ctx, out, key->secret.data, key->secret.size);
+    if (require_type(ctx, key, format == FORMAT_PKCS8 ? KEY_PRIVATE : KEY_PUBLIC) < 0) return -1;
+    if (format == FORMAT_RAW) return bytes_copy(ctx, out, key->public.data, key->public.size);
+    return export_der(ctx, key, format, out);
+}
+
+static int check_exportable(JSContext *ctx, const CryptoKey *key) {
+    if (key->algorithm == ALG_HKDF || key->algorithm == ALG_PBKDF2)
+        return fail(ctx, "NotSupportedError", "This algorithm does not support exporting keys");
+    if (!key->extractable) return fail(ctx, "InvalidAccessError", "The key is not extractable");
+    return 0;
+}
+
+/* ================================================================
+ * SubtleCrypto methods (14.3)
+ * ================================================================ */
+
+enum Method {
+    METHOD_ENCRYPT, METHOD_DECRYPT, METHOD_SIGN, METHOD_VERIFY, METHOD_DIGEST,
+    METHOD_GENERATE_KEY, METHOD_DERIVE_KEY, METHOD_DERIVE_BITS, METHOD_IMPORT_KEY,
+    METHOD_EXPORT_KEY, METHOD_WRAP_KEY, METHOD_UNWRAP_KEY,
+};
+
+static int check_key(JSContext *ctx, const CryptoKey *key, const Params *params, uint32_t usage) {
+    if (key->algorithm != params->algorithm)
+        return fail(ctx, "InvalidAccessError", "The key is for a different algorithm");
+    if (!(key->usages & usage))
+        return fail(ctx, "InvalidAccessError", "The key does not permit this operation");
+    return 0;
+}
+
+/* encrypt, decrypt and sign take the same arguments and return bytes. */
+static JSValue subtle_transform(JSContext *ctx, JSValueConst *argv, int method) {
+    static const struct { int op; uint32_t usage; } info[] = {
+        [METHOD_ENCRYPT] = { OP_ENCRYPT, USAGE_ENCRYPT },
+        [METHOD_DECRYPT] = { OP_DECRYPT, USAGE_DECRYPT },
+        [METHOD_SIGN] = { OP_SIGN, USAGE_SIGN },
+    };
+    JSValue identifier = to_algorithm_identifier(ctx, argv[0]);
+    if (JS_IsException(identifier)) return identifier;
+    Bytes data = { 0 }, out = { 0 };
+    Params params;
+    CryptoKey *key = to_key(ctx, argv[1]);
+    int status = -1;
+    if (key && require_buffer_source(ctx, argv[2], "Data is not a BufferSource") == 0 &&
+        normalize_algorithm(ctx, identifier, info[method].op, &params) == 0) {
+        if (copy_buffer_source(ctx, argv[2], &data) == 0 &&
+            check_key(ctx, key, &params, info[method].usage) == 0) {
+            status = method == METHOD_SIGN
+                ? perform_sign(ctx, &params, key, &data, &out)
+                : perform_cipher(ctx, &params, key, method == METHOD_ENCRYPT, &data, &out);
+        }
+        params_free(ctx, &params);
+    }
+    JS_FreeValue(ctx, identifier);
+    bytes_free(ctx, &data);
+    if (status == 0) return bytes_to_array_buffer(ctx, &out);
+    bytes_free(ctx, &out);
+    return JS_EXCEPTION;
+}
+
+static JSValue subtle_verify(JSContext *ctx, JSValueConst *argv) {
+    JSValue identifier = to_algorithm_identifier(ctx, argv[0]);
+    if (JS_IsException(identifier)) return identifier;
+    Bytes signature = { 0 }, data = { 0 };
+    Params params;
+    CryptoKey *key = to_key(ctx, argv[1]);
+    int valid = -1;
+    if (key && require_buffer_source(ctx, argv[2], "Signature is not a BufferSource") == 0 &&
+        require_buffer_source(ctx, argv[3], "Data is not a BufferSource") == 0 &&
+        normalize_algorithm(ctx, identifier, OP_VERIFY, &params) == 0) {
+        if (copy_buffer_source(ctx, argv[2], &signature) == 0 &&
+            copy_buffer_source(ctx, argv[3], &data) == 0 &&
+            check_key(ctx, key, &params, USAGE_VERIFY) == 0)
+            valid = perform_verify(ctx, &params, key, &signature, &data);
+        params_free(ctx, &params);
+    }
+    JS_FreeValue(ctx, identifier);
+    bytes_free(ctx, &signature);
+    bytes_free(ctx, &data);
+    return valid < 0 ? JS_EXCEPTION : JS_NewBool(ctx, valid);
+}
+
+static JSValue subtle_digest(JSContext *ctx, JSValueConst *argv) {
+    JSValue identifier = to_algorithm_identifier(ctx, argv[0]);
+    if (JS_IsException(identifier)) return identifier;
+    JSValue result = JS_EXCEPTION;
+    Params params;
+    if (require_buffer_source(ctx, argv[1], "Data is not a BufferSource") == 0 &&
+        normalize_algorithm(ctx, identifier, OP_DIGEST, &params) == 0) {
+        Bytes data = { 0 };
+        uint8_t hash[HASH_MAX_SIZE];
+        if (copy_buffer_source(ctx, argv[1], &data) == 0 &&
+            digest(ctx, params.algorithm, &data, hash) == 0)
+            result = JS_NewArrayBufferCopy(ctx, hash, HASH(params.algorithm).size);
+        bytes_free(ctx, &data);
+        params_free(ctx, &params);
+    }
+    JS_FreeValue(ctx, identifier);
+    return result;
+}
+
+static JSValue subtle_generate_key(JSContext *ctx, JSValueConst *argv) {
+    JSValue identifier = to_algorithm_identifier(ctx, argv[0]);
+    if (JS_IsException(identifier)) return identifier;
+    JSValue result = JS_EXCEPTION;
+    int extractable = JS_ToBool(ctx, argv[1]);
+    uint32_t usages;
+    Params params;
+    if (to_usages(ctx, argv[2], &usages) == 0 &&
+        normalize_algorithm(ctx, identifier, OP_GENERATE_KEY, &params) == 0) {
+        result = perform_generate_key(ctx, &params, extractable, usages);
+        params_free(ctx, &params);
+    }
+    JS_FreeValue(ctx, identifier);
+    return result;
+}
+
+/* The get key length operations. -1 means null, -2 means exception. */
+static int64_t get_key_length(JSContext *ctx, const Params *params) {
+    if (is_aes(params->algorithm))
+        return check_aes_length(ctx, params->length) < 0 ? -2 : (int64_t)params->length;
+    if (params->algorithm != ALG_HMAC) return -1;
+    if (!params->has_length) return HASH(params->hash).block_size * 8;
+    if (params->length == 0) {
+        type_error(ctx, "HMAC key length must not be zero");
+        return -2;
+    }
+    return params->length;
+}
+
+static JSValue subtle_derive_key(JSContext *ctx, JSValueConst *argv) {
+    JSValue result = JS_EXCEPTION, derived_type = JS_UNDEFINED;
+    JSValue identifier = to_algorithm_identifier(ctx, argv[0]);
+    if (JS_IsException(identifier)) return identifier;
+    Params params = { .public_key = JS_UNDEFINED };
+    Params import_params = { .public_key = JS_UNDEFINED };
+    Params length_params = { .public_key = JS_UNDEFINED };
+    Bytes secret = { 0 };
+    uint32_t usages;
+    CryptoKey *key = to_key(ctx, argv[1]);
+    if (!key) goto done;
+    derived_type = to_algorithm_identifier(ctx, argv[2]);
+    if (JS_IsException(derived_type)) goto done;
+    int extractable = JS_ToBool(ctx, argv[3]);
+    if (to_usages(ctx, argv[4], &usages) < 0 ||
+        normalize_algorithm(ctx, identifier, OP_DERIVE_BITS, &params) < 0 ||
+        normalize_algorithm(ctx, derived_type, OP_IMPORT_KEY, &import_params) < 0 ||
+        normalize_algorithm(ctx, derived_type, OP_GET_KEY_LENGTH, &length_params) < 0 ||
+        check_key(ctx, key, &params, USAGE_DERIVE_KEY) < 0)
+        goto done;
+    int64_t length = get_key_length(ctx, &length_params);
+    if (length < -1 || perform_derive_bits(ctx, &params, key, length, &secret) < 0) goto done;
+    result = perform_import_key(ctx, &import_params, FORMAT_RAW, &secret, NULL, extractable, usages);
+done:
+    bytes_free(ctx, &secret);
+    params_free(ctx, &params);
+    params_free(ctx, &import_params);
+    params_free(ctx, &length_params);
+    JS_FreeValue(ctx, derived_type);
+    JS_FreeValue(ctx, identifier);
+    return result;
+}
+
+static JSValue subtle_derive_bits(JSContext *ctx, int argc, JSValueConst *argv) {
+    JSValue identifier = to_algorithm_identifier(ctx, argv[0]);
+    if (JS_IsException(identifier)) return identifier;
+    Bytes out = { 0 };
+    Params params;
+    int status = -1;
+    int64_t length = -1; /* optional [EnforceRange] unsigned long? length = null */
+    CryptoKey *key = to_key(ctx, argv[1]);
+    if (!key) goto done;
+    if (argc > 2 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) {
+        uint32_t value;
+        if (to_integer(ctx, argv[2], UINT32_MAX, &value) < 0) goto done;
+        length = value;
+    }
+    if (normalize_algorithm(ctx, identifier, OP_DERIVE_BITS, &params) == 0) {
+        if (check_key(ctx, key, &params, USAGE_DERIVE_BITS) == 0)
+            status = perform_derive_bits(ctx, &params, key, length, &out);
+        params_free(ctx, &params);
+    }
+done:
+    JS_FreeValue(ctx, identifier);
+    if (status == 0) return bytes_to_array_buffer(ctx, &out);
+    bytes_free(ctx, &out);
+    return JS_EXCEPTION;
+}
+
+static int to_format(JSContext *ctx, JSValueConst value) {
+    return to_enum(ctx, value, format_names, countof(format_names), "Invalid key format");
+}
+
+static JSValue subtle_import_key(JSContext *ctx, JSValueConst *argv) {
+    int format = to_format(ctx, argv[0]);
+    if (format < 0) return JS_EXCEPTION;
+    /* (BufferSource or JsonWebKey) keyData */
+    Jwk jwk = { 0 };
+    int is_buffer = is_buffer_source(ctx, argv[1]);
+    if (!is_buffer && to_jwk(ctx, argv[1], 0, &jwk) < 0) return JS_EXCEPTION;
+
+    JSValue result = JS_EXCEPTION;
+    Bytes data = { 0 };
+    uint32_t usages;
+    Params params;
+    JSValue identifier = to_algorithm_identifier(ctx, argv[2]);
+    if (JS_IsException(identifier)) goto done;
+    int extractable = JS_ToBool(ctx, argv[3]);
+    if (to_usages(ctx, argv[4], &usages) < 0 ||
+        normalize_algorithm(ctx, identifier, OP_IMPORT_KEY, &params) < 0)
+        goto done;
+    if (is_buffer == (format == FORMAT_JWK))
+        type_error(ctx, "The key data does not match the key format");
+    else if (!is_buffer || copy_buffer_source(ctx, argv[1], &data) == 0)
+        result = perform_import_key(ctx, &params, format, &data, &jwk, extractable, usages);
+    params_free(ctx, &params);
+done:
+    bytes_free(ctx, &data);
+    JS_FreeValue(ctx, identifier);
+    jwk_free(ctx, &jwk);
+    return result;
+}
+
+static JSValue subtle_export_key(JSContext *ctx, JSValueConst *argv) {
+    int format = to_format(ctx, argv[0]);
+    if (format < 0) return JS_EXCEPTION;
+    CryptoKey *key = to_key(ctx, argv[1]);
+    if (!key || check_exportable(ctx, key) < 0) return JS_EXCEPTION;
+    if (format == FORMAT_JWK) {
+        JwkOutput jwk;
+        if (export_jwk(ctx, key, &jwk) < 0) return JS_EXCEPTION;
+        JSValue result = jwk_output_to_js(ctx, &jwk);
+        jwk_output_free(ctx, &jwk);
         return result;
     }
-
-    /* Symmetric key */
-    CryptoKeyData *kd = js_mallocz(ctx, sizeof(CryptoKeyData));
-    kd->key_id = key_id;
-    kd->algorithm = alg_id;
-    size_t nlen = strlen(alg_name);
-    kd->alg_name = js_malloc(ctx, nlen + 1);
-    memcpy(kd->alg_name, alg_name, nlen + 1);
-    kd->extractable = extractable;
-    kd->psa_usage_flags = usage_flags;
-    kd->psa_alg = final_alg;
-    kd->key_type = final_type;
-    kd->key_bits = key_bits;
-    kd->hash_alg = hash_alg;
-    kd->usages_array = usages_from_flags(ctx, usage_flags);
-
-    JS_FreeCString(ctx, alg_name);
-    if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-
-    JSValue key_obj = make_cryptokey(ctx, kd);
-    JSValue result = JS_NewSettledPromise(ctx, false, key_obj);
-    JS_FreeValue(ctx, key_obj);
-    return result;
+    Bytes out = { 0 };
+    return export_bytes(ctx, key, format, &out) < 0 ? JS_EXCEPTION
+                                                    : bytes_to_array_buffer(ctx, &out);
 }
 
-/* ================================================================
- * SubtleCrypto.importKey(format, keyData, algorithm, extractable, keyUsages)
- * Supported formats: "raw", "pkcs8", "spki"
- * ================================================================ */
-
-static JSValue js_subtle_importKey(JSContext *ctx, JSValueConst this_val,
-                                    int argc, JSValueConst *argv) {
-    if (argc < 5)
-        return new_rejected_promise(ctx, "importKey requires 5 arguments");
-
-    const char *format = JS_ToCString(ctx, argv[0]);
-    if (!format) return new_rejected_promise(ctx, "Invalid format");
-
-    JSValue alg_obj = argv[2];
-    int extractable = JS_ToBool(ctx, argv[3]);
-    JSValue usages_arr = argv[4];
-
-    JSValue free_val;
-    const char *alg_name = get_algorithm_name(ctx, alg_obj, &free_val);
-    if (!alg_name) {
-        JS_FreeCString(ctx, format);
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid algorithm");
+/* Normalize for `op`, or for `fallback` if that fails for any catchable reason. */
+static int normalize_with_fallback(JSContext *ctx, JSValueConst identifier, int op, int fallback,
+                                   Params *out) {
+    if (normalize_algorithm(ctx, identifier, op, out) == 0) return 0;
+    JSValue error = JS_GetException(ctx);
+    if (JS_IsUncatchableError(error)) {
+        JS_Throw(ctx, error);
+        return -1;
     }
+    JS_FreeValue(ctx, error);
+    return normalize_algorithm(ctx, identifier, fallback, out);
+}
 
-    int ok;
-    uint32_t usage_flags = parse_key_usages(ctx, usages_arr, &ok);
-    if (!ok) {
-        JS_FreeCString(ctx, format);
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid key usages");
-    }
+static JSValue subtle_wrap_key(JSContext *ctx, JSValueConst *argv) {
+    int format = to_format(ctx, argv[0]);
+    if (format < 0) return JS_EXCEPTION;
+    CryptoKey *key = to_key(ctx, argv[1]);
+    CryptoKey *wrapping_key = key ? to_key(ctx, argv[2]) : NULL;
+    if (!wrapping_key) return JS_EXCEPTION;
+    JSValue identifier = to_algorithm_identifier(ctx, argv[3]);
+    if (JS_IsException(identifier)) return identifier;
 
-    /* Get key data bytes */
-    size_t data_len;
-    JSValue data_free;
-    uint8_t *data = get_buffer_data(ctx, argv[1], &data_len, &data_free);
-    if (!data) {
-        JS_FreeCString(ctx, format);
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid key data");
-    }
-
-    /* Resolve algorithm and key type */
-    int alg_id = 0;
-    int hash_alg = 0;
-    psa_key_type_t key_type = PSA_KEY_TYPE_NONE;
-    psa_algorithm_t psa_alg = PSA_ALG_NONE;
-    size_t key_bits_hint = 0;
-    char *curve_name = NULL;
-
-    if (str_eq_nocase(alg_name, "HMAC")) {
-        alg_id = ALG_HMAC;
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
-        if (!hash_alg) {
-            JS_FreeCString(ctx, format); JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            return new_rejected_promise(ctx, "HMAC importKey requires hash");
-        }
-        key_type = PSA_KEY_TYPE_HMAC;
-        psa_alg = PSA_ALG_HMAC(hash_to_psa(hash_alg));
-    }
-    else if (str_eq_nocase(alg_name, "AES-CBC")) {
-        alg_id = ALG_AES_CBC; key_type = PSA_KEY_TYPE_AES; psa_alg = PSA_ALG_CBC_NO_PADDING;
-    }
-    else if (str_eq_nocase(alg_name, "AES-CTR")) {
-        alg_id = ALG_AES_CTR; key_type = PSA_KEY_TYPE_AES; psa_alg = PSA_ALG_CTR;
-    }
-    else if (str_eq_nocase(alg_name, "AES-GCM")) {
-        alg_id = ALG_AES_GCM; key_type = PSA_KEY_TYPE_AES; psa_alg = PSA_ALG_GCM;
-    }
-    else if (str_eq_nocase(alg_name, "AES-KW")) {
-        alg_id = ALG_AES_KW; key_type = PSA_KEY_TYPE_AES; psa_alg = PSA_ALG_ECB_NO_PADDING;
-    }
-    else if (str_eq_nocase(alg_name, "RSASSA-PKCS1-v1_5") ||
-             str_eq_nocase(alg_name, "RSA-PSS") ||
-             str_eq_nocase(alg_name, "RSA-OAEP")) {
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
-        psa_algorithm_t ph = hash_alg ? hash_to_psa(hash_alg) : PSA_ALG_SHA_256;
-        if (str_eq_nocase(alg_name, "RSASSA-PKCS1-v1_5")) {
-            alg_id = ALG_RSASSA_PKCS1_V1_5; psa_alg = PSA_ALG_RSA_PKCS1V15_SIGN(ph);
-        } else if (str_eq_nocase(alg_name, "RSA-PSS")) {
-            alg_id = ALG_RSA_PSS; psa_alg = PSA_ALG_RSA_PSS(ph);
+    int status = -1;
+    Bytes bytes = { 0 }, out = { 0 };
+    Params params;
+    if (normalize_with_fallback(ctx, identifier, OP_WRAP_KEY, OP_ENCRYPT, &params) < 0) goto done;
+    if (check_key(ctx, wrapping_key, &params, USAGE_WRAP) == 0 && check_exportable(ctx, key) == 0) {
+        if (format == FORMAT_JWK) {
+            JwkOutput jwk;
+            status = export_jwk(ctx, key, &jwk);
+            if (status == 0) {
+                status = bytes_alloc(ctx, &bytes, jwk_output_write_json(&jwk, NULL));
+                if (status == 0) jwk_output_write_json(&jwk, (char *)bytes.data);
+                jwk_output_free(ctx, &jwk);
+            }
         } else {
-            alg_id = ALG_RSA_OAEP; psa_alg = PSA_ALG_RSA_OAEP(ph);
+            status = export_bytes(ctx, key, format, &bytes);
         }
-        /* key_type depends on format */
-        if (strcmp(format, "pkcs8") == 0)
-            key_type = PSA_KEY_TYPE_RSA_KEY_PAIR;
-        else if (strcmp(format, "spki") == 0)
-            key_type = PSA_KEY_TYPE_RSA_PUBLIC_KEY;
-        else
-            key_type = PSA_KEY_TYPE_RSA_KEY_PAIR; /* raw not typical for RSA */
+        if (status == 0) status = perform_cipher(ctx, &params, wrapping_key, 1, &bytes, &out);
     }
-    else if (str_eq_nocase(alg_name, "ECDSA") || str_eq_nocase(alg_name, "ECDH")) {
-        alg_id = str_eq_nocase(alg_name, "ECDSA") ? ALG_ECDSA : ALG_ECDH;
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
+    params_free(ctx, &params);
+done:
+    JS_FreeValue(ctx, identifier);
+    bytes_free(ctx, &bytes);
+    if (status == 0) return bytes_to_array_buffer(ctx, &out);
+    bytes_free(ctx, &out);
+    return JS_EXCEPTION;
+}
 
-        JSValue curve_val = JS_GetPropertyStr(ctx, alg_obj, "namedCurve");
-        const char *cs = JS_ToCString(ctx, curve_val);
-        JS_FreeValue(ctx, curve_val);
-        psa_ecc_family_t family;
-        size_t bits;
-        if (!cs || !resolve_named_curve(cs, &family, &bits)) {
-            if (cs) JS_FreeCString(ctx, cs);
-            JS_FreeCString(ctx, format); JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            return new_rejected_promise(ctx, "Unsupported curve for ECDSA/ECDH importKey");
-        }
-        size_t cnlen = strlen(cs);
-        curve_name = js_malloc(ctx, cnlen + 1);
-        if (curve_name) { memcpy(curve_name, cs, cnlen); curve_name[cnlen] = '\0'; }
-        JS_FreeCString(ctx, cs);
-        key_bits_hint = bits;
+static JSValue subtle_unwrap_key(JSContext *ctx, JSValueConst *argv) {
+    int format = to_format(ctx, argv[0]);
+    if (format < 0 ||
+        require_buffer_source(ctx, argv[1], "The wrapped key is not a BufferSource") < 0)
+        return JS_EXCEPTION;
+    CryptoKey *unwrapping_key = to_key(ctx, argv[2]);
+    if (!unwrapping_key) return JS_EXCEPTION;
 
-        if (strcmp(format, "pkcs8") == 0 || strcmp(format, "raw") == 0)
-            key_type = PSA_KEY_TYPE_ECC_KEY_PAIR(family);
-        else if (strcmp(format, "spki") == 0)
-            key_type = PSA_KEY_TYPE_ECC_PUBLIC_KEY(family);
-        else
-            key_type = PSA_KEY_TYPE_ECC_KEY_PAIR(family);
-
-        if (alg_id == ALG_ECDSA) {
-            psa_algorithm_t h = hash_alg ? hash_to_psa(hash_alg) : PSA_ALG_ANY_HASH;
-            psa_alg = PSA_ALG_ECDSA(h);
-        } else {
-            psa_alg = PSA_ALG_ECDH;
-        }
-    }
-    else if (str_eq_nocase(alg_name, "Ed25519")) {
-        alg_id = ALG_ED25519;
-        key_bits_hint = 255;
-        psa_alg = PSA_ALG_PURE_EDDSA;
-        if (strcmp(format, "pkcs8") == 0 || strcmp(format, "raw") == 0)
-            key_type = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_TWISTED_EDWARDS);
-        else
-            key_type = PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_TWISTED_EDWARDS);
-    }
-    else if (str_eq_nocase(alg_name, "X25519")) {
-        alg_id = ALG_X25519;
-        key_bits_hint = 255;
-        psa_alg = PSA_ALG_ECDH;
-        if (strcmp(format, "pkcs8") == 0 || strcmp(format, "raw") == 0)
-            key_type = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY);
-        else
-            key_type = PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_MONTGOMERY);
-    }
-    else if (str_eq_nocase(alg_name, "HKDF")) {
-        alg_id = ALG_HKDF;
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
-        key_type = PSA_KEY_TYPE_DERIVE;
-        psa_alg = PSA_ALG_HKDF(hash_alg ? hash_to_psa(hash_alg) : PSA_ALG_SHA_256);
-    }
-    else if (str_eq_nocase(alg_name, "PBKDF2")) {
-        alg_id = ALG_PBKDF2;
-        hash_alg = get_hash_from_algorithm(ctx, alg_obj);
-        key_type = PSA_KEY_TYPE_PASSWORD;
-        psa_alg = PSA_ALG_PBKDF2_HMAC(hash_alg ? hash_to_psa(hash_alg) : PSA_ALG_SHA_256);
-    }
-    else {
-        JS_FreeCString(ctx, format); JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-        return new_rejected_promise(ctx, "Unsupported algorithm for importKey");
-    }
-
-    /* Set up PSA attributes and import */
-    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_type(&attributes, key_type);
-    psa_set_key_algorithm(&attributes, psa_alg);
-    uint32_t uf = usage_flags;
-    if (extractable) uf |= PSA_KEY_USAGE_EXPORT;
-    psa_set_key_usage_flags(&attributes, uf);
-    if (key_bits_hint > 0)
-        psa_set_key_bits(&attributes, key_bits_hint);
-
-    psa_key_id_t key_id = 0;
-    psa_status_t status = psa_import_key(&attributes, data, data_len, &key_id);
-    if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-
-    if (status != PSA_SUCCESS) {
-        JS_FreeCString(ctx, format); JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        if (curve_name) js_free(ctx, curve_name);
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "importKey failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
-    }
-
-    /* Read back actual attributes */
-    psa_key_attributes_t ka = PSA_KEY_ATTRIBUTES_INIT;
-    psa_get_key_attributes(key_id, &ka);
-    psa_key_type_t actual_type = psa_get_key_type(&ka);
-    size_t actual_bits = psa_get_key_bits(&ka);
-    psa_reset_key_attributes(&ka);
-
-    CryptoKeyData *kd = js_mallocz(ctx, sizeof(CryptoKeyData));
-    kd->key_id = key_id;
-    kd->algorithm = alg_id;
-    size_t nlen = strlen(alg_name);
-    kd->alg_name = js_malloc(ctx, nlen + 1);
-    memcpy(kd->alg_name, alg_name, nlen + 1);
-    kd->extractable = extractable;
-    kd->psa_usage_flags = usage_flags;
-    kd->psa_alg = psa_alg;
-    kd->key_type = actual_type;
-    kd->key_bits = actual_bits;
-    kd->hash_alg = hash_alg;
-    kd->named_curve = curve_name;
-    kd->usages_array = usages_from_flags(ctx, usage_flags);
-
-    JS_FreeCString(ctx, format);
-    JS_FreeCString(ctx, alg_name);
-    if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-
-    JSValue key_obj = make_cryptokey(ctx, kd);
-    JSValue result = JS_NewSettledPromise(ctx, false, key_obj);
-    JS_FreeValue(ctx, key_obj);
+    JSValue result = JS_EXCEPTION, key_identifier = JS_UNDEFINED;
+    JSValue identifier = to_algorithm_identifier(ctx, argv[3]);
+    if (JS_IsException(identifier)) return identifier;
+    Params params = { .public_key = JS_UNDEFINED }, key_params = { .public_key = JS_UNDEFINED };
+    Bytes wrapped = { 0 }, bytes = { 0 };
+    Jwk jwk = { 0 };
+    uint32_t usages;
+    key_identifier = to_algorithm_identifier(ctx, argv[4]);
+    if (JS_IsException(key_identifier)) goto done;
+    int extractable = JS_ToBool(ctx, argv[5]);
+    if (to_usages(ctx, argv[6], &usages) < 0 ||
+        normalize_with_fallback(ctx, identifier, OP_UNWRAP_KEY, OP_DECRYPT, &params) < 0 ||
+        normalize_algorithm(ctx, key_identifier, OP_IMPORT_KEY, &key_params) < 0 ||
+        copy_buffer_source(ctx, argv[1], &wrapped) < 0 ||
+        check_key(ctx, unwrapping_key, &params, USAGE_UNWRAP) < 0 ||
+        perform_cipher(ctx, &params, unwrapping_key, 0, &wrapped, &bytes) < 0)
+        goto done;
+    if (format == FORMAT_JWK && parse_jwk(ctx, &bytes, &jwk) < 0) goto done;
+    result = perform_import_key(ctx, &key_params, format, &bytes, &jwk, extractable, usages);
+done:
+    jwk_free(ctx, &jwk);
+    bytes_free(ctx, &wrapped);
+    bytes_free(ctx, &bytes);
+    params_free(ctx, &params);
+    params_free(ctx, &key_params);
+    JS_FreeValue(ctx, key_identifier);
+    JS_FreeValue(ctx, identifier);
     return result;
 }
 
-/* ================================================================
- * SubtleCrypto.exportKey(format, key)
- * Supported formats: "raw", "pkcs8", "spki"
- * ================================================================ */
+static const uint8_t required_arguments[] = {
+    [METHOD_ENCRYPT] = 3, [METHOD_DECRYPT] = 3, [METHOD_SIGN] = 3, [METHOD_VERIFY] = 4,
+    [METHOD_DIGEST] = 2, [METHOD_GENERATE_KEY] = 3, [METHOD_DERIVE_KEY] = 5,
+    [METHOD_DERIVE_BITS] = 2, [METHOD_IMPORT_KEY] = 5, [METHOD_EXPORT_KEY] = 2,
+    [METHOD_WRAP_KEY] = 4, [METHOD_UNWRAP_KEY] = 7,
+};
 
-static JSValue js_subtle_exportKey(JSContext *ctx, JSValueConst this_val,
-                                    int argc, JSValueConst *argv) {
-    if (argc < 2)
-        return new_rejected_promise(ctx, "exportKey requires 2 arguments");
-
-    const char *format = JS_ToCString(ctx, argv[0]);
-    if (!format) return new_rejected_promise(ctx, "Invalid format");
-
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!kd) {
-        JS_FreeCString(ctx, format);
-        return new_rejected_promise(ctx, "Second argument must be a CryptoKey");
-    }
-
-    if (!kd->extractable) {
-        JS_FreeCString(ctx, format);
-        return new_rejected_promise(ctx, "Key is not extractable");
-    }
-
-    uint8_t buf[4096]; /* enough for most keys */
-    size_t out_len = 0;
-    psa_status_t status;
-
-    if (strcmp(format, "raw") == 0) {
-        status = psa_export_key(kd->key_id, buf, sizeof(buf), &out_len);
-    } else if (strcmp(format, "spki") == 0) {
-        status = psa_export_public_key(kd->key_id, buf, sizeof(buf), &out_len);
-    } else if (strcmp(format, "pkcs8") == 0) {
-        status = psa_export_key(kd->key_id, buf, sizeof(buf), &out_len);
+/* All errors, including Web IDL conversion errors, reject the returned promise. */
+static JSValue js_subtle_method(JSContext *ctx, JSValueConst this_val, int argc,
+                                JSValueConst *argv, int method) {
+    JSValue result = JS_EXCEPTION;
+    if (JS_GetClassID(this_val) != js_subtle_class_id) {
+        type_error(ctx, "Illegal invocation");
+    } else if (argc < required_arguments[method]) {
+        type_error(ctx, "Not enough arguments");
     } else {
-        JS_FreeCString(ctx, format);
-        return new_rejected_promise(ctx, "Unsupported export format (use 'raw', 'pkcs8', or 'spki')");
+        switch (method) {
+        case METHOD_ENCRYPT:
+        case METHOD_DECRYPT:
+        case METHOD_SIGN: result = subtle_transform(ctx, argv, method); break;
+        case METHOD_VERIFY: result = subtle_verify(ctx, argv); break;
+        case METHOD_DIGEST: result = subtle_digest(ctx, argv); break;
+        case METHOD_GENERATE_KEY: result = subtle_generate_key(ctx, argv); break;
+        case METHOD_DERIVE_KEY: result = subtle_derive_key(ctx, argv); break;
+        case METHOD_DERIVE_BITS: result = subtle_derive_bits(ctx, argc, argv); break;
+        case METHOD_IMPORT_KEY: result = subtle_import_key(ctx, argv); break;
+        case METHOD_EXPORT_KEY: result = subtle_export_key(ctx, argv); break;
+        case METHOD_WRAP_KEY: result = subtle_wrap_key(ctx, argv); break;
+        case METHOD_UNWRAP_KEY: result = subtle_unwrap_key(ctx, argv); break;
+        }
     }
-
-    JS_FreeCString(ctx, format);
-
-    if (status != PSA_SUCCESS) {
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "exportKey failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
+    int rejected = JS_IsException(result);
+    if (rejected) {
+        result = JS_GetException(ctx);
+        /* Running out of memory or being interrupted is not a crypto error. */
+        if (JS_IsUncatchableError(result)) return JS_Throw(ctx, result);
     }
-
-    JSValue ab = JS_NewArrayBufferCopy(ctx, buf, out_len);
-    JSValue result = JS_NewSettledPromise(ctx, false, ab);
-    JS_FreeValue(ctx, ab);
-    return result;
+    JSValue promise = JS_NewSettledPromise(ctx, rejected, result);
+    JS_FreeValue(ctx, result);
+    return promise;
 }
 
 /* ================================================================
- * SubtleCrypto.sign(algorithm, key, data)
+ * Crypto (10)
  * ================================================================ */
 
-static JSValue js_subtle_sign(JSContext *ctx, JSValueConst this_val,
-                               int argc, JSValueConst *argv) {
-    if (argc < 3)
-        return new_rejected_promise(ctx, "sign requires 3 arguments");
+static JSValue subtle_instance = JS_UNDEFINED;
 
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!kd) return new_rejected_promise(ctx, "Second argument must be a CryptoKey");
+static int require_crypto(JSContext *ctx, JSValueConst this_val) {
+    return JS_GetClassID(this_val) == js_crypto_class_id ? 0
+                                                         : type_error(ctx, "Illegal invocation");
+}
 
-    size_t data_len;
-    JSValue data_free;
-    uint8_t *data = get_buffer_data(ctx, argv[2], &data_len, &data_free);
-    if (!data) {
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid data for sign");
+static JSValue js_crypto_get_subtle(JSContext *ctx, JSValueConst this_val) {
+    if (require_crypto(ctx, this_val) < 0) return JS_EXCEPTION;
+    return JS_DupValue(ctx, subtle_instance);
+}
+
+static JSValue js_crypto_getRandomValues(JSContext *ctx, JSValueConst this_val, int argc,
+                                         JSValueConst *argv) {
+    if (require_crypto(ctx, this_val) < 0) return JS_EXCEPTION;
+    JSValue array = argc > 0 ? argv[0] : JS_UNDEFINED;
+    if (JS_IsArrayBuffer(array) || !is_buffer_source(ctx, array))
+        return JS_ThrowTypeError(ctx, "Argument is not an ArrayBufferView");
+    int type = JS_GetTypedArrayType(array);
+    if (type < 0 || type == JS_TYPED_ARRAY_FLOAT16 || type == JS_TYPED_ARRAY_FLOAT32 ||
+        type == JS_TYPED_ARRAY_FLOAT64) {
+        fail(ctx, "TypeMismatchError", "Argument must be an integer typed array");
+        return JS_EXCEPTION;
     }
-
-    /* Determine PSA algorithm to use.
-     * For ECDSA/RSA: the sign() algorithm param may specify the hash
-     * (e.g. { name: 'ECDSA', hash: 'SHA-256' }). If the key was generated
-     * with ANY_HASH wildcard, we need to construct the concrete algorithm. */
-    psa_algorithm_t sign_alg = kd->psa_alg;
-    {
-        JSValue alg_param = argv[0];
-        int h = 0;
-        if (JS_IsObject(alg_param))
-            h = get_hash_from_algorithm(ctx, alg_param);
-        if (h && (kd->algorithm == ALG_ECDSA || kd->algorithm == ALG_RSASSA_PKCS1_V1_5 || kd->algorithm == ALG_RSA_PSS)) {
-            psa_algorithm_t ph = hash_to_psa(h);
-            switch (kd->algorithm) {
-            case ALG_ECDSA:              sign_alg = PSA_ALG_ECDSA(ph); break;
-            case ALG_RSASSA_PKCS1_V1_5:  sign_alg = PSA_ALG_RSA_PKCS1V15_SIGN(ph); break;
-            case ALG_RSA_PSS:            sign_alg = PSA_ALG_RSA_PSS(ph); break;
-            }
-        }
+    size_t size;
+    int err;
+    uint8_t *data = qjs_get_bytes(&array, &size, &err);
+    if (err) size = 0;
+    if (size > 65536) {
+        fail(ctx, "QuotaExceededError", "At most 65536 random bytes can be requested at once");
+        return JS_EXCEPTION;
     }
-
-    uint8_t sig_buf[PSA_SIGNATURE_MAX_SIZE];
-    size_t sig_len = 0;
-    psa_status_t status;
-
-    /* HMAC uses MAC operations, not signature operations */
-    if (kd->algorithm == ALG_HMAC) {
-        uint8_t mac_buf[PSA_MAC_MAX_SIZE];
-        size_t mac_len = 0;
-        status = psa_mac_compute(kd->key_id, sign_alg,
-                                  data, data_len,
-                                  mac_buf, sizeof(mac_buf), &mac_len);
-        if (status == PSA_SUCCESS) {
-            memcpy(sig_buf, mac_buf, mac_len);
-            sig_len = mac_len;
-        }
-    } else {
-        /* Use sign_message for algorithms that hash internally */
-        status = psa_sign_message(kd->key_id, sign_alg,
-                                   data, data_len,
-                                   sig_buf, sizeof(sig_buf), &sig_len);
+    if (size > 0 && __wasi_random_get(data, size) != 0) {
+        operation_error(ctx);
+        return JS_EXCEPTION;
     }
+    return JS_DupValue(ctx, array);
+}
 
-    if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-
-    if (status != PSA_SUCCESS) {
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "sign failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
+static JSValue js_crypto_randomUUID(JSContext *ctx, JSValueConst this_val, int argc,
+                                    JSValueConst *argv) {
+    if (require_crypto(ctx, this_val) < 0) return JS_EXCEPTION;
+    uint8_t bytes[16];
+    if (__wasi_random_get(bytes, sizeof(bytes)) != 0) {
+        operation_error(ctx);
+        return JS_EXCEPTION;
     }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; /* version 4 */
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; /* variant 1 */
 
-    JSValue ab = JS_NewArrayBufferCopy(ctx, sig_buf, sig_len);
-    JSValue result = JS_NewSettledPromise(ctx, false, ab);
-    JS_FreeValue(ctx, ab);
-    return result;
+    static const char hex[] = "0123456789abcdef";
+    char uuid[36];
+    int at = 0;
+    for (int i = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) uuid[at++] = '-';
+        uuid[at++] = hex[bytes[i] >> 4];
+        uuid[at++] = hex[bytes[i] & 0x0f];
+    }
+    return JS_NewStringLen(ctx, uuid, sizeof(uuid));
 }
 
 /* ================================================================
- * SubtleCrypto.verify(algorithm, key, signature, data)
+ * Classes and extension entry point
  * ================================================================ */
 
-static JSValue js_subtle_verify(JSContext *ctx, JSValueConst this_val,
-                                 int argc, JSValueConst *argv) {
-    if (argc < 4)
-        return new_rejected_promise(ctx, "verify requires 4 arguments");
-
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!kd) return new_rejected_promise(ctx, "Second argument must be a CryptoKey");
-
-    size_t sig_len;
-    JSValue sig_free;
-    uint8_t *sig = get_buffer_data(ctx, argv[2], &sig_len, &sig_free);
-    if (!sig) {
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid signature data");
-    }
-
-    size_t data_len;
-    JSValue data_free;
-    uint8_t *data = get_buffer_data(ctx, argv[3], &data_len, &data_free);
-    if (!data) {
-        if (!JS_IsUndefined(sig_free)) JS_FreeValue(ctx, sig_free);
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid data for verify");
-    }
-
-    psa_algorithm_t verify_alg = kd->psa_alg;
-    /* Resolve concrete hash from algorithm param if needed */
-    {
-        JSValue alg_param = argv[0];
-        int h = 0;
-        if (JS_IsObject(alg_param))
-            h = get_hash_from_algorithm(ctx, alg_param);
-        if (h && (kd->algorithm == ALG_ECDSA || kd->algorithm == ALG_RSASSA_PKCS1_V1_5 || kd->algorithm == ALG_RSA_PSS)) {
-            psa_algorithm_t ph = hash_to_psa(h);
-            switch (kd->algorithm) {
-            case ALG_ECDSA:              verify_alg = PSA_ALG_ECDSA(ph); break;
-            case ALG_RSASSA_PKCS1_V1_5:  verify_alg = PSA_ALG_RSA_PKCS1V15_SIGN(ph); break;
-            case ALG_RSA_PSS:            verify_alg = PSA_ALG_RSA_PSS(ph); break;
-            }
-        }
-    }
-    psa_status_t status;
-
-    /* HMAC uses MAC verification, not signature verification */
-    if (kd->algorithm == ALG_HMAC) {
-        status = psa_mac_verify(kd->key_id, verify_alg,
-                                 data, data_len,
-                                 sig, sig_len);
-    } else {
-        status = psa_verify_message(kd->key_id, verify_alg,
-                                     data, data_len,
-                                     sig, sig_len);
-    }
-
-    if (!JS_IsUndefined(sig_free)) JS_FreeValue(ctx, sig_free);
-    if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-
-    JSValue bool_val = JS_NewBool(ctx, status == PSA_SUCCESS);
-    JSValue result = JS_NewSettledPromise(ctx, false, bool_val);
-    JS_FreeValue(ctx, bool_val);
-    return result;
-}
-
-/* ================================================================
- * SubtleCrypto.encrypt(algorithm, key, data)
- * Supports: AES-CBC, AES-CTR, AES-GCM, RSA-OAEP
- * ================================================================ */
-
-static JSValue js_subtle_encrypt(JSContext *ctx, JSValueConst this_val,
-                                  int argc, JSValueConst *argv) {
-    if (argc < 3)
-        return new_rejected_promise(ctx, "encrypt requires 3 arguments");
-
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!kd) return new_rejected_promise(ctx, "Second argument must be a CryptoKey");
-
-    size_t data_len;
-    JSValue data_free;
-    uint8_t *data = get_buffer_data(ctx, argv[2], &data_len, &data_free);
-    if (!data) {
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid plaintext data");
-    }
-
-    JSValue alg_obj = argv[0];
-    size_t out_max = data_len + 256; /* padding + tag overhead */
-    uint8_t *out_buf = js_malloc(ctx, out_max);
-    if (!out_buf) {
-        if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-        return new_rejected_promise(ctx, "Out of memory");
-    }
-
-    size_t out_len = 0;
-    psa_status_t status;
-
-    switch (kd->algorithm) {
-    case ALG_AES_GCM: {
-        /* Get IV/nonce */
-        JSValue iv_val = JS_GetPropertyStr(ctx, alg_obj, "iv");
-        size_t iv_len;
-        JSValue iv_free;
-        uint8_t *iv = get_buffer_data(ctx, iv_val, &iv_len, &iv_free);
-        JS_FreeValue(ctx, iv_val);
-        if (!iv) {
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            JSValue exc = JS_GetException(ctx);
-            JS_FreeValue(ctx, exc);
-            return new_rejected_promise(ctx, "AES-GCM encrypt requires 'iv'");
-        }
-
-        /* Get optional additionalData */
-        JSValue ad_val = JS_GetPropertyStr(ctx, alg_obj, "additionalData");
-        uint8_t *ad = NULL;
-        size_t ad_len = 0;
-        JSValue ad_free = JS_UNDEFINED;
-        if (!JS_IsUndefined(ad_val) && !JS_IsNull(ad_val)) {
-            ad = get_buffer_data(ctx, ad_val, &ad_len, &ad_free);
-        }
-        JS_FreeValue(ctx, ad_val);
-
-        /* tagLength (default 128 bits) */
-        JSValue tl_val = JS_GetPropertyStr(ctx, alg_obj, "tagLength");
-        uint32_t tag_bits = 128;
-        if (!JS_IsUndefined(tl_val) && !JS_IsException(tl_val))
-            JS_ToUint32(ctx, &tag_bits, tl_val);
-        JS_FreeValue(ctx, tl_val);
-
-        /* Use PSA AEAD */
-        out_max = data_len + (tag_bits / 8) + 16;
-        uint8_t *new_buf = js_realloc(ctx, out_buf, out_max);
-        if (!new_buf) {
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-            if (!JS_IsUndefined(ad_free)) JS_FreeValue(ctx, ad_free);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            return new_rejected_promise(ctx, "Out of memory");
-        }
-        out_buf = new_buf;
-
-        status = psa_aead_encrypt(kd->key_id, PSA_ALG_GCM,
-                                   iv, iv_len,
-                                   ad, ad_len,
-                                   data, data_len,
-                                   out_buf, out_max, &out_len);
-
-        if (!JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-        if (!JS_IsUndefined(ad_free)) JS_FreeValue(ctx, ad_free);
-        break;
-    }
-
-    case ALG_AES_CBC: {
-        JSValue iv_val = JS_GetPropertyStr(ctx, alg_obj, "iv");
-        size_t iv_len;
-        JSValue iv_free;
-        uint8_t *iv = get_buffer_data(ctx, iv_val, &iv_len, &iv_free);
-        JS_FreeValue(ctx, iv_val);
-        if (!iv || iv_len != 16) {
-            if (iv && !JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            JSValue exc = JS_GetException(ctx);
-            JS_FreeValue(ctx, exc);
-            return new_rejected_promise(ctx, "AES-CBC requires a 16-byte 'iv'");
-        }
-
-        /* AES-CBC with PKCS7 padding */
-        /* Manually add PKCS7 padding */
-        size_t pad_len = 16 - (data_len % 16);
-        size_t padded_len = data_len + pad_len;
-        uint8_t *padded = js_malloc(ctx, padded_len);
-        if (!padded) {
-            if (!JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            return new_rejected_promise(ctx, "Out of memory");
-        }
-        memcpy(padded, data, data_len);
-        memset(padded + data_len, (uint8_t)pad_len, pad_len);
-
-        /* Resize output buffer */
-        uint8_t *new_buf = js_realloc(ctx, out_buf, padded_len + 16);
-        if (!new_buf) {
-            js_free(ctx, padded);
-            if (!JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            return new_rejected_promise(ctx, "Out of memory");
-        }
-        out_buf = new_buf;
-
-        /* Use PSA cipher */
-        psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
-        status = psa_cipher_encrypt_setup(&op, kd->key_id, PSA_ALG_CBC_NO_PADDING);
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_set_iv(&op, iv, iv_len);
-        size_t written = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_update(&op, padded, padded_len,
-                                        out_buf, padded_len + 16, &written);
-        out_len = written;
-        size_t finish_len = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_finish(&op, out_buf + out_len,
-                                        padded_len + 16 - out_len, &finish_len);
-        out_len += finish_len;
-        if (status != PSA_SUCCESS) psa_cipher_abort(&op);
-
-        js_free(ctx, padded);
-        if (!JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-        break;
-    }
-
-    case ALG_AES_CTR: {
-        JSValue ctr_val = JS_GetPropertyStr(ctx, alg_obj, "counter");
-        size_t ctr_len;
-        JSValue ctr_free;
-        uint8_t *ctr = get_buffer_data(ctx, ctr_val, &ctr_len, &ctr_free);
-        JS_FreeValue(ctx, ctr_val);
-        if (!ctr || ctr_len != 16) {
-            if (ctr && !JS_IsUndefined(ctr_free)) JS_FreeValue(ctx, ctr_free);
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            JSValue exc = JS_GetException(ctx);
-            JS_FreeValue(ctx, exc);
-            return new_rejected_promise(ctx, "AES-CTR requires a 16-byte 'counter'");
-        }
-
-        psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
-        status = psa_cipher_encrypt_setup(&op, kd->key_id, PSA_ALG_CTR);
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_set_iv(&op, ctr, ctr_len);
-        size_t written = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_update(&op, data, data_len,
-                                        out_buf, out_max, &written);
-        out_len = written;
-        size_t finish_len = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_finish(&op, out_buf + out_len,
-                                        out_max - out_len, &finish_len);
-        out_len += finish_len;
-        if (status != PSA_SUCCESS) psa_cipher_abort(&op);
-
-        if (!JS_IsUndefined(ctr_free)) JS_FreeValue(ctx, ctr_free);
-        break;
-    }
-
-    case ALG_RSA_OAEP: {
-        /* Get optional label */
-        JSValue label_val = JS_GetPropertyStr(ctx, alg_obj, "label");
-        uint8_t *label = NULL;
-        size_t label_len = 0;
-        JSValue label_free = JS_UNDEFINED;
-        if (!JS_IsUndefined(label_val) && !JS_IsNull(label_val))
-            label = get_buffer_data(ctx, label_val, &label_len, &label_free);
-        JS_FreeValue(ctx, label_val);
-
-        (void)label; (void)label_len; /* PSA OAEP does not support custom label directly */
-
-        /* RSA OAEP encrypt */
-        out_max = kd->key_bits / 8 + 64;
-        uint8_t *new_buf = js_realloc(ctx, out_buf, out_max);
-        if (new_buf) out_buf = new_buf;
-
-        status = psa_asymmetric_encrypt(kd->key_id, kd->psa_alg,
-                                         data, data_len,
-                                         NULL, 0,
-                                         out_buf, out_max, &out_len);
-
-        if (!JS_IsUndefined(label_free)) JS_FreeValue(ctx, label_free);
-        break;
-    }
-
-    default:
-        js_free(ctx, out_buf);
-        if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-        return new_rejected_promise(ctx, "Unsupported algorithm for encrypt");
-    }
-
-    if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-
-    if (status != PSA_SUCCESS) {
-        js_free(ctx, out_buf);
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "encrypt failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
-    }
-
-    JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, out_len);
-    js_free(ctx, out_buf);
-    JSValue result = JS_NewSettledPromise(ctx, false, ab);
-    JS_FreeValue(ctx, ab);
-    return result;
-}
-
-/* ================================================================
- * SubtleCrypto.decrypt(algorithm, key, data)
- * ================================================================ */
-
-static JSValue js_subtle_decrypt(JSContext *ctx, JSValueConst this_val,
-                                  int argc, JSValueConst *argv) {
-    if (argc < 3)
-        return new_rejected_promise(ctx, "decrypt requires 3 arguments");
-
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!kd) return new_rejected_promise(ctx, "Second argument must be a CryptoKey");
-
-    size_t data_len;
-    JSValue data_free;
-    uint8_t *data = get_buffer_data(ctx, argv[2], &data_len, &data_free);
-    if (!data) {
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid ciphertext data");
-    }
-
-    JSValue alg_obj = argv[0];
-    size_t out_max = data_len + 256;
-    uint8_t *out_buf = js_malloc(ctx, out_max);
-    if (!out_buf) {
-        if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-        return new_rejected_promise(ctx, "Out of memory");
-    }
-
-    size_t out_len = 0;
-    psa_status_t status;
-
-    switch (kd->algorithm) {
-    case ALG_AES_GCM: {
-        JSValue iv_val = JS_GetPropertyStr(ctx, alg_obj, "iv");
-        size_t iv_len;
-        JSValue iv_free;
-        uint8_t *iv = get_buffer_data(ctx, iv_val, &iv_len, &iv_free);
-        JS_FreeValue(ctx, iv_val);
-        if (!iv) {
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            JSValue exc = JS_GetException(ctx);
-            JS_FreeValue(ctx, exc);
-            return new_rejected_promise(ctx, "AES-GCM decrypt requires 'iv'");
-        }
-
-        JSValue ad_val = JS_GetPropertyStr(ctx, alg_obj, "additionalData");
-        uint8_t *ad = NULL;
-        size_t ad_len = 0;
-        JSValue ad_free = JS_UNDEFINED;
-        if (!JS_IsUndefined(ad_val) && !JS_IsNull(ad_val))
-            ad = get_buffer_data(ctx, ad_val, &ad_len, &ad_free);
-        JS_FreeValue(ctx, ad_val);
-
-        status = psa_aead_decrypt(kd->key_id, PSA_ALG_GCM,
-                                   iv, iv_len,
-                                   ad, ad_len,
-                                   data, data_len,
-                                   out_buf, out_max, &out_len);
-
-        if (!JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-        if (!JS_IsUndefined(ad_free)) JS_FreeValue(ctx, ad_free);
-        break;
-    }
-
-    case ALG_AES_CBC: {
-        JSValue iv_val = JS_GetPropertyStr(ctx, alg_obj, "iv");
-        size_t iv_len;
-        JSValue iv_free;
-        uint8_t *iv = get_buffer_data(ctx, iv_val, &iv_len, &iv_free);
-        JS_FreeValue(ctx, iv_val);
-        if (!iv || iv_len != 16) {
-            if (iv && !JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            JSValue exc = JS_GetException(ctx);
-            JS_FreeValue(ctx, exc);
-            return new_rejected_promise(ctx, "AES-CBC decrypt requires a 16-byte 'iv'");
-        }
-
-        psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
-        status = psa_cipher_decrypt_setup(&op, kd->key_id, PSA_ALG_CBC_NO_PADDING);
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_set_iv(&op, iv, iv_len);
-        size_t written = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_update(&op, data, data_len,
-                                        out_buf, out_max, &written);
-        out_len = written;
-        size_t finish_len = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_finish(&op, out_buf + out_len,
-                                        out_max - out_len, &finish_len);
-        out_len += finish_len;
-        if (status != PSA_SUCCESS) { psa_cipher_abort(&op); break; }
-
-        /* Remove PKCS7 padding */
-        if (out_len > 0) {
-            uint8_t pad_byte = out_buf[out_len - 1];
-            if (pad_byte >= 1 && pad_byte <= 16 && pad_byte <= out_len) {
-                int valid = 1;
-                for (size_t i = 0; i < pad_byte; i++) {
-                    if (out_buf[out_len - 1 - i] != pad_byte) { valid = 0; break; }
-                }
-                if (valid) out_len -= pad_byte;
-            }
-        }
-
-        if (!JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-        break;
-    }
-
-    case ALG_AES_CTR: {
-        JSValue ctr_val = JS_GetPropertyStr(ctx, alg_obj, "counter");
-        size_t ctr_len;
-        JSValue ctr_free;
-        uint8_t *ctr = get_buffer_data(ctx, ctr_val, &ctr_len, &ctr_free);
-        JS_FreeValue(ctx, ctr_val);
-        if (!ctr || ctr_len != 16) {
-            if (ctr && !JS_IsUndefined(ctr_free)) JS_FreeValue(ctx, ctr_free);
-            js_free(ctx, out_buf);
-            if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-            JSValue exc = JS_GetException(ctx);
-            JS_FreeValue(ctx, exc);
-            return new_rejected_promise(ctx, "AES-CTR decrypt requires a 16-byte 'counter'");
-        }
-
-        psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
-        status = psa_cipher_decrypt_setup(&op, kd->key_id, PSA_ALG_CTR);
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_set_iv(&op, ctr, ctr_len);
-        size_t written = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_update(&op, data, data_len,
-                                        out_buf, out_max, &written);
-        out_len = written;
-        size_t finish_len = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_finish(&op, out_buf + out_len,
-                                        out_max - out_len, &finish_len);
-        out_len += finish_len;
-        if (status != PSA_SUCCESS) psa_cipher_abort(&op);
-
-        if (!JS_IsUndefined(ctr_free)) JS_FreeValue(ctx, ctr_free);
-        break;
-    }
-
-    case ALG_RSA_OAEP: {
-        out_max = kd->key_bits / 8 + 64;
-        uint8_t *new_buf = js_realloc(ctx, out_buf, out_max);
-        if (new_buf) out_buf = new_buf;
-
-        status = psa_asymmetric_decrypt(kd->key_id, kd->psa_alg,
-                                         data, data_len,
-                                         NULL, 0,
-                                         out_buf, out_max, &out_len);
-        break;
-    }
-
-    default:
-        js_free(ctx, out_buf);
-        if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-        return new_rejected_promise(ctx, "Unsupported algorithm for decrypt");
-    }
-
-    if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
-
-    if (status != PSA_SUCCESS) {
-        js_free(ctx, out_buf);
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "decrypt failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
-    }
-
-    JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, out_len);
-    js_free(ctx, out_buf);
-    JSValue result = JS_NewSettledPromise(ctx, false, ab);
-    JS_FreeValue(ctx, ab);
-    return result;
-}
-
-/* ================================================================
- * SubtleCrypto.deriveBits(algorithm, baseKey, length)
- * Supports: HKDF, PBKDF2, ECDH, X25519
- * ================================================================ */
-
-static JSValue js_subtle_deriveBits(JSContext *ctx, JSValueConst this_val,
-                                     int argc, JSValueConst *argv) {
-    if (argc < 3)
-        return new_rejected_promise(ctx, "deriveBits requires 3 arguments");
-
-    CryptoKeyData *kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!kd) return new_rejected_promise(ctx, "Second argument must be a CryptoKey");
-
-    uint32_t length_bits = 0;
-    JS_ToUint32(ctx, &length_bits, argv[2]);
-    if (length_bits == 0 || (length_bits % 8) != 0)
-        return new_rejected_promise(ctx, "deriveBits length must be a positive multiple of 8");
-    size_t length_bytes = length_bits / 8;
-
-    JSValue alg_obj = argv[0];
-    JSValue free_val;
-    const char *alg_name = get_algorithm_name(ctx, alg_obj, &free_val);
-    if (!alg_name) {
-        JSValue exc = JS_GetException(ctx); JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid algorithm");
-    }
-
-    uint8_t *out_buf = js_malloc(ctx, length_bytes);
-    if (!out_buf) {
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        return new_rejected_promise(ctx, "Out of memory");
-    }
-
-    psa_status_t status = PSA_ERROR_NOT_SUPPORTED;
-
-    if (str_eq_nocase(alg_name, "HKDF")) {
-        /* Use the key's stored algorithm (which includes the correct hash) */
-        psa_algorithm_t kdf_alg = kd->psa_alg;
-
-        JSValue salt_val = JS_GetPropertyStr(ctx, alg_obj, "salt");
-        uint8_t *salt = NULL; size_t salt_len = 0; JSValue sf = JS_UNDEFINED;
-        if (!JS_IsUndefined(salt_val) && !JS_IsNull(salt_val))
-            salt = get_buffer_data(ctx, salt_val, &salt_len, &sf);
-        JS_FreeValue(ctx, salt_val);
-
-        JSValue info_val = JS_GetPropertyStr(ctx, alg_obj, "info");
-        uint8_t *info = NULL; size_t info_len = 0; JSValue inf = JS_UNDEFINED;
-        if (!JS_IsUndefined(info_val) && !JS_IsNull(info_val))
-            info = get_buffer_data(ctx, info_val, &info_len, &inf);
-        JS_FreeValue(ctx, info_val);
-
-        psa_key_derivation_operation_t op = PSA_KEY_DERIVATION_OPERATION_INIT;
-        status = psa_key_derivation_setup(&op, kdf_alg);
-        if (status == PSA_SUCCESS && salt && salt_len > 0)
-            status = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_SALT, salt, salt_len);
-        if (status == PSA_SUCCESS)
-            status = psa_key_derivation_input_key(&op, PSA_KEY_DERIVATION_INPUT_SECRET, kd->key_id);
-        /* INFO step is always required for HKDF, even if empty */
-        if (status == PSA_SUCCESS)
-            status = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_INFO,
-                                                     info ? info : (const uint8_t *)"", info_len);
-        if (status == PSA_SUCCESS)
-            status = psa_key_derivation_output_bytes(&op, out_buf, length_bytes);
-        psa_key_derivation_abort(&op);
-
-        if (!JS_IsUndefined(sf)) JS_FreeValue(ctx, sf);
-        if (!JS_IsUndefined(inf)) JS_FreeValue(ctx, inf);
-    }
-    else if (str_eq_nocase(alg_name, "PBKDF2")) {
-        /* Use the key's stored algorithm (which includes the correct hash) */
-        psa_algorithm_t kdf_alg = kd->psa_alg;
-
-        JSValue salt_val = JS_GetPropertyStr(ctx, alg_obj, "salt");
-        uint8_t *salt = NULL; size_t salt_len = 0; JSValue sf = JS_UNDEFINED;
-        if (!JS_IsUndefined(salt_val) && !JS_IsNull(salt_val))
-            salt = get_buffer_data(ctx, salt_val, &salt_len, &sf);
-        JS_FreeValue(ctx, salt_val);
-
-        JSValue iv = JS_GetPropertyStr(ctx, alg_obj, "iterations");
-        uint32_t iters = 1;
-        if (!JS_IsUndefined(iv)) JS_ToUint32(ctx, &iters, iv);
-        JS_FreeValue(ctx, iv);
-
-        psa_key_derivation_operation_t op = PSA_KEY_DERIVATION_OPERATION_INIT;
-        status = psa_key_derivation_setup(&op, kdf_alg);
-        if (status == PSA_SUCCESS)
-            status = psa_key_derivation_input_integer(&op, PSA_KEY_DERIVATION_INPUT_COST, (uint64_t)iters);
-        if (status == PSA_SUCCESS && salt && salt_len > 0)
-            status = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_SALT, salt, salt_len);
-        if (status == PSA_SUCCESS)
-            status = psa_key_derivation_input_key(&op, PSA_KEY_DERIVATION_INPUT_PASSWORD, kd->key_id);
-        if (status == PSA_SUCCESS)
-            status = psa_key_derivation_output_bytes(&op, out_buf, length_bytes);
-        psa_key_derivation_abort(&op);
-
-        if (!JS_IsUndefined(sf)) JS_FreeValue(ctx, sf);
-    }
-    else if (str_eq_nocase(alg_name, "ECDH") || str_eq_nocase(alg_name, "X25519")) {
-        JSValue pub_val = JS_GetPropertyStr(ctx, alg_obj, "public");
-        CryptoKeyData *pub_kd = (CryptoKeyData *)JS_GetOpaque(pub_val, js_cryptokey_class_id);
-        JS_FreeValue(ctx, pub_val);
-        if (!pub_kd) {
-            js_free(ctx, out_buf);
-            JS_FreeCString(ctx, alg_name);
-            if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-            return new_rejected_promise(ctx, "ECDH/X25519 deriveBits requires 'public' CryptoKey");
-        }
-        uint8_t peer[PSA_EXPORT_PUBLIC_KEY_MAX_SIZE];
-        size_t peer_len = 0;
-        status = psa_export_public_key(pub_kd->key_id, peer, sizeof(peer), &peer_len);
-        if (status == PSA_SUCCESS) {
-            size_t shared_len = 0;
-            status = psa_raw_key_agreement(PSA_ALG_ECDH, kd->key_id,
-                                            peer, peer_len, out_buf, length_bytes, &shared_len);
-        }
-    }
-    else {
-        js_free(ctx, out_buf);
-        JS_FreeCString(ctx, alg_name);
-        if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-        return new_rejected_promise(ctx, "Unsupported algorithm for deriveBits");
-    }
-
-    JS_FreeCString(ctx, alg_name);
-    if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
-
-    if (status != PSA_SUCCESS) {
-        js_free(ctx, out_buf);
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "deriveBits failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
-    }
-
-    JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, length_bytes);
-    js_free(ctx, out_buf);
-    JSValue result2 = JS_NewSettledPromise(ctx, false, ab);
-    JS_FreeValue(ctx, ab);
-    return result2;
-}
-
-/* ================================================================
- * SubtleCrypto.deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages)
- * ================================================================ */
-
-static JSValue js_subtle_deriveKey(JSContext *ctx, JSValueConst this_val,
-                                    int argc, JSValueConst *argv) {
-    if (argc < 5)
-        return new_rejected_promise(ctx, "deriveKey requires 5 arguments");
-
-    /* Determine derived key length from derivedKeyType.length or hash */
-    JSValue dkt = argv[2];
-    JSValue len_val = JS_GetPropertyStr(ctx, dkt, "length");
-    uint32_t derived_bits = 0;
-    if (!JS_IsUndefined(len_val) && !JS_IsException(len_val))
-        JS_ToUint32(ctx, &derived_bits, len_val);
-    JS_FreeValue(ctx, len_val);
-    if (derived_bits == 0) {
-        int h = get_hash_from_algorithm(ctx, dkt);
-        if (h) derived_bits = (uint32_t)(PSA_HASH_LENGTH(hash_to_psa(h)) * 8);
-        else derived_bits = 256;
-    }
-
-    /* deriveBits then importKey */
-    JSValue bits_len = JS_NewUint32(ctx, derived_bits);
-    JSValue db_args[3] = { argv[0], argv[1], bits_len };
-    JSValue bits_result = js_subtle_deriveBits(ctx, this_val, 3, db_args);
-    JS_FreeValue(ctx, bits_len);
-
-    /* Extract the ArrayBuffer from the resolved promise.
-     * Since our implementation is synchronous, we can use a .then() approach,
-     * but it's simpler to just re-derive synchronously and importKey. */
-
-    /* For now, chain via Promise.then. Build a callback that calls importKey. */
-    /* Actually, simplest: just do deriveBits again synchronously, get raw bytes, importKey */
-    /* But our deriveBits already returns a promise. Let's just chain: */
-
-    /* Use the deriveBits raw bytes directly. We need to redo the derivation to get raw. */
-    /* Better approach: return bits_result.then(buf => importKey("raw", buf, ...)) */
-
-    /* Build a JS function that does the import */
-    /* For simplicity and correctness, use JS-level promise chaining */
-
-    JS_FreeValue(ctx, bits_result);
-
-    /* Redo: derive raw bytes synchronously */
-    CryptoKeyData *base_kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!base_kd) return new_rejected_promise(ctx, "baseKey must be a CryptoKey");
-
-    size_t len_bytes = derived_bits / 8;
-    uint8_t *raw = js_malloc(ctx, len_bytes);
-    if (!raw) return new_rejected_promise(ctx, "Out of memory");
-
-    JSValue fv;
-    const char *an = get_algorithm_name(ctx, argv[0], &fv);
-    if (!an) { js_free(ctx, raw); JSValue e = JS_GetException(ctx); JS_FreeValue(ctx, e); return new_rejected_promise(ctx, "Invalid alg"); }
-
-    psa_status_t st = PSA_ERROR_NOT_SUPPORTED;
-    if (str_eq_nocase(an, "HKDF")) {
-        int h = get_hash_from_algorithm(ctx, argv[0]);
-        psa_algorithm_t ph = h ? hash_to_psa(h) : PSA_ALG_SHA_256;
-        JSValue sv = JS_GetPropertyStr(ctx, argv[0], "salt");
-        uint8_t *sa = NULL; size_t sl = 0; JSValue sff = JS_UNDEFINED;
-        if (!JS_IsUndefined(sv) && !JS_IsNull(sv)) sa = get_buffer_data(ctx, sv, &sl, &sff);
-        JS_FreeValue(ctx, sv);
-        JSValue iv2 = JS_GetPropertyStr(ctx, argv[0], "info");
-        uint8_t *inf2 = NULL; size_t il = 0; JSValue iff = JS_UNDEFINED;
-        if (!JS_IsUndefined(iv2) && !JS_IsNull(iv2)) inf2 = get_buffer_data(ctx, iv2, &il, &iff);
-        JS_FreeValue(ctx, iv2);
-
-        psa_key_derivation_operation_t op = PSA_KEY_DERIVATION_OPERATION_INIT;
-        st = psa_key_derivation_setup(&op, PSA_ALG_HKDF(ph));
-        if (st == PSA_SUCCESS && sa && sl > 0)
-            st = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_SALT, sa, sl);
-        if (st == PSA_SUCCESS)
-            st = psa_key_derivation_input_key(&op, PSA_KEY_DERIVATION_INPUT_SECRET, base_kd->key_id);
-        if (st == PSA_SUCCESS && inf2 && il > 0)
-            st = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_INFO, inf2, il);
-        if (st == PSA_SUCCESS)
-            st = psa_key_derivation_output_bytes(&op, raw, len_bytes);
-        psa_key_derivation_abort(&op);
-        if (!JS_IsUndefined(sff)) JS_FreeValue(ctx, sff);
-        if (!JS_IsUndefined(iff)) JS_FreeValue(ctx, iff);
-    } else if (str_eq_nocase(an, "PBKDF2")) {
-        int h = get_hash_from_algorithm(ctx, argv[0]);
-        psa_algorithm_t ph = h ? hash_to_psa(h) : PSA_ALG_SHA_256;
-        JSValue sv = JS_GetPropertyStr(ctx, argv[0], "salt");
-        uint8_t *sa = NULL; size_t sl = 0; JSValue sff = JS_UNDEFINED;
-        if (!JS_IsUndefined(sv) && !JS_IsNull(sv)) sa = get_buffer_data(ctx, sv, &sl, &sff);
-        JS_FreeValue(ctx, sv);
-        JSValue itv = JS_GetPropertyStr(ctx, argv[0], "iterations");
-        uint32_t it = 1; if (!JS_IsUndefined(itv)) JS_ToUint32(ctx, &it, itv);
-        JS_FreeValue(ctx, itv);
-
-        psa_key_derivation_operation_t op = PSA_KEY_DERIVATION_OPERATION_INIT;
-        st = psa_key_derivation_setup(&op, PSA_ALG_PBKDF2_HMAC(ph));
-        if (st == PSA_SUCCESS) st = psa_key_derivation_input_integer(&op, PSA_KEY_DERIVATION_INPUT_COST, it);
-        if (st == PSA_SUCCESS && sa && sl > 0)
-            st = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_SALT, sa, sl);
-        if (st == PSA_SUCCESS)
-            st = psa_key_derivation_input_key(&op, PSA_KEY_DERIVATION_INPUT_PASSWORD, base_kd->key_id);
-        if (st == PSA_SUCCESS) st = psa_key_derivation_output_bytes(&op, raw, len_bytes);
-        psa_key_derivation_abort(&op);
-        if (!JS_IsUndefined(sff)) JS_FreeValue(ctx, sff);
-    }
-    JS_FreeCString(ctx, an);
-    if (!JS_IsUndefined(fv)) JS_FreeValue(ctx, fv);
-
-    if (st != PSA_SUCCESS) {
-        js_free(ctx, raw);
-        char eb[128]; snprintf(eb, sizeof(eb), "deriveKey failed (PSA error %d)", (int)st);
-        return new_rejected_promise(ctx, eb);
-    }
-
-    JSValue raw_ab = JS_NewArrayBufferCopy(ctx, raw, len_bytes);
-    js_free(ctx, raw);
-    JSValue fmt = JS_NewString(ctx, "raw");
-    JSValue ia[5] = { fmt, raw_ab, argv[2], argv[3], argv[4] };
-    JSValue r = js_subtle_importKey(ctx, this_val, 5, ia);
-    JS_FreeValue(ctx, fmt);
-    JS_FreeValue(ctx, raw_ab);
-    return r;
-}
-
-/* ================================================================
- * SubtleCrypto.wrapKey(format, key, wrappingKey, wrapAlgorithm)
- * Implemented as: exportKey + encrypt
- * ================================================================ */
-
-static JSValue js_subtle_wrapKey(JSContext *ctx, JSValueConst this_val,
-                                  int argc, JSValueConst *argv) {
-    if (argc < 4)
-        return new_rejected_promise(ctx, "wrapKey requires 4 arguments");
-
-    /* Step 1: Export the key */
-    JSValue export_args[2] = { argv[0], argv[1] };
-    /* We call exportKey synchronously (it returns a resolved promise).
-     * Extract the ArrayBuffer from the result. */
-    CryptoKeyData *key_kd = (CryptoKeyData *)JS_GetOpaque(argv[1], js_cryptokey_class_id);
-    if (!key_kd) return new_rejected_promise(ctx, "Second argument must be a CryptoKey");
-    if (!key_kd->extractable)
-        return new_rejected_promise(ctx, "Key is not extractable");
-
-    const char *format = JS_ToCString(ctx, argv[0]);
-    if (!format) return new_rejected_promise(ctx, "Invalid format");
-
-    uint8_t exp_buf[4096];
-    size_t exp_len = 0;
-    psa_status_t status;
-
-    if (strcmp(format, "raw") == 0)
-        status = psa_export_key(key_kd->key_id, exp_buf, sizeof(exp_buf), &exp_len);
-    else if (strcmp(format, "spki") == 0)
-        status = psa_export_public_key(key_kd->key_id, exp_buf, sizeof(exp_buf), &exp_len);
-    else if (strcmp(format, "pkcs8") == 0)
-        status = psa_export_key(key_kd->key_id, exp_buf, sizeof(exp_buf), &exp_len);
-    else {
-        JS_FreeCString(ctx, format);
-        return new_rejected_promise(ctx, "Unsupported format for wrapKey");
-    }
-    JS_FreeCString(ctx, format);
-
-    if (status != PSA_SUCCESS)
-        return new_rejected_promise(ctx, "wrapKey: export failed");
-
-    /* Step 2: Encrypt the exported key data */
-    JSValue ab = JS_NewArrayBufferCopy(ctx, exp_buf, exp_len);
-    JSValue enc_args[3] = { argv[3], argv[2], ab };
-    JSValue result = js_subtle_encrypt(ctx, this_val, 3, enc_args);
-    JS_FreeValue(ctx, ab);
-    return result;
-}
-
-/* ================================================================
- * SubtleCrypto.unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlgo,
- *                        unwrappedKeyAlgo, extractable, keyUsages)
- * Implemented as: decrypt + importKey
- * ================================================================ */
-
-static JSValue js_subtle_unwrapKey(JSContext *ctx, JSValueConst this_val,
-                                    int argc, JSValueConst *argv) {
-    if (argc < 7)
-        return new_rejected_promise(ctx, "unwrapKey requires 7 arguments");
-
-    /* Step 1: Decrypt */
-    /* decrypt(unwrapAlgo, unwrappingKey, wrappedKey) */
-    CryptoKeyData *unwrap_kd = (CryptoKeyData *)JS_GetOpaque(argv[2], js_cryptokey_class_id);
-    if (!unwrap_kd)
-        return new_rejected_promise(ctx, "unwrappingKey must be a CryptoKey");
-
-    /* Get wrapped key data */
-    size_t wrapped_len;
-    JSValue wrapped_free;
-    uint8_t *wrapped = get_buffer_data(ctx, argv[1], &wrapped_len, &wrapped_free);
-    if (!wrapped) {
-        JSValue exc = JS_GetException(ctx); JS_FreeValue(ctx, exc);
-        return new_rejected_promise(ctx, "Invalid wrappedKey data");
-    }
-
-    JSValue alg_obj = argv[3]; /* unwrapAlgorithm */
-
-    /* Decrypt inline */
-    size_t out_max = wrapped_len + 256;
-    uint8_t *dec_buf = js_malloc(ctx, out_max);
-    if (!dec_buf) {
-        if (!JS_IsUndefined(wrapped_free)) JS_FreeValue(ctx, wrapped_free);
-        return new_rejected_promise(ctx, "Out of memory");
-    }
-
-    size_t dec_len = 0;
-    psa_status_t status = PSA_ERROR_NOT_SUPPORTED;
-
-    switch (unwrap_kd->algorithm) {
-    case ALG_AES_GCM: {
-        JSValue iv_val = JS_GetPropertyStr(ctx, alg_obj, "iv");
-        size_t iv_len; JSValue iv_free;
-        uint8_t *iv2 = get_buffer_data(ctx, iv_val, &iv_len, &iv_free);
-        JS_FreeValue(ctx, iv_val);
-
-        JSValue ad_val = JS_GetPropertyStr(ctx, alg_obj, "additionalData");
-        uint8_t *ad = NULL; size_t ad_len = 0; JSValue ad_free = JS_UNDEFINED;
-        if (!JS_IsUndefined(ad_val) && !JS_IsNull(ad_val))
-            ad = get_buffer_data(ctx, ad_val, &ad_len, &ad_free);
-        JS_FreeValue(ctx, ad_val);
-
-        if (iv2) {
-            status = psa_aead_decrypt(unwrap_kd->key_id, PSA_ALG_GCM,
-                                       iv2, iv_len, ad, ad_len,
-                                       wrapped, wrapped_len,
-                                       dec_buf, out_max, &dec_len);
-        }
-        if (iv2 && !JS_IsUndefined(iv_free)) JS_FreeValue(ctx, iv_free);
-        if (!JS_IsUndefined(ad_free)) JS_FreeValue(ctx, ad_free);
-        break;
-    }
-    case ALG_AES_KW:
-    default: {
-        /* For AES-KW or generic: use encrypt/decrypt. Fallback to direct cipher. */
-        psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
-        status = psa_cipher_decrypt_setup(&op, unwrap_kd->key_id, unwrap_kd->psa_alg);
-        size_t written = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_update(&op, wrapped, wrapped_len, dec_buf, out_max, &written);
-        dec_len = written;
-        size_t fl = 0;
-        if (status == PSA_SUCCESS)
-            status = psa_cipher_finish(&op, dec_buf + dec_len, out_max - dec_len, &fl);
-        dec_len += fl;
-        if (status != PSA_SUCCESS) psa_cipher_abort(&op);
-        break;
-    }
-    }
-
-    if (!JS_IsUndefined(wrapped_free)) JS_FreeValue(ctx, wrapped_free);
-
-    if (status != PSA_SUCCESS) {
-        js_free(ctx, dec_buf);
-        char errbuf[128];
-        snprintf(errbuf, sizeof(errbuf), "unwrapKey decrypt failed (PSA error %d)", (int)status);
-        return new_rejected_promise(ctx, errbuf);
-    }
-
-    /* Step 2: Import the decrypted key material */
-    JSValue dec_ab = JS_NewArrayBufferCopy(ctx, dec_buf, dec_len);
-    js_free(ctx, dec_buf);
-
-    /* importKey(format, keyData, algorithm, extractable, keyUsages) */
-    JSValue import_args[5] = { argv[0], dec_ab, argv[4], argv[5], argv[6] };
-    JSValue result = js_subtle_importKey(ctx, this_val, 5, import_args);
-    JS_FreeValue(ctx, dec_ab);
-    return result;
-}
-
-/* ================================================================
- * SubtleCrypto class definition and methods
- * ================================================================ */
-
-static JSClassDef js_subtle_class = {
-    "SubtleCrypto",
+#define METHOD(name, length, method) \
+    { name, JS_PROP_C_W_E, JS_DEF_CFUNC, method, \
+      { .func = { length, JS_CFUNC_generic_magic, { .generic_magic = js_subtle_method } } } }
+#define ATTRIBUTE(name, getter) \
+    JS_CGETSET_DEF2(name, getter, NULL, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE)
+
+static const JSCFunctionListEntry js_cryptokey_proto_funcs[] = {
+    ATTRIBUTE("type", js_cryptokey_get_type),
+    ATTRIBUTE("extractable", js_cryptokey_get_extractable),
+    ATTRIBUTE("algorithm", js_cryptokey_get_algorithm),
+    ATTRIBUTE("usages", js_cryptokey_get_usages),
 };
 
 static const JSCFunctionListEntry js_subtle_proto_funcs[] = {
-    JS_CFUNC_DEF("digest", 2, js_subtle_digest),
-    JS_CFUNC_DEF("generateKey", 3, js_subtle_generateKey),
-    JS_CFUNC_DEF("importKey", 5, js_subtle_importKey),
-    JS_CFUNC_DEF("exportKey", 2, js_subtle_exportKey),
-    JS_CFUNC_DEF("sign", 3, js_subtle_sign),
-    JS_CFUNC_DEF("verify", 4, js_subtle_verify),
-    JS_CFUNC_DEF("encrypt", 3, js_subtle_encrypt),
-    JS_CFUNC_DEF("decrypt", 3, js_subtle_decrypt),
-    JS_CFUNC_DEF("deriveBits", 3, js_subtle_deriveBits),
-    JS_CFUNC_DEF("deriveKey", 5, js_subtle_deriveKey),
-    JS_CFUNC_DEF("wrapKey", 4, js_subtle_wrapKey),
-    JS_CFUNC_DEF("unwrapKey", 7, js_subtle_unwrapKey),
-};
-
-/* ================================================================
- * Crypto class definition
- * ================================================================ */
-
-static JSClassDef js_crypto_class = {
-    "Crypto",
+    METHOD("encrypt", 3, METHOD_ENCRYPT),
+    METHOD("decrypt", 3, METHOD_DECRYPT),
+    METHOD("sign", 3, METHOD_SIGN),
+    METHOD("verify", 4, METHOD_VERIFY),
+    METHOD("digest", 2, METHOD_DIGEST),
+    METHOD("generateKey", 3, METHOD_GENERATE_KEY),
+    METHOD("deriveKey", 5, METHOD_DERIVE_KEY),
+    METHOD("deriveBits", 2, METHOD_DERIVE_BITS),
+    METHOD("importKey", 5, METHOD_IMPORT_KEY),
+    METHOD("exportKey", 2, METHOD_EXPORT_KEY),
+    METHOD("wrapKey", 4, METHOD_WRAP_KEY),
+    METHOD("unwrapKey", 7, METHOD_UNWRAP_KEY),
 };
 
 static const JSCFunctionListEntry js_crypto_proto_funcs[] = {
-    JS_CFUNC_DEF("getRandomValues", 1, js_crypto_getRandomValues),
-    JS_CFUNC_DEF("randomUUID", 0, js_crypto_randomUUID),
+    ATTRIBUTE("subtle", js_crypto_get_subtle),
+    JS_CFUNC_DEF2("getRandomValues", 1, js_crypto_getRandomValues, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("randomUUID", 0, js_crypto_randomUUID, JS_PROP_C_W_E),
 };
 
-/* Illegal constructor: throws TypeError matching browser behavior */
-static JSValue js_illegal_constructor(JSContext *ctx, JSValueConst new_target,
-                                       int argc, JSValueConst *argv)
-{
+static JSClassDef js_subtle_class = { "SubtleCrypto" };
+static JSClassDef js_crypto_class = { "Crypto" };
+
+static JSValue js_illegal_constructor(JSContext *ctx, JSValueConst new_target, int argc,
+                                      JSValueConst *argv) {
     return JS_ThrowTypeError(ctx, "Illegal constructor");
 }
 
-/* ================================================================
- * Extension entry point
- * ================================================================ */
+static int register_class(JSContext *ctx, JSRuntime *rt, JSValueConst global, JSClassID *id,
+                          const JSClassDef *def, const JSCFunctionListEntry *funcs, int count) {
+    QJS_EXTENSION_NEW_CLASS_ID(rt, id);
+    if (JS_NewClass(rt, *id, def) < 0) return -1;
+    JSValue proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, proto, funcs, count);
 
-static int psa_initialized = 0;
+    JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
+    JSValue tag = JS_GetPropertyStr(ctx, symbol, "toStringTag");
+    JSAtom atom = JS_ValueToAtom(ctx, tag);
+    JS_DefinePropertyValue(ctx, proto, atom, JS_NewString(ctx, def->class_name),
+                           JS_PROP_CONFIGURABLE);
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, tag);
+    JS_FreeValue(ctx, symbol);
+
+    JSValue ctor = JS_NewCFunction2(ctx, js_illegal_constructor, def->class_name, 0,
+                                    JS_CFUNC_constructor, 0);
+    JS_DefinePropertyValueStr(ctx, proto, "constructor", JS_DupValue(ctx, ctor),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, ctor, "prototype", JS_DupValue(ctx, proto), 0);
+    JS_DefinePropertyValueStr(ctx, global, def->class_name, ctor,
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_SetClassProto(ctx, *id, proto);
+    return 0;
+}
+
+static JSValue new_instance(JSContext *ctx, JSClassID id) {
+    JSValue proto = JS_GetClassProto(ctx, id);
+    JSValue obj = JS_NewObjectProtoClass(ctx, proto, id);
+    JS_FreeValue(ctx, proto);
+    return obj;
+}
 
 __attribute__((visibility("default")))
 int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
-    /* Initialize PSA Crypto (idempotent) */
-    if (!psa_initialized) {
-        psa_status_t status = psa_crypto_init();
-        if (status != PSA_SUCCESS) return -1;
-        psa_initialized = 1;
-    }
+    if (psa_crypto_init() != PSA_SUCCESS) return -1;
+
+    dataview_buffer = ext_capture_method(ctx, "DataView", "buffer");
+    JSValue dom_exception = ext_capture_global(ctx, "DOMException");
+    has_dom_exception = JS_IsFunction(ctx, dom_exception);
+    JS_FreeValue(ctx, dom_exception);
+    JSValue symbol = ext_capture_global(ctx, "Symbol");
+    JSValue iterator = JS_GetPropertyStr(ctx, symbol, "iterator");
+    iterator_atom = JS_ValueToAtom(ctx, iterator);
+    JS_FreeValue(ctx, iterator);
+    JS_FreeValue(ctx, symbol);
 
     JSValue global = JS_GetGlobalObject(ctx);
-
-    /* ---- Register CryptoKey class ---- */
-    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_cryptokey_class_id);
-    JS_NewClass(rt, js_cryptokey_class_id, &js_cryptokey_class);
-
-    JSValue ck_proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, ck_proto, js_cryptokey_proto_funcs,
-                               countof(js_cryptokey_proto_funcs));
-
-    /* Set Symbol.toStringTag = "CryptoKey" */
-    {
-        JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
-        JSValue tst = JS_GetPropertyStr(ctx, symbol, "toStringTag");
-        JSAtom atom = JS_ValueToAtom(ctx, tst);
-        JS_DefinePropertyValue(ctx, ck_proto, atom,
-                               JS_NewString(ctx, "CryptoKey"),
-                               JS_PROP_CONFIGURABLE);
-        JS_FreeAtom(ctx, atom);
-        JS_FreeValue(ctx, tst);
-        JS_FreeValue(ctx, symbol);
-    }
-
-    JS_SetClassProto(ctx, js_cryptokey_class_id, ck_proto);
-
-    /* ---- Register SubtleCrypto class ---- */
-    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_subtle_class_id);
-    JS_NewClass(rt, js_subtle_class_id, &js_subtle_class);
-    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:subtle-crypto:v1",
-                                     js_subtle_class_id, NULL, NULL) < 0) {
-        JS_FreeValue(ctx, global);
-        return -1;
-    }
-
-    JSValue subtle_proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, subtle_proto, js_subtle_proto_funcs,
-                               countof(js_subtle_proto_funcs));
-
-    /* Set Symbol.toStringTag = "SubtleCrypto" */
-    {
-        JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
-        JSValue tst = JS_GetPropertyStr(ctx, symbol, "toStringTag");
-        JSAtom atom = JS_ValueToAtom(ctx, tst);
-        JS_DefinePropertyValue(ctx, subtle_proto, atom,
-                               JS_NewString(ctx, "SubtleCrypto"),
-                               JS_PROP_CONFIGURABLE);
-        JS_FreeAtom(ctx, atom);
-        JS_FreeValue(ctx, tst);
-        JS_FreeValue(ctx, symbol);
-    }
-
-    JS_SetClassProto(ctx, js_subtle_class_id, subtle_proto);
-
-    /* Create the SubtleCrypto singleton instance */
-    JSValue subtle_obj = JS_NewObjectProtoClass(ctx, subtle_proto, js_subtle_class_id);
-
-    /* ---- Register Crypto class ---- */
-    QJS_EXTENSION_NEW_CLASS_ID(rt, &js_crypto_class_id);
-    JS_NewClass(rt, js_crypto_class_id, &js_crypto_class);
-    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:crypto:v1",
-                                     js_crypto_class_id, NULL, NULL) < 0) {
-        JS_FreeValue(ctx, subtle_obj);
-        JS_FreeValue(ctx, global);
-        return -1;
-    }
-
-    JSValue crypto_proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, crypto_proto, js_crypto_proto_funcs,
-                               countof(js_crypto_proto_funcs));
-
-    /* Set Symbol.toStringTag = "Crypto" */
-    {
-        JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
-        JSValue tst = JS_GetPropertyStr(ctx, symbol, "toStringTag");
-        JSAtom atom = JS_ValueToAtom(ctx, tst);
-        JS_DefinePropertyValue(ctx, crypto_proto, atom,
-                               JS_NewString(ctx, "Crypto"),
-                               JS_PROP_CONFIGURABLE);
-        JS_FreeAtom(ctx, atom);
-        JS_FreeValue(ctx, tst);
-        JS_FreeValue(ctx, symbol);
-    }
-
-    JS_SetClassProto(ctx, js_crypto_class_id, crypto_proto);
-
-    /* Create the Crypto singleton and attach subtle */
-    JSValue crypto_obj = JS_NewObjectProtoClass(ctx, crypto_proto, js_crypto_class_id);
-    JS_DefinePropertyValueStr(ctx, crypto_obj, "subtle", subtle_obj,
-                              JS_PROP_ENUMERABLE);
-
-    /* Set globalThis.crypto */
-    JS_DefinePropertyValueStr(ctx, global, "crypto", crypto_obj,
+    int status = -1;
+    if (register_class(ctx, rt, global, &js_cryptokey_class_id, &js_cryptokey_class,
+                       js_cryptokey_proto_funcs, countof(js_cryptokey_proto_funcs)) < 0 ||
+        register_class(ctx, rt, global, &js_subtle_class_id, &js_subtle_class,
+                       js_subtle_proto_funcs, countof(js_subtle_proto_funcs)) < 0 ||
+        register_class(ctx, rt, global, &js_crypto_class_id, &js_crypto_class,
+                       js_crypto_proto_funcs, countof(js_crypto_proto_funcs)) < 0 ||
+        JS_RegisterContinuationClass(ctx, "quickjs-wasi:subtle-crypto:v1", js_subtle_class_id,
+                                     NULL, NULL) < 0 ||
+        JS_RegisterContinuationClass(ctx, "quickjs-wasi:crypto:v1", js_crypto_class_id,
+                                     NULL, NULL) < 0 ||
+        qjs_register_clone(js_cryptokey_class_id, clone_key) < 0)
+        goto done;
+    subtle_instance = new_instance(ctx, js_subtle_class_id);
+    JS_DefinePropertyValueStr(ctx, global, "crypto", new_instance(ctx, js_crypto_class_id),
                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    /* Expose Crypto as a global constructor (throws TypeError on new) */
-    JSValue crypto_ctor = JS_NewCFunction2(ctx, js_illegal_constructor, "Crypto", 0,
-                                            JS_CFUNC_constructor, 0);
-    {
-        JSValue proto_ref = JS_GetClassProto(ctx, js_crypto_class_id);
-        JS_DefinePropertyValueStr(ctx, crypto_ctor, "prototype", proto_ref, 0);
-    }
-    JS_DefinePropertyValueStr(ctx, global, "Crypto", crypto_ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    /* Expose SubtleCrypto as a global constructor (throws TypeError on new) */
-    JSValue subtle_ctor = JS_NewCFunction2(ctx, js_illegal_constructor, "SubtleCrypto", 0,
-                                            JS_CFUNC_constructor, 0);
-    {
-        JSValue proto_ref = JS_GetClassProto(ctx, js_subtle_class_id);
-        JS_DefinePropertyValueStr(ctx, subtle_ctor, "prototype", proto_ref, 0);
-    }
-    JS_DefinePropertyValueStr(ctx, global, "SubtleCrypto", subtle_ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    /* Also expose CryptoKey as a global (for instanceof checks) */
-    JSValue ck_ctor = JS_NewCFunction2(ctx, js_illegal_constructor, "CryptoKey", 0,
-                                        JS_CFUNC_constructor, 0);
-    JSValue ck_proto_ref = JS_GetClassProto(ctx, js_cryptokey_class_id);
-    JS_DefinePropertyValueStr(ctx, ck_ctor, "prototype", ck_proto_ref, 0);
-    JS_DefinePropertyValueStr(ctx, global, "CryptoKey", ck_ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
+    status = 0;
+done:
     JS_FreeValue(ctx, global);
-    return 0;
+    return status;
 }
 
 /*
@@ -2377,4 +2947,3 @@ __attribute__((visibility("default")))
 const char *qjs_ext_crypto_versions(void) {
     return "mbedtls=" MBEDTLS_VERSION_STRING;
 }
-

@@ -157,6 +157,8 @@ const PREPARE_REALM = `((extra = []) => {
     visit(getPrototypeOf(new Set().values()));
   }
   if (typeof RegExp === 'function') visit(getPrototypeOf(''.matchAll(new RegExp('a', 'g'))));
+  // Only reachable through a native getter, which has not been replaced yet.
+  if (typeof Crypto === 'function' && crypto instanceof Crypto) visit(crypto.subtle);
   const baseline = [];
   for (let i = 0; i < references.length; i++) baseline.push(remember(references[i]));
 
