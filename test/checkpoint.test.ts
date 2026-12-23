@@ -510,7 +510,7 @@ it('captures and restores with all built-in extensions including crypto and stru
     expect(vm.dump(cloned)).toEqual({ items: [1, 2], nested: { ok: true } });
   }
 
-  // Live CryptoKey objects hold native PSA handles and must still be rejected cleanly.
+  // Live CryptoKey objects hold native key data and must still be rejected cleanly.
   {
     using vm = await QuickJS.create({ wasm, extensions: allExtensions });
     using checkpoint = vm.experimental_prepareCheckpoint();

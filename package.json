@@ -42,6 +42,7 @@
     "build": "pnpm run build:wasm && pnpm run build:ts",
     "test": "vitest run",
     "test:checkpoint:test262": "node test/checkpoint-test262.mjs",
+    "test:webcrypto:wpt": "node test/wpt-webcrypto.mjs",
     "bench": "pnpm run bench:url && pnpm run bench:encoding && pnpm run bench:headers && pnpm run bench:emscripten",
     "bench:url": "bun run bench/url-benchmark.ts",
     "bench:encoding": "bun run bench/encoding-benchmark.ts",
