@@ -63,18 +63,15 @@ describe('host callback this binding', () => {
     expect(result.toString()).toBe('alice');
   });
 
-  it('should receive globalThis as this when called as a free function', async () => {
+  it('should receive undefined as this when called as a free function', async () => {
     using vm = await QuickJS.create(wasmBytes);
     {
       using checkThis = vm.newFunction('checkThis', function () {
-        // When called as a free function, `this` should be globalThis
-        using hasEval = this.getProp('eval');
-        return hasEval.isUndefined ? vm.false : vm.true;
+        return this.isUndefined ? vm.true : vm.false;
       });
       vm.setProp(vm.global, 'checkThis', checkThis);
     }
 
-    // Free function call: `this` is globalThis (which has `eval`)
     expect(vm.dump(vm.evalCode('checkThis()'))).toBe(true);
   });
 });

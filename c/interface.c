@@ -993,6 +993,12 @@ double qjs_get_float64(JSValue *val) {
     return d;
 }
 
+/* JavaScript ToNumber. Returns a new value, or JS_EXCEPTION. */
+__attribute__((export_name("qjs_to_number")))
+JSValue *qjs_to_number(JSValue *val) {
+    return jsvalue_to_heap(JS_ToNumber(ctx, *val));
+}
+
 __attribute__((export_name("qjs_get_string")))
 const char *qjs_get_string(JSValue *val) {
     /* Returns a pointer into WASM memory. Caller must call qjs_free_cstring. */
