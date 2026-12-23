@@ -84,3 +84,48 @@ describe('errors thrown while the host reads guest values', () => {
     expectGuestError(vm, 'unknown exception', () => vm.evalCode(`throw ${thrown}`));
   });
 });
+
+it('reads symbols without running guest code', async () => {
+  using vm = await QuickJS.create(wasmBytes);
+  using symbols = vm.evalCode(`
+    const symbols = [Symbol.for('key'), Symbol('local')];
+    Symbol.keyFor = () => { throw new Error('keyFor'); };
+    Object.defineProperty(Symbol.prototype, 'description', { get() { throw new Error('description'); } });
+    symbols
+  `);
+  expect(vm.dump(symbols)).toEqual([Symbol.for('key'), undefined]);
+  expect(vm.getException().consume((handle) => handle.isNull || handle.isUndefined)).toBe(true);
+});
+
+describe('exceptions passing through host functions', () => {
+  const owned = (vm: QuickJS) => (vm as unknown as { _ownedHandles: Set<unknown> })._ownedHandles.size;
+
+  it('does not retain exceptions that the guest catches', async () => {
+    using vm = await QuickJS.create(wasmBytes);
+    using fn = vm.newFunction('toNumber', (value) => vm.newNumber(value.toNumber()));
+    vm.global.setProp('toNumber', fn);
+    const before = owned(vm);
+    const caught = vm.evalCode(`
+      const caught = [];
+      for (let i = 0; i < 50; i++) {
+        try { toNumber({ valueOf() { throw i } }) } catch (error) { caught.push(error) }
+      }
+      caught
+    `).consume((handle) => vm.dump(handle));
+    expect(caught).toEqual(Array.from({ length: 50 }, (_, i) => i));
+    expect(owned(vm)).toBe(before);
+  });
+
+  it('keeps an exception that was created outside the call', async () => {
+    using vm = await QuickJS.create(wasmBytes);
+    let saved!: JSException;
+    try { vm.evalCode(`throw new TypeError('saved')`); } catch (error) { saved = error as JSException; }
+    using fn = vm.newFunction('fail', () => { throw saved; });
+    vm.global.setProp('fail', fn);
+    for (let i = 0; i < 2; i++) {
+      expect(() => vm.evalCode('fail()')).toThrow('saved');
+      expect(saved.handle.disposed).toBe(false);
+    }
+    saved.dispose();
+  });
+});

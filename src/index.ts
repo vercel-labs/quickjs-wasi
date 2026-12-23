@@ -433,7 +433,7 @@ interface QuickJSExports {
 
   // Symbol
   qjs_new_symbol(descPtr: number, descLen: number, isGlobal: number): number;
-  qjs_get_symbol_description(valPtr: number, descOutPtr: number): number;
+  qjs_get_symbol_key(valPtr: number): number;
 
   // Property access by value (for symbol keys)
   qjs_get_prop_value(objPtr: number, keyPtr: number): number;
@@ -638,6 +638,11 @@ export class QuickJS {
 
   // Handles that must be freed on dispose (e.g. unresolved promise resolve/reject functions)
   private _ownedHandles = new Set<JSValueHandle>();
+
+  /** The host function call in progress, or 0, and which one created each exception */
+  private hostCall = 0;
+  private hostCallCount = 0;
+  private exceptionCalls = new WeakMap<JSException, number>();
 
   /**
    * The innermost active `withScope()` batch, if any. New non-singleton
@@ -1224,11 +1229,21 @@ export class QuickJS {
       }
     }
 
+    const outerCall = this.hostCall;
+    const hostCall = (this.hostCall = ++this.hostCallCount);
     try {
       const result = callback.call(thisHandle, ...args);
       return this.exports.qjs_dup_value(result.ptr);
     } catch (err) {
-      return this.throwHostException(err);
+      try {
+        return this.throwHostException(err);
+      } finally {
+        // The guest now owns an exception that was created during this call.
+        // Keeping our handle would leak one each time the guest catches it.
+        if (err instanceof JSException && this.exceptionCalls.get(err) === hostCall) err.dispose();
+      }
+    } finally {
+      this.hostCall = outerCall;
     }
   }
 
@@ -1303,7 +1318,9 @@ export class QuickJS {
     this._activeScope?.delete(exc);
     this._ownedHandles.add(exc);
     exc._onDispose = () => this._ownedHandles.delete(exc);
-    throw new JSException(exc);
+    const exception = new JSException(exc);
+    if (this.hostCall) this.exceptionCalls.set(exception, this.hostCall);
+    throw exception;
   }
 
   /**
@@ -2396,24 +2413,9 @@ export class QuickJS {
     if (e.qjs_is_string(handle.ptr)) return handle.toString();
     if (e.qjs_is_big_int(handle.ptr)) return handle.toBigInt();
     if (e.qjs_is_symbol(handle.ptr)) {
-      const descOutPtr = e.wasm_malloc(4);
-      const kind = e.qjs_get_symbol_description(handle.ptr, descOutPtr);
-      const view = new DataView(e.memory.buffer);
-      const descPtr = view.getUint32(descOutPtr, true);
-      e.wasm_free(descOutPtr);
-      if (kind === 1) {
-        // Global symbol: reconstruct as Symbol.for(description)
-        const descHandle = new JSValueHandle(this, descPtr);
-        const description = descHandle.toString();
-        descHandle.dispose();
-        return Symbol.for(description);
-      } else if (kind === 2) {
-        // Local (anonymous) symbol: can't be reconstructed on host
-        const descHandle = new JSValueHandle(this, descPtr);
-        descHandle.dispose();
-        return undefined;
-      }
-      return undefined;
+      using key = this._checked(new JSValueHandle(this, e.qjs_get_symbol_key(handle.ptr)));
+      // Any other symbol can't be reconstructed on the host.
+      return key.isUndefined ? undefined : Symbol.for(key.toString());
     }
     if (e.qjs_is_array_buffer(handle.ptr)) return handle.toArrayBuffer();
 
@@ -2914,7 +2916,9 @@ function decodeWtf8(bytes: Uint8Array): string {
  *
  * The `handle` must be disposed when you're done with it (or use `using`).
  * If the error propagates uncaught, the handle will be cleaned up when the
- * VM is disposed.
+ * VM is disposed. If it propagates out of the host function call that it was
+ * created in, it is passed to the guest and the handle is disposed. To keep
+ * the value after that, `dup()` the handle.
  */
 export class JSException extends Error {
   /**
@@ -3234,7 +3238,7 @@ export class JSValueHandle {
     // pending on the context.
     if (this.vm._getExports().qjs_is_exception(h.ptr) !== 0) {
       h.dispose();
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     try {
       return h.isUndefined ? undefined : h.toString();
@@ -3376,7 +3380,7 @@ export class JSValueHandle {
     if (descPtr === 0) return undefined; /* no such own property */
     using descHandle = new JSValueHandle(this.vm, descPtr);
     if (e.qjs_is_exception(descHandle.ptr) !== 0) {
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     const enumerable = descHandle.getProp('enumerable').consume(h => e.qjs_get_bool(h.ptr) !== 0);
     const configurable = descHandle.getProp('configurable').consume(h => e.qjs_get_bool(h.ptr) !== 0);
@@ -3448,7 +3452,7 @@ export class JSValueHandle {
     const handle = new JSValueHandle(this.vm, ptr);
     if (this.vm._getExports().qjs_is_exception(handle.ptr) !== 0) {
       handle.dispose();
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     return handle;
   }
@@ -3463,7 +3467,7 @@ export class JSValueHandle {
     const handle = new JSValueHandle(this.vm, ptr);
     if (this.vm._getExports().qjs_is_exception(handle.ptr) !== 0) {
       handle.dispose();
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     return handle;
   }
@@ -3536,7 +3540,7 @@ export class JSValueHandle {
       const bufPtr = e.qjs_get_big_int_bytes(this.ptr, lenOutPtr);
       const len = new DataView(e.memory.buffer).getUint32(lenOutPtr, true);
       e.wasm_free(lenOutPtr);
-      if (bufPtr === 0) throw new JSException(this.vm.getException());
+      if (bufPtr === 0) this.vm._throwPendingException();
       const bytes = new Uint8Array(e.memory.buffer, bufPtr, len).slice();
       e.wasm_free(bufPtr);
       return bytesToBigInt(bytes);
