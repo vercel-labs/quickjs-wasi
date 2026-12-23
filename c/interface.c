@@ -1296,9 +1296,9 @@ JSValue *qjs_get_prop_uint32(JSValue *obj, unsigned int idx) {
     return jsvalue_to_heap(val);
 }
 
-__attribute__((export_name("qjs_set_prop_uint32")))
-int qjs_set_prop_uint32(JSValue *obj, unsigned int idx, JSValue *val) {
-    return JS_SetPropertyUint32(ctx, *obj, idx, JS_DupValue(ctx, *val));
+__attribute__((export_name("qjs_define_prop_uint32")))
+int qjs_define_prop_uint32(JSValue *obj, unsigned int idx, JSValue *val, int flags) {
+    return JS_DefinePropertyValueUint32(ctx, *obj, idx, JS_DupValue(ctx, *val), flags);
 }
 
 /* ---- Function Calls ---- */

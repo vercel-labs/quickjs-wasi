@@ -433,7 +433,7 @@ static JSValue js_search_params_getAll(JSContext *ctx, JSValueConst this_val,
     JSValue arr = JS_NewArray(ctx);
     for (size_t i = 0; i < count; i++) {
         ada_string s = ada_strings_get(strings, i);
-        JS_SetPropertyUint32(ctx, arr, i, js_new_string_from_ada(ctx, s));
+        JS_DefinePropertyValueUint32(ctx, arr, i, js_new_string_from_ada(ctx, s), JS_PROP_C_W_E);
     }
     ada_free_strings(strings);
     return arr;
@@ -689,9 +689,9 @@ static JSValue js_search_params_entries(JSContext *ctx, JSValueConst this_val,
     while (ada_search_params_entries_iter_has_next(iter)) {
         ada_string_pair pair = ada_search_params_entries_iter_next(iter);
         JSValue entry = JS_NewArray(ctx);
-        JS_SetPropertyUint32(ctx, entry, 0, js_new_string_from_ada(ctx, pair.key));
-        JS_SetPropertyUint32(ctx, entry, 1, js_new_string_from_ada(ctx, pair.value));
-        JS_SetPropertyUint32(ctx, arr, idx++, entry);
+        JS_DefinePropertyValueUint32(ctx, entry, 0, js_new_string_from_ada(ctx, pair.key), JS_PROP_C_W_E);
+        JS_DefinePropertyValueUint32(ctx, entry, 1, js_new_string_from_ada(ctx, pair.value), JS_PROP_C_W_E);
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, entry, JS_PROP_C_W_E);
     }
     ada_free_search_params_entries_iter(iter);
 
@@ -709,7 +709,7 @@ static JSValue js_search_params_keys(JSContext *ctx, JSValueConst this_val,
     uint32_t idx = 0;
     while (ada_search_params_keys_iter_has_next(iter)) {
         ada_string key = ada_search_params_keys_iter_next(iter);
-        JS_SetPropertyUint32(ctx, arr, idx++, js_new_string_from_ada(ctx, key));
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, js_new_string_from_ada(ctx, key), JS_PROP_C_W_E);
     }
     ada_free_search_params_keys_iter(iter);
 
@@ -727,7 +727,7 @@ static JSValue js_search_params_values(JSContext *ctx, JSValueConst this_val,
     uint32_t idx = 0;
     while (ada_search_params_values_iter_has_next(iter)) {
         ada_string value = ada_search_params_values_iter_next(iter);
-        JS_SetPropertyUint32(ctx, arr, idx++, js_new_string_from_ada(ctx, value));
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, js_new_string_from_ada(ctx, value), JS_PROP_C_W_E);
     }
     ada_free_search_params_values_iter(iter);
 

@@ -267,16 +267,16 @@ static JSValue usages_from_flags(JSContext *ctx, uint32_t flags) {
     JSValue arr = JS_NewArray(ctx);
     uint32_t idx = 0;
     if (flags & PSA_KEY_USAGE_ENCRYPT)
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, "encrypt"));
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "encrypt"), JS_PROP_C_W_E);
     if (flags & PSA_KEY_USAGE_DECRYPT)
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, "decrypt"));
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "decrypt"), JS_PROP_C_W_E);
     if (flags & (PSA_KEY_USAGE_SIGN_MESSAGE | PSA_KEY_USAGE_SIGN_HASH))
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, "sign"));
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "sign"), JS_PROP_C_W_E);
     if (flags & (PSA_KEY_USAGE_VERIFY_MESSAGE | PSA_KEY_USAGE_VERIFY_HASH))
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, "verify"));
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "verify"), JS_PROP_C_W_E);
     if (flags & PSA_KEY_USAGE_DERIVE) {
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveKey"));
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveBits"));
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveKey"), JS_PROP_C_W_E);
+        JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveBits"), JS_PROP_C_W_E);
     }
     /* Freeze it */
     JSValue global = JS_GetGlobalObject(ctx);
@@ -373,7 +373,7 @@ static JSValue new_resolved_promise(JSContext *ctx, JSValue val) {
 
 static JSValue new_rejected_promise(JSContext *ctx, const char *msg) {
     JSValue err = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, msg));
+    JS_DefinePropertyValueStr(ctx, err, "message", JS_NewString(ctx, msg), JS_PROP_C_W_E);
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
     JSValue reject_fn = JS_GetPropertyStr(ctx, promise_ctor, "reject");
@@ -432,28 +432,28 @@ static JSValue js_cryptokey_get_algorithm(JSContext *ctx, JSValueConst this_val)
     if (!kd) return JS_EXCEPTION;
 
     JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "name", JS_NewString(ctx, kd->alg_name));
+    JS_DefinePropertyValueStr(ctx, obj, "name", JS_NewString(ctx, kd->alg_name), JS_PROP_C_W_E);
 
     switch (kd->algorithm) {
     case ALG_HMAC:
         if (kd->hash_alg) {
             JSValue hash_obj = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, hash_obj, "name",
-                              JS_NewString(ctx, hash_to_name(kd->hash_alg)));
-            JS_SetPropertyStr(ctx, obj, "hash", hash_obj);
+            JS_DefinePropertyValueStr(ctx, hash_obj, "name",
+                              JS_NewString(ctx, hash_to_name(kd->hash_alg)), JS_PROP_C_W_E);
+            JS_DefinePropertyValueStr(ctx, obj, "hash", hash_obj, JS_PROP_C_W_E);
         }
-        JS_SetPropertyStr(ctx, obj, "length",
-                          JS_NewInt64(ctx, (int64_t)kd->key_bits));
+        JS_DefinePropertyValueStr(ctx, obj, "length",
+                          JS_NewInt64(ctx, (int64_t)kd->key_bits), JS_PROP_C_W_E);
         break;
 
     case ALG_AES_CBC: case ALG_AES_CTR: case ALG_AES_GCM: case ALG_AES_KW:
-        JS_SetPropertyStr(ctx, obj, "length",
-                          JS_NewInt64(ctx, (int64_t)kd->key_bits));
+        JS_DefinePropertyValueStr(ctx, obj, "length",
+                          JS_NewInt64(ctx, (int64_t)kd->key_bits), JS_PROP_C_W_E);
         break;
 
     case ALG_RSA_OAEP: case ALG_RSASSA_PKCS1_V1_5: case ALG_RSA_PSS:
-        JS_SetPropertyStr(ctx, obj, "modulusLength",
-                          JS_NewInt64(ctx, (int64_t)kd->key_bits));
+        JS_DefinePropertyValueStr(ctx, obj, "modulusLength",
+                          JS_NewInt64(ctx, (int64_t)kd->key_bits), JS_PROP_C_W_E);
         /* publicExponent: typically 65537 */
         {
             uint8_t exp_bytes[] = {0x01, 0x00, 0x01}; /* 65537 */
@@ -464,20 +464,20 @@ static JSValue js_cryptokey_get_algorithm(JSContext *ctx, JSValueConst this_val)
             JS_FreeValue(ctx, ab);
             JS_FreeValue(ctx, u8_ctor);
             JS_FreeValue(ctx, global);
-            JS_SetPropertyStr(ctx, obj, "publicExponent", u8);
+            JS_DefinePropertyValueStr(ctx, obj, "publicExponent", u8, JS_PROP_C_W_E);
         }
         if (kd->hash_alg) {
             JSValue hash_obj = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, hash_obj, "name",
-                              JS_NewString(ctx, hash_to_name(kd->hash_alg)));
-            JS_SetPropertyStr(ctx, obj, "hash", hash_obj);
+            JS_DefinePropertyValueStr(ctx, hash_obj, "name",
+                              JS_NewString(ctx, hash_to_name(kd->hash_alg)), JS_PROP_C_W_E);
+            JS_DefinePropertyValueStr(ctx, obj, "hash", hash_obj, JS_PROP_C_W_E);
         }
         break;
 
     case ALG_ECDSA: case ALG_ECDH:
         if (kd->named_curve)
-            JS_SetPropertyStr(ctx, obj, "namedCurve",
-                              JS_NewString(ctx, kd->named_curve));
+            JS_DefinePropertyValueStr(ctx, obj, "namedCurve",
+                              JS_NewString(ctx, kd->named_curve), JS_PROP_C_W_E);
         break;
 
     case ALG_ED25519: case ALG_X25519:
@@ -487,9 +487,9 @@ static JSValue js_cryptokey_get_algorithm(JSContext *ctx, JSValueConst this_val)
     case ALG_HKDF: case ALG_PBKDF2:
         if (kd->hash_alg) {
             JSValue hash_obj = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, hash_obj, "name",
-                              JS_NewString(ctx, hash_to_name(kd->hash_alg)));
-            JS_SetPropertyStr(ctx, obj, "hash", hash_obj);
+            JS_DefinePropertyValueStr(ctx, hash_obj, "name",
+                              JS_NewString(ctx, hash_to_name(kd->hash_alg)), JS_PROP_C_W_E);
+            JS_DefinePropertyValueStr(ctx, obj, "hash", hash_obj, JS_PROP_C_W_E);
         }
         break;
     }
@@ -976,8 +976,8 @@ static JSValue js_subtle_generateKey(JSContext *ctx, JSValueConst this_val,
         JSValue pub_obj = make_cryptokey(ctx, pub_kd);
 
         JSValue pair = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, pair, "privateKey", priv_obj);
-        JS_SetPropertyStr(ctx, pair, "publicKey", pub_obj);
+        JS_DefinePropertyValueStr(ctx, pair, "privateKey", priv_obj, JS_PROP_C_W_E);
+        JS_DefinePropertyValueStr(ctx, pair, "publicKey", pub_obj, JS_PROP_C_W_E);
 
         JSValue result = new_resolved_promise(ctx, pair);
         JS_FreeValue(ctx, pair);

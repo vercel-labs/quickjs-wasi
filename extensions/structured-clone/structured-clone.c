@@ -292,7 +292,7 @@ static JSValue clone_error(JSContext *ctx, JSValue value) {
     /* Copy cause if present */
     JSValue cause = JS_GetPropertyStr(ctx, value, "cause");
     if (!JS_IsUndefined(cause) && !JS_IsException(cause)) {
-        JS_SetPropertyStr(ctx, result, "cause", cause);
+        JS_DefinePropertyValueStr(ctx, result, "cause", cause, JS_PROP_C_W_E);
     } else {
         JS_FreeValue(ctx, cause);
     }
@@ -483,7 +483,11 @@ static int clone_properties(JSContext *ctx, JSValue dst, JSValue src, CloneMemor
             return -1;
         }
 
-        JS_SetProperty(ctx, dst, tab[i].atom, cloned_val); /* takes ownership */
+        /* Takes ownership. Defined, so "__proto__" stays an own data property. */
+        if (JS_DefinePropertyValue(ctx, dst, tab[i].atom, cloned_val, JS_PROP_C_W_E) < 0) {
+            JS_FreePropertyEnum(ctx, tab, len);
+            return -1;
+        }
     }
 
     JS_FreePropertyEnum(ctx, tab, len);
@@ -631,7 +635,10 @@ static JSValue structured_clone_internal(JSContext *ctx, JSValue value, CloneMem
                     JS_FreeValue(ctx, result);
                     return JS_EXCEPTION;
                 }
-                JS_SetPropertyUint32(ctx, result, i, cloned);
+                if (JS_DefinePropertyValueUint32(ctx, result, i, cloned, JS_PROP_C_W_E) < 0) {
+                    JS_FreeValue(ctx, result);
+                    return JS_EXCEPTION;
+                }
             }
         }
 

@@ -628,8 +628,8 @@ static JSValue js_headers_getSetCookie(JSContext *ctx, JSValueConst this_val,
     uint32_t idx = 0;
     for (size_t i = 0; i < h->count; i++) {
         if (name_eq(h->entries[i].name, "set-cookie")) {
-            JS_SetPropertyUint32(ctx, arr, idx++,
-                JS_NewString(ctx, h->entries[i].value));
+            JS_DefinePropertyValueUint32(ctx, arr, idx++,
+                JS_NewString(ctx, h->entries[i].value), JS_PROP_C_W_E);
         }
     }
     return arr;
@@ -889,9 +889,9 @@ static JSValue js_headers_entries(JSContext *ctx, JSValueConst this_val,
     JSValue arr = JS_NewArray(ctx);
     for (size_t i = 0; i < count; i++) {
         JSValue pair = JS_NewArray(ctx);
-        JS_SetPropertyUint32(ctx, pair, 0, JS_NewString(ctx, sorted[i].name));
-        JS_SetPropertyUint32(ctx, pair, 1, JS_NewString(ctx, sorted[i].value));
-        JS_SetPropertyUint32(ctx, arr, i, pair);
+        JS_DefinePropertyValueUint32(ctx, pair, 0, JS_NewString(ctx, sorted[i].name), JS_PROP_C_W_E);
+        JS_DefinePropertyValueUint32(ctx, pair, 1, JS_NewString(ctx, sorted[i].value), JS_PROP_C_W_E);
+        JS_DefinePropertyValueUint32(ctx, arr, i, pair, JS_PROP_C_W_E);
         js_free(ctx, sorted[i].name);
         js_free(ctx, sorted[i].value);
     }
@@ -910,7 +910,7 @@ static JSValue js_headers_keys(JSContext *ctx, JSValueConst this_val,
 
     JSValue arr = JS_NewArray(ctx);
     for (size_t i = 0; i < count; i++) {
-        JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, sorted[i].name));
+        JS_DefinePropertyValueUint32(ctx, arr, i, JS_NewString(ctx, sorted[i].name), JS_PROP_C_W_E);
         js_free(ctx, sorted[i].name);
         js_free(ctx, sorted[i].value);
     }
@@ -929,7 +929,7 @@ static JSValue js_headers_values(JSContext *ctx, JSValueConst this_val,
 
     JSValue arr = JS_NewArray(ctx);
     for (size_t i = 0; i < count; i++) {
-        JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, sorted[i].value));
+        JS_DefinePropertyValueUint32(ctx, arr, i, JS_NewString(ctx, sorted[i].value), JS_PROP_C_W_E);
         js_free(ctx, sorted[i].name);
         js_free(ctx, sorted[i].value);
     }
