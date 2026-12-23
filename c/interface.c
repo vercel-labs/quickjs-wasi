@@ -46,7 +46,18 @@ static JSValue *jsvalue_to_heap(JSValue val) {
  * Returns a pointer to a heap-allocated JSValue (the return value).
  */
 __attribute__((import_module("env"), import_name("host_call")))
-extern JSValue *host_call(const char *name_ptr, int name_len, JSValue *this_ptr, int argc, JSValue **argv_ptr);
+extern JSValue *host_call(const char *name_ptr, int name_len, JSValue *this_ptr, int argc, JSValue **argv_ptr,
+                          void *frame, void *stack_pointer);
+
+void *JS_GetCurrentStackFrame(JSRuntime *rt);
+
+static inline void *get_stack_pointer(void) {
+    void *pointer;
+    __asm__(".globaltype __stack_pointer, i32\n"
+            "global.get __stack_pointer\n"
+            "local.set %0" : "=r"(pointer));
+    return pointer;
+}
 
 /*
  * Imported from the host environment. Called periodically during JS execution
@@ -205,8 +216,10 @@ static JSValue host_callback_trampoline(JSContext *ctx, JSValueConst this_val,
         }
     }
 
-    /* Call into the host */
-    JSValue *result_ptr = host_call(name, (int)name_len, this_ptr, argc, argv_ptrs);
+    /* Call into the host. It needs the frame and the stack pointer to recover
+     * from an exception. Passing them is cheaper than having it ask. */
+    JSValue *result_ptr = host_call(name, (int)name_len, this_ptr, argc, argv_ptrs,
+                                    JS_GetCurrentStackFrame(rt), get_stack_pointer());
 
     JS_FreeCString(ctx, name);
 
@@ -620,7 +633,6 @@ void qjs_set_max_stack_size(size_t size) {
 }
 
 /* Defined in quickjs-checkpoint.c */
-void *JS_GetCurrentStackFrame(JSRuntime *rt);
 int JS_UnwindStack(JSRuntime *rt, void *frame);
 bool JS_IsStackOverflow(JSRuntime *rt);
 

@@ -667,10 +667,15 @@ export class QuickJS {
   private setInstance(instance: WebAssembly.Instance) {
     this.instance = instance;
     this.exports = this.guardExports(instance.exports);
+    this.hostStack = this.exports.__stack_pointer.value;
   }
 
-  /** The QuickJS stack frame that called the running host function, if any. */
+  /**
+   * The QuickJS stack frame that called the running host function, if any, and
+   * the stack pointer. Every call that the host makes starts and ends with these.
+   */
   private hostFrame = 0;
+  private hostStack = 0;
 
   /**
    * Wrap the WASM exports so that the VM survives an exception passing through
@@ -681,8 +686,8 @@ export class QuickJS {
     const guarded: Record<string, unknown> = {};
     const stackPointer = exports.__stack_pointer as WebAssembly.Global;
     const unwind = exports.qjs_unwind as (framePtr: number) => number;
-    const recover = (error: unknown, savedPointer: number): never => {
-      stackPointer.value = savedPointer;
+    const recover = (error: unknown): never => {
+      stackPointer.value = this.hostStack;
       if (unwind(this.hostFrame) < 0 && !this.disposed) {
         this.asyncFailure = { error };
         this.dispose();
@@ -696,25 +701,29 @@ export class QuickJS {
       // WebAssembly ignores extra arguments.
       guarded[name] = typeof value !== 'function' || leaf.test(name) ? value
         : (a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown) => {
-          const savedPointer = stackPointer.value;
           try {
             return value(a, b, c, d, e, f);
           } catch (error) {
-            return recover(error, savedPointer);
+            return recover(error);
           }
         };
     }
+    // V8 looks up a property of an object with this many added keys in a hash
+    // table on every call. Using the object as a prototype makes it optimize that.
+    Object.create(guarded);
     return guarded as unknown as QuickJSExports;
   }
 
-  /** Run host code called from QuickJS, noting the frame that called it. */
+  /** Run host code called from QuickJS, noting where it was called from. */
   private enterHost<T>(fn: () => T): T {
-    const previous = this.hostFrame;
+    const { hostFrame, hostStack } = this;
+    this.hostStack = this.exports.__stack_pointer.value;
     this.hostFrame = this.exports.qjs_get_stack_frame();
     try {
       return fn();
     } finally {
-      this.hostFrame = previous;
+      this.hostFrame = hostFrame;
+      this.hostStack = hostStack;
     }
   }
 
@@ -878,6 +887,7 @@ export class QuickJS {
 
     // Restore the stack pointer
     vm.exports.__stack_pointer.value = snapshot.stackPointer;
+    vm.hostStack = snapshot.stackPointer;
 
     // Apply runtime limits
     QuickJS.applyLimits(vm, opts);
@@ -1147,8 +1157,19 @@ export class QuickJS {
     // Final shim for the main module: builtins + user overrides
     const wasiShim = { ...wasiBuiltins, ...wasiUserOverrides };
 
-    const hostCall = (namePtr: number, nameLen: number, thisPtr: number, argc: number, argvPtr: number): number => {
-      return vm.enterHost(() => vm.handleHostCall(namePtr, nameLen, thisPtr, argc, argvPtr));
+    const hostCall = (
+      namePtr: number, nameLen: number, thisPtr: number, argc: number, argvPtr: number, frame: number, stack: number,
+    ): number => {
+      // enterHost(), without a closure
+      const { hostFrame, hostStack } = vm;
+      vm.hostFrame = frame;
+      vm.hostStack = stack;
+      try {
+        return vm.handleHostCall(namePtr, nameLen, thisPtr, argc, argvPtr);
+      } finally {
+        vm.hostFrame = hostFrame;
+        vm.hostStack = hostStack;
+      }
     };
 
     const hostInterrupt = (): number => {
