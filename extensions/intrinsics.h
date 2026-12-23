@@ -32,6 +32,10 @@ extern void qjs_clone_object(JSValue *result, JSValue *value);
 /* Exported by the main module. Recursive functions must check this and throw. */
 extern int qjs_is_stack_overflow(void);
 
+/* Exported by the main module. Whether a typed array or DataView has no fixed
+ * length and follows its resizable buffer instead. */
+extern int qjs_is_length_tracking(JSValue *view);
+
 /* Init only: the global `name`, or undefined if that intrinsic is disabled. */
 static inline JSValue ext_capture_global(JSContext *ctx, const char *name) {
     JSValue global = JS_GetGlobalObject(ctx);

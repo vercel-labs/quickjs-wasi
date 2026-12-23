@@ -3860,6 +3860,16 @@ bool JS_IsStackOverflow(JSRuntime *rt)
     return js_check_stack_overflow(rt, 0);
 }
 
+/* Whether a typed array or DataView follows the length of its resizable buffer */
+bool JS_IsLengthTracking(JSValueConst view)
+{
+    if (JS_VALUE_GET_TAG(view) != JS_TAG_OBJECT)
+        return false;
+    JSObject *p = JS_VALUE_GET_OBJ(view);
+    return (is_typed_array(p->class_id) || p->class_id == JS_CLASS_DATAVIEW) &&
+           p->u.typed_array->track_rab;
+}
+
 #undef BOOL
 #undef TRUE
 #undef FALSE
