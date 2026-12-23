@@ -29,21 +29,28 @@ vm.evalCode(`
 
 - Constructor: `new URL(url)`, `new URL(url, base)` (full base URL resolution support)
 - Getters/Setters: `href`, `protocol`, `username`, `password`, `host`, `hostname`, `port`, `pathname`, `search`, `hash`
-- Read-only: `origin`
+- Read-only: `origin`, `searchParams` (linked: changing either one updates the other)
 - Methods: `toString()`, `toJSON()`
-- Static: `URL.canParse(url)`, `URL.canParse(url, base)`
+- Static: `URL.canParse(url [, base])`, `URL.parse(url [, base])` (returns `null` instead of throwing)
 - Full WHATWG compliance: percent-encoding, IDNA hostname normalization, default port stripping, path normalization
 
 ### `URLSearchParams`
 
-- Constructor: `new URLSearchParams(init)` (parses query strings)
+- Constructor: `new URLSearchParams(init)` with a query string, an object, or an iterable of `[name, value]` pairs
 - Methods: `get()`, `getAll()`, `set()`, `has(key [, value])`, `delete(key [, value])`, `append()`, `sort()`, `toString()`, `forEach()`, `entries()`, `keys()`, `values()`
 - Property: `size`
-- `[Symbol.iterator]`: aliased to `entries()`, enabling `for...of` iteration
+- `[Symbol.iterator]`: aliased to `entries()`, enabling `for...of` iteration. Iterators are live
 - Full WHATWG compliance: proper percent-encoding (spaces as `+`), key sorting
 
 ## Building
 
 ```bash
 make  # builds both quickjs.wasm and extensions/url/url.so
+```
+
+## Testing
+
+```bash
+pnpm run build
+pnpm test:wpt url  # official web-platform-tests, fetched on first use
 ```

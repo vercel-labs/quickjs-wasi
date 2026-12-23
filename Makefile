@@ -208,7 +208,7 @@ EXT_CXXFLAGS = \
 	-D_LIBCPP_HAS_NO_THREADS \
 	-D_LIBCPP_DISABLE_EXTERN_TEMPLATE
 
-EXT_HEADERS = extensions/engine-compat.h extensions/intrinsics.h
+EXT_HEADERS = extensions/engine-compat.h extensions/intrinsics.h extensions/webidl.h
 
 # Extensions: URL (backed by ada-url)
 # The libc++ string.cpp.o is extracted from the archive and linked directly
@@ -220,6 +220,7 @@ WASM_LIB_DIR = $(SYSROOT)/lib/wasm32-wasip1
 EXT_URL_OBJS = \
 	$(EXT_URL_DIR)/url.o \
 	$(EXT_URL_DIR)/ada/ada.o \
+	$(EXT_URL_DIR)/ada_params.o \
 	$(EXT_URL_DIR)/cxxstubs.o \
 	$(EXT_URL_BUILD)/string.cpp.o
 EXT_URL_SO = $(EXT_URL_DIR)/url.so
@@ -426,12 +427,15 @@ test-checkpoint-native: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.
 	$(BUILD_DIR)/test_checkpoint_ng test/native/test_checkpoint.js
 
 # URL extension: compile C source
-$(EXT_URL_DIR)/url.o: $(EXT_URL_DIR)/url.c $(EXT_HEADERS) $(QJS_PATCHED_DIR)/quickjs.h
+$(EXT_URL_DIR)/url.o: $(EXT_URL_DIR)/url.c $(EXT_URL_DIR)/ada_params.h $(EXT_HEADERS) $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -I$(EXT_URL_DIR) -c -o $@ $<
 
 # URL extension: compile ada C++ source
 $(EXT_URL_DIR)/ada/ada.o: $(EXT_URL_DIR)/ada/ada.cpp
 	$(CXX) $(EXT_CXXFLAGS) -c -o $@ $<
+
+$(EXT_URL_DIR)/ada_params.o: $(EXT_URL_DIR)/ada_params.cpp $(EXT_URL_DIR)/ada_params.h $(EXT_URL_DIR)/ada/ada.h
+	$(CXX) $(EXT_CXXFLAGS) -I$(EXT_URL_DIR) -c -o $@ $<
 
 # URL extension: compile C++ runtime stubs
 $(EXT_URL_DIR)/cxxstubs.o: $(EXT_URL_DIR)/cxxstubs.cpp
@@ -511,7 +515,7 @@ $(EXT_CRYPTO_SO): $(EXT_CRYPTO_ALL_OBJS)
 
 clean:
 	rm -rf $(BUILD_DIR) $(OUTPUT) \
-		$(EXT_URL_DIR)/url.o $(EXT_URL_DIR)/ada/ada.o \
+		$(EXT_URL_DIR)/url.o $(EXT_URL_DIR)/ada/ada.o $(EXT_URL_DIR)/ada_params.o \
 		$(EXT_URL_DIR)/cxxstubs.o $(EXT_URL_BUILD) \
 		$(EXT_URL_SO) \
 		$(EXT_ENC_DIR)/encoding.o $(EXT_ENC_SO) \

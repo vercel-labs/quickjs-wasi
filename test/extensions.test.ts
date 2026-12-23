@@ -551,3 +551,28 @@ describe('extension snapshot/restore', () => {
     expect(parsed.newUrl).toBe('c.com');
   });
 });
+
+// The official tests cover the specification: `pnpm test:wpt url`.
+describe('URL.searchParams', () => {
+  it('collects a URL and its search params that refer to each other', async () => {
+    using vm = await QuickJS.create({ wasm: wasmBytes, extensions: [{ name: 'url', wasm: urlExtBytes }] });
+    const allocate = () => {
+      vm.evalCode(`for (let i = 0; i < 2000; i++) {
+        const params = new URL('https://example.com/?a=' + i).searchParams;
+        params.iterator = params.entries();
+      }`).dispose();
+      vm.runGC();
+      return vm.getMemoryUsage().objCount;
+    };
+    const before = allocate();
+    expect(allocate()).toBeLessThan(before + 100);
+  });
+
+  it('keeps the URL of search params that are still in use', async () => {
+    using vm = await QuickJS.create({ wasm: wasmBytes, extensions: [{ name: 'url', wasm: urlExtBytes }] });
+    vm.evalCode(`globalThis.params = new URL('https://example.com/?a=1').searchParams`).dispose();
+    vm.runGC();
+    expect(vm.evalCode(`params.append('b', '2'); params.toString()`)
+      .consume((handle) => handle.toString())).toBe('a=1&b=2');
+  });
+});

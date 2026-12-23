@@ -1,820 +1,524 @@
 /*
  * QuickJS Extension: URL and URLSearchParams
  *
- * A WHATWG URL Standard compliant implementation backed by the ada-url library
- * (https://github.com/ada-url/ada). Compiled as a WASM shared library (.so)
- * that links against the QuickJS C API exported by the main quickjs.wasm module.
- *
- * The extension provides:
- *   - URL class (constructor with base URL support, property getters/setters,
- *     toString, toJSON, canParse static method)
- *   - URLSearchParams class (constructor, get, getAll, set, has, delete,
- *     append, sort, toString, size, entries, keys, values, forEach)
- *
- * NOTE: All string conversions use JS_ToCStringLen() (not JS_ToCString())
- * to correctly handle JavaScript strings containing embedded null bytes (\u0000).
- * The ada C API accepts explicit length parameters for this reason.
+ * Implements the WHATWG URL Standard API (https://url.spec.whatwg.org/) on top
+ * of the ada-url library (https://github.com/ada-url/ada). Compiled as a WASM
+ * shared library (.so) that links against the QuickJS C API exported by the
+ * main quickjs.wasm module.
  */
 
-#include "../intrinsics.h"
-#include "ada/ada_c.h"
-#include <stdlib.h>
-#include <string.h>
+#include "../webidl.h"
+#include "ada_params.h"
 #include <stdio.h>
+#include <string.h>
 
-/* ---- Helper: create a JS string from an ada_string (non-owning view) ---- */
-
-static JSValue js_new_string_from_ada(JSContext *ctx, ada_string s) {
-    if (s.data == NULL || s.length == 0)
-        return JS_NewString(ctx, "");
-    return JS_NewStringLen(ctx, s.data, s.length);
-}
-
-/* ---- URL Class ---- */
+#define countof(x) (sizeof(x) / sizeof((x)[0]))
 
 static JSClassID js_url_class_id;
+static JSClassID js_search_params_class_id;
 
-static void js_url_finalizer(JSRuntime *rt, JSValue val) {
-    ada_url url = (ada_url)JS_GetOpaque(val, js_url_class_id);
-    if (url) {
-        ada_free(url);
-    }
-}
-
-static JSClassDef js_url_class = {
-    "URL",
-    .finalizer = js_url_finalizer,
-};
-
-static JSValue js_url_constructor(JSContext *ctx, JSValueConst new_target,
-                                   int argc, JSValueConst *argv)
-{
-    if (argc < 1)
-        return JS_ThrowTypeError(ctx, "URL constructor requires at least 1 argument");
-
-    size_t input_len;
-    const char *input = JS_ToCStringLen(ctx, &input_len, argv[0]);
-    if (!input) return JS_EXCEPTION;
-
+/* A URL and its searchParams refer to each other. The URL's object is created
+ * on first use, since most URLs never need one. */
+typedef struct {
     ada_url url;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        size_t base_len;
-        const char *base = JS_ToCStringLen(ctx, &base_len, argv[1]);
-        if (!base) {
-            JS_FreeCString(ctx, input);
-            return JS_EXCEPTION;
-        }
-        url = ada_parse_with_base(input, input_len, base, base_len);
-        JS_FreeCString(ctx, base);
-    } else {
-        url = ada_parse(input, input_len);
-    }
-    JS_FreeCString(ctx, input);
+    JSValue search_params; /* undefined until first used */
+} URLData;
 
-    if (!ada_is_valid(url)) {
-        ada_free(url);
-        return JS_ThrowTypeError(ctx, "Invalid URL");
-    }
+typedef struct {
+    ada_url_search_params params;
+    JSValue url; /* undefined unless this belongs to a URL */
+} SearchParamsData;
 
-    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-    if (JS_IsException(proto)) {
-        ada_free(url);
-        return JS_EXCEPTION;
-    }
-
-    JSValue obj = JS_NewObjectProtoClass(ctx, proto, js_url_class_id);
-    JS_FreeValue(ctx, proto);
-    if (JS_IsException(obj)) {
-        ada_free(url);
-        return JS_EXCEPTION;
-    }
-
-    JS_SetOpaque(obj, url);
-    return obj;
+static JSValue new_string(JSContext *ctx, ada_string string) {
+    return JS_NewStringLen(ctx, string.data ? string.data : "", string.length);
 }
 
-/* Property getters */
-
-static JSValue js_url_get_href(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_href(url));
-}
-
-static JSValue js_url_get_protocol(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_protocol(url));
-}
-
-static JSValue js_url_get_username(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_username(url));
-}
-
-static JSValue js_url_get_password(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_password(url));
-}
-
-static JSValue js_url_get_host(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_host(url));
-}
-
-static JSValue js_url_get_hostname(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_hostname(url));
-}
-
-static JSValue js_url_get_port(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_port(url));
-}
-
-static JSValue js_url_get_pathname(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_pathname(url));
-}
-
-static JSValue js_url_get_search(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_search(url));
-}
-
-static JSValue js_url_get_hash(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    return js_new_string_from_ada(ctx, ada_get_hash(url));
-}
-
-static JSValue js_url_get_origin(JSContext *ctx, JSValueConst this_val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    ada_owned_string origin = ada_get_origin(url);
-    JSValue result;
-    if (origin.data == NULL) {
-        result = JS_NewString(ctx, "");
-    } else {
-        result = JS_NewStringLen(ctx, origin.data, origin.length);
-    }
-    ada_free_owned_string(origin);
+/* Consumes `string`. */
+static JSValue new_owned_string(JSContext *ctx, ada_owned_string string) {
+    JSValue result = JS_NewStringLen(ctx, string.data ? string.data : "", string.length);
+    ada_free_owned_string(string);
     return result;
 }
 
-/* Property setters */
-
-static JSValue js_url_set_href(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    if (!ada_set_href(url, str, len)) {
-        JS_FreeCString(ctx, str);
-        return JS_ThrowTypeError(ctx, "Invalid URL");
-    }
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_protocol(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_protocol(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_username(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_username(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_password(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_password(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_host(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_host(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_hostname(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_hostname(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_port(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_port(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_pathname(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_pathname(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_search(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_search(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_url_set_hash(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
-    ada_url url = (ada_url)JS_GetOpaque(this_val, js_url_class_id);
-    if (!url) return JS_EXCEPTION;
-    size_t len;
-    const char *str = JS_ToCStringLen(ctx, &len, val);
-    if (!str) return JS_EXCEPTION;
-    ada_set_hash(url, str, len);
-    JS_FreeCString(ctx, str);
-    return JS_UNDEFINED;
-}
-
-/* Methods */
-
-static JSValue js_url_toString(JSContext *ctx, JSValueConst this_val,
-                                int argc, JSValueConst *argv) {
-    return js_url_get_href(ctx, this_val);
-}
-
-static JSValue js_url_toJSON(JSContext *ctx, JSValueConst this_val,
-                              int argc, JSValueConst *argv) {
-    return js_url_get_href(ctx, this_val);
-}
-
-/* Static method: URL.canParse(url [, base]) */
-static JSValue js_url_canParse(JSContext *ctx, JSValueConst this_val,
-                                int argc, JSValueConst *argv) {
-    if (argc < 1)
-        return JS_FALSE;
-
-    size_t input_len;
-    const char *input = JS_ToCStringLen(ctx, &input_len, argv[0]);
-    if (!input) return JS_EXCEPTION;
-
-    int result;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        size_t base_len;
-        const char *base = JS_ToCStringLen(ctx, &base_len, argv[1]);
-        if (!base) {
-            JS_FreeCString(ctx, input);
-            return JS_EXCEPTION;
-        }
-        result = ada_can_parse_with_base(input, input_len, base, base_len);
-        JS_FreeCString(ctx, base);
-    } else {
-        result = ada_can_parse(input, input_len);
-    }
-    JS_FreeCString(ctx, input);
-    return result ? JS_TRUE : JS_FALSE;
-}
-
-static const JSCFunctionListEntry js_url_proto_funcs[] = {
-    JS_CGETSET_DEF("href", js_url_get_href, js_url_set_href),
-    JS_CGETSET_DEF("protocol", js_url_get_protocol, js_url_set_protocol),
-    JS_CGETSET_DEF("username", js_url_get_username, js_url_set_username),
-    JS_CGETSET_DEF("password", js_url_get_password, js_url_set_password),
-    JS_CGETSET_DEF("host", js_url_get_host, js_url_set_host),
-    JS_CGETSET_DEF("hostname", js_url_get_hostname, js_url_set_hostname),
-    JS_CGETSET_DEF("port", js_url_get_port, js_url_set_port),
-    JS_CGETSET_DEF("pathname", js_url_get_pathname, js_url_set_pathname),
-    JS_CGETSET_DEF("search", js_url_get_search, js_url_set_search),
-    JS_CGETSET_DEF("hash", js_url_get_hash, js_url_set_hash),
-    JS_CGETSET_DEF("origin", js_url_get_origin, NULL),
-    JS_CFUNC_DEF("toString", 0, js_url_toString),
-    JS_CFUNC_DEF("toJSON", 0, js_url_toJSON),
-};
-
-/* ---- URLSearchParams Class ---- */
-
-static JSClassID js_search_params_class_id;
+/* ================================================================
+ * URLSearchParams
+ * ================================================================ */
 
 static void js_search_params_finalizer(JSRuntime *rt, JSValue val) {
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(val, js_search_params_class_id);
-    if (sp) {
-        ada_free_search_params(sp);
-    }
+    SearchParamsData *data = JS_GetOpaque(val, js_search_params_class_id);
+    if (!data) return;
+    ada_free_search_params(data->params);
+    JS_FreeValueRT(rt, data->url);
+    js_free_rt(rt, data);
+}
+
+static void js_search_params_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func) {
+    SearchParamsData *data = JS_GetOpaque(val, js_search_params_class_id);
+    if (data) JS_MarkValue(rt, data->url, mark_func);
 }
 
 static JSClassDef js_search_params_class = {
     "URLSearchParams",
     .finalizer = js_search_params_finalizer,
+    .gc_mark = js_search_params_mark,
 };
 
-static JSValue js_search_params_constructor(JSContext *ctx, JSValueConst new_target,
-                                             int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp;
+/* Attach new state, parsed from `query`, to an object. */
+static SearchParamsData *search_params_init(JSContext *ctx, JSValueConst obj, const char *query,
+                                            size_t size) {
+    SearchParamsData *data = js_mallocz(ctx, sizeof(*data));
+    if (!data) return NULL;
+    data->url = JS_UNDEFINED;
+    data->params = ada_parse_search_params(query, size);
+    JS_SetOpaque(obj, data);
+    return data;
+}
 
-    if (argc >= 1 && JS_IsString(argv[0])) {
-        size_t str_len;
-        const char *str = JS_ToCStringLen(ctx, &str_len, argv[0]);
-        if (!str) return JS_EXCEPTION;
-        /* Skip leading '?' if present */
-        const char *input = str;
-        size_t input_len = str_len;
-        if (input_len > 0 && *input == '?') {
-            input++;
-            input_len--;
+static SearchParamsData *get_search_params(JSContext *ctx, JSValueConst this_val) {
+    return JS_GetOpaque2(ctx, this_val, js_search_params_class_id);
+}
+
+/* The update steps: write the list back to the URL it belongs to. */
+static void search_params_update(SearchParamsData *data) {
+    if (JS_IsUndefined(data->url)) return;
+    URLData *url = JS_GetOpaque(data->url, js_url_class_id);
+    ada_owned_string query = ada_search_params_to_string(data->params);
+    ada_set_search(url->url, query.data ? query.data : "", query.length);
+    ada_free_owned_string(query);
+}
+
+/* Convert up to two USVString arguments. The second may be optional. Returns
+ * the number converted, or -1 on exception. */
+typedef struct { const char *strings[2]; size_t sizes[2]; } StringArguments;
+
+static void free_strings(JSContext *ctx, StringArguments *args) {
+    for (int i = 0; i < 2; i++)
+        if (args->strings[i]) JS_FreeCString(ctx, args->strings[i]);
+}
+
+static int get_strings(JSContext *ctx, int argc, JSValueConst *argv, int required,
+                       StringArguments *out) {
+    memset(out, 0, sizeof(*out));
+    if (webidl_require_arguments(ctx, argc, required) < 0) return -1;
+    int count = 0;
+    for (; count < 2 && count < argc; count++) {
+        if (count >= required && JS_IsUndefined(argv[count])) break;
+        out->strings[count] = webidl_to_usvstring(ctx, argv[count], &out->sizes[count]);
+        if (!out->strings[count]) {
+            free_strings(ctx, out);
+            return -1;
         }
-        sp = ada_parse_search_params(input, input_len);
-        JS_FreeCString(ctx, str);
-    } else {
-        sp = ada_parse_search_params("", 0);
     }
-
-    if (!sp) return JS_ThrowOutOfMemory(ctx);
-
-    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-    if (JS_IsException(proto)) {
-        ada_free_search_params(sp);
-        return JS_EXCEPTION;
-    }
-
-    JSValue obj = JS_NewObjectProtoClass(ctx, proto, js_search_params_class_id);
-    JS_FreeValue(ctx, proto);
-    if (JS_IsException(obj)) {
-        ada_free_search_params(sp);
-        return JS_EXCEPTION;
-    }
-
-    JS_SetOpaque(obj, sp);
-    return obj;
+    return count;
 }
 
-static JSValue js_search_params_get(JSContext *ctx, JSValueConst this_val,
-                                     int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp || argc < 1) return JS_NULL;
-
-    size_t key_len;
-    const char *key = JS_ToCStringLen(ctx, &key_len, argv[0]);
-    if (!key) return JS_EXCEPTION;
-
-    if (!ada_search_params_has(sp, key, key_len)) {
-        JS_FreeCString(ctx, key);
-        return JS_NULL;
-    }
-
-    ada_string val = ada_search_params_get(sp, key, key_len);
-    JS_FreeCString(ctx, key);
-    return js_new_string_from_ada(ctx, val);
-}
-
-static JSValue js_search_params_getAll(JSContext *ctx, JSValueConst this_val,
-                                        int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp || argc < 1) return JS_NewArray(ctx);
-
-    size_t key_len;
-    const char *key = JS_ToCStringLen(ctx, &key_len, argv[0]);
-    if (!key) return JS_EXCEPTION;
-
-    ada_strings strings = ada_search_params_get_all(sp, key, key_len);
-    JS_FreeCString(ctx, key);
-
-    size_t count = ada_strings_size(strings);
-    JSValue arr = JS_NewArray(ctx);
-    for (size_t i = 0; i < count; i++) {
-        ada_string s = ada_strings_get(strings, i);
-        JS_DefinePropertyValueUint32(ctx, arr, i, js_new_string_from_ada(ctx, s), JS_PROP_C_W_E);
-    }
-    ada_free_strings(strings);
-    return arr;
-}
-
-static JSValue js_search_params_set(JSContext *ctx, JSValueConst this_val,
-                                     int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp || argc < 2) return JS_UNDEFINED;
-
-    size_t key_len, value_len;
-    const char *key = JS_ToCStringLen(ctx, &key_len, argv[0]);
-    const char *value = JS_ToCStringLen(ctx, &value_len, argv[1]);
-    if (!key || !value) {
-        if (key) JS_FreeCString(ctx, key);
-        if (value) JS_FreeCString(ctx, value);
-        return JS_EXCEPTION;
-    }
-
-    ada_search_params_set(sp, key, key_len, value, value_len);
-    JS_FreeCString(ctx, key);
-    JS_FreeCString(ctx, value);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_search_params_has(JSContext *ctx, JSValueConst this_val,
-                                     int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp || argc < 1) return JS_FALSE;
-
-    size_t key_len;
-    const char *key = JS_ToCStringLen(ctx, &key_len, argv[0]);
-    if (!key) return JS_EXCEPTION;
-
-    int result;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        size_t value_len;
-        const char *value = JS_ToCStringLen(ctx, &value_len, argv[1]);
-        if (!value) {
-            JS_FreeCString(ctx, key);
-            return JS_EXCEPTION;
+static JSValue js_search_params_constructor(JSContext *ctx, JSValueConst new_target, int argc,
+                                            JSValueConst *argv) {
+    JSValueConst init = argc > 0 ? argv[0] : JS_UNDEFINED;
+    JSValue obj = webidl_new_object(ctx, new_target, js_search_params_class_id);
+    if (JS_IsException(obj)) return obj;
+    int status = 0;
+    if (JS_IsObject(init)) {
+        WebIDLPairs list = { webidl_to_usvstring };
+        status = webidl_convert_pairs(ctx, init, &list);
+        SearchParamsData *data = status == 0 ? search_params_init(ctx, obj, "", 0) : NULL;
+        if (!data) status = -1;
+        for (uint32_t i = 0; i < list.count && data; i++) {
+            const WebIDLPair *pair = &list.pairs[i];
+            ada_search_params_append(data->params, pair->strings[0], pair->sizes[0],
+                                     pair->strings[1], pair->sizes[1]);
         }
-        result = ada_search_params_has_value(sp, key, key_len, value, value_len);
-        JS_FreeCString(ctx, value);
+        webidl_free_pairs(ctx, &list);
     } else {
-        result = ada_search_params_has(sp, key, key_len);
+        size_t size = 0;
+        const char *query = JS_IsUndefined(init) ? NULL : webidl_to_usvstring(ctx, init, &size);
+        if (!query && !JS_IsUndefined(init)) status = -1;
+        /* Parsing strips one leading "?". */
+        else if (!search_params_init(ctx, obj, query ? query : "", size)) status = -1;
+        if (query) JS_FreeCString(ctx, query);
     }
-    JS_FreeCString(ctx, key);
-    return result ? JS_TRUE : JS_FALSE;
+    if (status == 0) return obj;
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
 }
 
-static JSValue js_search_params_delete(JSContext *ctx, JSValueConst this_val,
-                                        int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp || argc < 1) return JS_UNDEFINED;
-
-    size_t key_len;
-    const char *key = JS_ToCStringLen(ctx, &key_len, argv[0]);
-    if (!key) return JS_EXCEPTION;
-
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        size_t value_len;
-        const char *value = JS_ToCStringLen(ctx, &value_len, argv[1]);
-        if (!value) {
-            JS_FreeCString(ctx, key);
-            return JS_EXCEPTION;
-        }
-        ada_search_params_remove_value(sp, key, key_len, value, value_len);
-        JS_FreeCString(ctx, value);
-    } else {
-        ada_search_params_remove(sp, key, key_len);
-    }
-    JS_FreeCString(ctx, key);
-    return JS_UNDEFINED;
+static JSValue js_search_params_get_size(JSContext *ctx, JSValueConst this_val) {
+    SearchParamsData *data = get_search_params(ctx, this_val);
+    return data ? JS_NewUint32(ctx, ada_search_params_size(data->params)) : JS_EXCEPTION;
 }
 
-static JSValue js_search_params_append(JSContext *ctx, JSValueConst this_val,
-                                        int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp || argc < 2) return JS_UNDEFINED;
+enum { PARAMS_APPEND, PARAMS_DELETE, PARAMS_GET, PARAMS_GET_ALL, PARAMS_HAS, PARAMS_SET };
 
-    size_t key_len, value_len;
-    const char *key = JS_ToCStringLen(ctx, &key_len, argv[0]);
-    const char *value = JS_ToCStringLen(ctx, &value_len, argv[1]);
-    if (!key || !value) {
-        if (key) JS_FreeCString(ctx, key);
-        if (value) JS_FreeCString(ctx, value);
-        return JS_EXCEPTION;
+static JSValue js_search_params_method(JSContext *ctx, JSValueConst this_val, int argc,
+                                       JSValueConst *argv, int method) {
+    SearchParamsData *data = get_search_params(ctx, this_val);
+    if (!data) return JS_EXCEPTION;
+    StringArguments args;
+    int takes_value = method != PARAMS_GET && method != PARAMS_GET_ALL;
+    int count = get_strings(ctx, !takes_value && argc > 1 ? 1 : argc, argv,
+                            method == PARAMS_APPEND || method == PARAMS_SET ? 2 : 1, &args);
+    if (count < 0) return JS_EXCEPTION;
+    const char *name = args.strings[0], *value = args.strings[1];
+    size_t name_size = args.sizes[0], value_size = args.sizes[1];
+    JSValue result = JS_UNDEFINED;
+    switch (method) {
+    case PARAMS_APPEND:
+        ada_search_params_append(data->params, name, name_size, value, value_size);
+        search_params_update(data);
+        break;
+    case PARAMS_SET:
+        ada_search_params_set(data->params, name, name_size, value, value_size);
+        search_params_update(data);
+        break;
+    case PARAMS_DELETE:
+        if (count == 2)
+            ada_search_params_remove_value(data->params, name, name_size, value, value_size);
+        else
+            ada_search_params_remove(data->params, name, name_size);
+        search_params_update(data);
+        break;
+    case PARAMS_HAS:
+        result = JS_NewBool(ctx, count == 2
+            ? ada_search_params_has_value(data->params, name, name_size, value, value_size)
+            : ada_search_params_has(data->params, name, name_size));
+        break;
+    case PARAMS_GET:
+        result = ada_search_params_has(data->params, name, name_size)
+            ? new_string(ctx, ada_search_params_get(data->params, name, name_size)) : JS_NULL;
+        break;
+    case PARAMS_GET_ALL: {
+        ada_strings strings = ada_search_params_get_all(data->params, name, name_size);
+        result = JS_NewArray(ctx);
+        for (size_t i = 0; i < ada_strings_size(strings) && !JS_IsException(result); i++)
+            JS_DefinePropertyValueUint32(ctx, result, i, new_string(ctx, ada_strings_get(strings, i)),
+                                         JS_PROP_C_W_E);
+        ada_free_strings(strings);
+        break;
     }
-
-    ada_search_params_append(sp, key, key_len, value, value_len);
-    JS_FreeCString(ctx, key);
-    JS_FreeCString(ctx, value);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_search_params_sort(JSContext *ctx, JSValueConst this_val,
-                                      int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp) return JS_UNDEFINED;
-    ada_search_params_sort(sp);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_search_params_toString(JSContext *ctx, JSValueConst this_val,
-                                          int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp) return JS_NewString(ctx, "");
-
-    ada_owned_string str = ada_search_params_to_string(sp);
-    JSValue result;
-    if (str.data == NULL) {
-        result = JS_NewString(ctx, "");
-    } else {
-        result = JS_NewStringLen(ctx, str.data, str.length);
     }
-    ada_free_owned_string(str);
+    free_strings(ctx, &args);
     return result;
 }
 
-static JSValue url_checkpoint_write(JSContext *ctx, JSValueConst obj)
-{
-    ada_url url = JS_GetOpaque2(ctx, obj, js_url_class_id);
-    return url ? js_new_string_from_ada(ctx, ada_get_href(url)) : JS_EXCEPTION;
-}
-
-static int url_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state)
-{
-    if (!JS_IsString(state)) {
-        JS_ThrowTypeError(ctx, "invalid URL checkpoint");
-        return -1;
-    }
-    size_t length;
-    const char *text = JS_ToCStringLen(ctx, &length, state);
-    if (!text)
-        return -1;
-    ada_url url = ada_parse(text, length);
-    JS_FreeCString(ctx, text);
-    if (!ada_is_valid(url)) {
-        ada_free(url);
-        JS_ThrowTypeError(ctx, "invalid URL checkpoint");
-        return -1;
-    }
-    JS_SetOpaque(obj, url);
-    return 0;
-}
-
-static JSValue search_params_checkpoint_write(JSContext *ctx, JSValueConst obj)
-{
-    return js_search_params_toString(ctx, obj, 0, NULL);
-}
-
-static int search_params_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state)
-{
-    if (!JS_IsString(state)) {
-        JS_ThrowTypeError(ctx, "invalid URLSearchParams checkpoint");
-        return -1;
-    }
-    size_t length;
-    const char *text = JS_ToCStringLen(ctx, &length, state);
-    if (!text)
-        return -1;
-    ada_url_search_params params = ada_parse_search_params(text, length);
-    JS_FreeCString(ctx, text);
-    if (!params) {
-        JS_ThrowOutOfMemory(ctx);
-        return -1;
-    }
-    JS_SetOpaque(obj, params);
-    return 0;
-}
-
-static JSValue js_search_params_get_size(JSContext *ctx, JSValueConst this_val)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp) return JS_NewInt32(ctx, 0);
-    return JS_NewInt32(ctx, (int)ada_search_params_size(sp));
-}
-
-static JSValue js_search_params_forEach(JSContext *ctx, JSValueConst this_val,
-                                         int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp || argc < 1) return JS_UNDEFINED;
-
-    JSValueConst callback = argv[0];
-    JSValue this_arg = argc >= 2 ? JS_DupValue(ctx, argv[1]) : JS_UNDEFINED;
-
-    ada_url_search_params_entries_iter iter = ada_search_params_get_entries(sp);
-    while (ada_search_params_entries_iter_has_next(iter)) {
-        ada_string_pair pair = ada_search_params_entries_iter_next(iter);
-        JSValue key = js_new_string_from_ada(ctx, pair.key);
-        JSValue value = js_new_string_from_ada(ctx, pair.value);
-
-        JSValue args[3] = { value, key, this_val };
-        JSValue ret = JS_Call(ctx, callback, this_arg, 3, args);
-        JS_FreeValue(ctx, key);
-        JS_FreeValue(ctx, value);
-        if (JS_IsException(ret)) {
-            ada_free_search_params_entries_iter(iter);
-            JS_FreeValue(ctx, this_arg);
-            return JS_EXCEPTION;
-        }
-        JS_FreeValue(ctx, ret);
-    }
-    ada_free_search_params_entries_iter(iter);
-    JS_FreeValue(ctx, this_arg);
+static JSValue js_search_params_sort(JSContext *ctx, JSValueConst this_val, int argc,
+                                     JSValueConst *argv) {
+    SearchParamsData *data = get_search_params(ctx, this_val);
+    if (!data) return JS_EXCEPTION;
+    ada_search_params_sort(data->params);
+    search_params_update(data);
     return JS_UNDEFINED;
 }
 
-/* Array.prototype.values, captured at init */
-static JSValue array_values = JS_UNDEFINED;
-
-/* Helper: return an iterator over arr, consuming arr */
-static JSValue js_call_array_iterator(JSContext *ctx, JSValue arr) {
-    JSValue result = JS_Call(ctx, array_values, arr, 0, NULL);
-    JS_FreeValue(ctx, arr);
-    return result;
+static JSValue js_search_params_toString(JSContext *ctx, JSValueConst this_val, int argc,
+                                         JSValueConst *argv) {
+    SearchParamsData *data = get_search_params(ctx, this_val);
+    return data ? new_owned_string(ctx, ada_search_params_to_string(data->params)) : JS_EXCEPTION;
 }
 
-static JSValue js_search_params_entries(JSContext *ctx, JSValueConst this_val,
-                                         int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp) return JS_NewArray(ctx);
-
-    ada_url_search_params_entries_iter iter = ada_search_params_get_entries(sp);
-    JSValue arr = JS_NewArray(ctx);
-    uint32_t idx = 0;
-    while (ada_search_params_entries_iter_has_next(iter)) {
-        ada_string_pair pair = ada_search_params_entries_iter_next(iter);
-        JSValue entry = JS_NewArray(ctx);
-        JS_DefinePropertyValueUint32(ctx, entry, 0, js_new_string_from_ada(ctx, pair.key), JS_PROP_C_W_E);
-        JS_DefinePropertyValueUint32(ctx, entry, 1, js_new_string_from_ada(ctx, pair.value), JS_PROP_C_W_E);
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, entry, JS_PROP_C_W_E);
-    }
-    ada_free_search_params_entries_iter(iter);
-
-    return js_call_array_iterator(ctx, arr);
-}
-
-static JSValue js_search_params_keys(JSContext *ctx, JSValueConst this_val,
-                                      int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp) return JS_NewArray(ctx);
-
-    ada_url_search_params_keys_iter iter = ada_search_params_get_keys(sp);
-    JSValue arr = JS_NewArray(ctx);
-    uint32_t idx = 0;
-    while (ada_search_params_keys_iter_has_next(iter)) {
-        ada_string key = ada_search_params_keys_iter_next(iter);
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, js_new_string_from_ada(ctx, key), JS_PROP_C_W_E);
-    }
-    ada_free_search_params_keys_iter(iter);
-
-    return js_call_array_iterator(ctx, arr);
-}
-
-static JSValue js_search_params_values(JSContext *ctx, JSValueConst this_val,
-                                        int argc, JSValueConst *argv)
-{
-    ada_url_search_params sp = (ada_url_search_params)JS_GetOpaque(this_val, js_search_params_class_id);
-    if (!sp) return JS_NewArray(ctx);
-
-    ada_url_search_params_values_iter iter = ada_search_params_get_values(sp);
-    JSValue arr = JS_NewArray(ctx);
-    uint32_t idx = 0;
-    while (ada_search_params_values_iter_has_next(iter)) {
-        ada_string value = ada_search_params_values_iter_next(iter);
-        JS_DefinePropertyValueUint32(ctx, arr, idx++, js_new_string_from_ada(ctx, value), JS_PROP_C_W_E);
-    }
-    ada_free_search_params_values_iter(iter);
-
-    return js_call_array_iterator(ctx, arr);
+static int search_params_pair_at(JSContext *ctx, JSValueConst target, uint32_t index,
+                                 JSValue *name, JSValue *value) {
+    SearchParamsData *data = JS_GetOpaque(target, js_search_params_class_id);
+    ada_string_pair pair;
+    if (!ada_search_params_at(data->params, index, &pair)) return 0;
+    *name = new_string(ctx, pair.key);
+    *value = new_string(ctx, pair.value);
+    if (!JS_IsException(*name) && !JS_IsException(*value)) return 1;
+    JS_FreeValue(ctx, *name);
+    JS_FreeValue(ctx, *value);
+    return -1;
 }
 
 static const JSCFunctionListEntry js_search_params_proto_funcs[] = {
-    JS_CFUNC_DEF("get", 1, js_search_params_get),
-    JS_CFUNC_DEF("getAll", 1, js_search_params_getAll),
-    JS_CFUNC_DEF("set", 2, js_search_params_set),
-    JS_CFUNC_DEF("has", 1, js_search_params_has),
-    JS_CFUNC_DEF("delete", 1, js_search_params_delete),
-    JS_CFUNC_DEF("append", 2, js_search_params_append),
-    JS_CFUNC_DEF("sort", 0, js_search_params_sort),
-    JS_CFUNC_DEF("toString", 0, js_search_params_toString),
-    JS_CFUNC_DEF("forEach", 1, js_search_params_forEach),
-    JS_CFUNC_DEF("entries", 0, js_search_params_entries),
-    JS_CFUNC_DEF("keys", 0, js_search_params_keys),
-    JS_CFUNC_DEF("values", 0, js_search_params_values),
-    JS_CGETSET_DEF("size", js_search_params_get_size, NULL),
+    WEBIDL_ATTRIBUTE("size", js_search_params_get_size, NULL),
+    WEBIDL_METHOD_MAGIC("append", 2, js_search_params_method, PARAMS_APPEND),
+    WEBIDL_METHOD_MAGIC("delete", 1, js_search_params_method, PARAMS_DELETE),
+    WEBIDL_METHOD_MAGIC("get", 1, js_search_params_method, PARAMS_GET),
+    WEBIDL_METHOD_MAGIC("getAll", 1, js_search_params_method, PARAMS_GET_ALL),
+    WEBIDL_METHOD_MAGIC("has", 1, js_search_params_method, PARAMS_HAS),
+    WEBIDL_METHOD_MAGIC("set", 2, js_search_params_method, PARAMS_SET),
+    WEBIDL_METHOD("sort", 0, js_search_params_sort),
+    WEBIDL_METHOD("toString", 0, js_search_params_toString),
 };
 
-/* ---- Extension entry point ---- */
+/* ================================================================
+ * URL
+ * ================================================================ */
+
+static void js_url_finalizer(JSRuntime *rt, JSValue val) {
+    URLData *data = JS_GetOpaque(val, js_url_class_id);
+    if (!data) return;
+    ada_free(data->url);
+    JS_FreeValueRT(rt, data->search_params);
+    js_free_rt(rt, data);
+}
+
+static void js_url_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func) {
+    URLData *data = JS_GetOpaque(val, js_url_class_id);
+    if (data) JS_MarkValue(rt, data->search_params, mark_func);
+}
+
+static JSClassDef js_url_class = {
+    "URL",
+    .finalizer = js_url_finalizer,
+    .gc_mark = js_url_mark,
+};
+
+/* Attach new state to an object. Consumes `url`. */
+static URLData *url_init(JSContext *ctx, JSValueConst obj, ada_url url) {
+    URLData *data = js_mallocz(ctx, sizeof(*data));
+    if (!data) {
+        ada_free(url);
+        return NULL;
+    }
+    data->url = url;
+    data->search_params = JS_UNDEFINED;
+    JS_SetOpaque(obj, data);
+    return data;
+}
+
+static ada_url parse_url(const StringArguments *args, int count) {
+    return count == 2 ? ada_parse_with_base(args->strings[0], args->sizes[0], args->strings[1],
+                                            args->sizes[1])
+                      : ada_parse(args->strings[0], args->sizes[0]);
+}
+
+/* The constructor, or URL.parse() if new_target is undefined */
+static JSValue new_url(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
+    StringArguments args;
+    int count = get_strings(ctx, argc, argv, 1, &args);
+    if (count < 0) return JS_EXCEPTION;
+    ada_url url = parse_url(&args, count);
+    free_strings(ctx, &args);
+    if (!ada_is_valid(url)) {
+        ada_free(url);
+        return JS_IsUndefined(new_target) ? JS_NULL : JS_ThrowTypeError(ctx, "Invalid URL");
+    }
+    JSValue obj = webidl_new_object(ctx, new_target, js_url_class_id);
+    if (JS_IsException(obj)) {
+        ada_free(url);
+        return obj;
+    }
+    if (url_init(ctx, obj, url)) return obj;
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
+}
+
+static JSValue js_url_constructor(JSContext *ctx, JSValueConst new_target, int argc,
+                                  JSValueConst *argv) {
+    return new_url(ctx, new_target, argc, argv);
+}
+
+static JSValue js_url_parse(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    return new_url(ctx, JS_UNDEFINED, argc, argv);
+}
+
+static JSValue js_url_canParse(JSContext *ctx, JSValueConst this_val, int argc,
+                               JSValueConst *argv) {
+    StringArguments args;
+    int count = get_strings(ctx, argc, argv, 1, &args);
+    if (count < 0) return JS_EXCEPTION;
+    ada_url url = parse_url(&args, count);
+    int valid = ada_is_valid(url);
+    ada_free(url);
+    free_strings(ctx, &args);
+    return JS_NewBool(ctx, valid);
+}
+
+enum {
+    URL_HREF, URL_PROTOCOL, URL_USERNAME, URL_PASSWORD, URL_HOST, URL_HOSTNAME, URL_PORT,
+    URL_PATHNAME, URL_SEARCH, URL_HASH, URL_PART_COUNT,
+};
+
+static ada_string (*const url_getters[URL_PART_COUNT])(ada_url) = {
+    ada_get_href, ada_get_protocol, ada_get_username, ada_get_password, ada_get_host,
+    ada_get_hostname, ada_get_port, ada_get_pathname, ada_get_search, ada_get_hash,
+};
+
+/* The parts that can be set without affecting searchParams, except hash */
+static bool (*const url_setters[URL_PART_COUNT])(ada_url, const char *, size_t) = {
+    [URL_PROTOCOL] = ada_set_protocol, [URL_USERNAME] = ada_set_username,
+    [URL_PASSWORD] = ada_set_password, [URL_HOST] = ada_set_host,
+    [URL_HOSTNAME] = ada_set_hostname, [URL_PORT] = ada_set_port,
+    [URL_PATHNAME] = ada_set_pathname,
+};
+
+static JSValue js_url_get(JSContext *ctx, JSValueConst this_val, int part) {
+    URLData *data = JS_GetOpaque2(ctx, this_val, js_url_class_id);
+    return data ? new_string(ctx, url_getters[part](data->url)) : JS_EXCEPTION;
+}
+
+static JSValue js_url_set(JSContext *ctx, JSValueConst this_val, JSValueConst val, int part) {
+    URLData *data = JS_GetOpaque2(ctx, this_val, js_url_class_id);
+    if (!data) return JS_EXCEPTION;
+    size_t size;
+    const char *string = webidl_to_usvstring(ctx, val, &size);
+    if (!string) return JS_EXCEPTION;
+    int valid = 1;
+    if (part == URL_HREF) valid = ada_set_href(data->url, string, size);
+    else if (part == URL_SEARCH) ada_set_search(data->url, string, size);
+    else if (part == URL_HASH) ada_set_hash(data->url, string, size);
+    else url_setters[part](data->url, string, size);
+    JS_FreeCString(ctx, string);
+    if (!valid) return JS_ThrowTypeError(ctx, "Invalid URL");
+
+    if ((part == URL_HREF || part == URL_SEARCH) && !JS_IsUndefined(data->search_params)) {
+        SearchParamsData *params = JS_GetOpaque(data->search_params, js_search_params_class_id);
+        ada_string search = ada_get_search(data->url);
+        ada_search_params_reset(params->params, search.data ? search.data : "", search.length);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_url_get_origin(JSContext *ctx, JSValueConst this_val) {
+    URLData *data = JS_GetOpaque2(ctx, this_val, js_url_class_id);
+    return data ? new_owned_string(ctx, ada_get_origin(data->url)) : JS_EXCEPTION;
+}
+
+static JSValue js_url_get_searchParams(JSContext *ctx, JSValueConst this_val) {
+    URLData *data = JS_GetOpaque2(ctx, this_val, js_url_class_id);
+    if (!data) return JS_EXCEPTION;
+    if (JS_IsUndefined(data->search_params)) {
+        JSValue obj = webidl_new_object(ctx, JS_UNDEFINED, js_search_params_class_id);
+        if (JS_IsException(obj)) return obj;
+        ada_string search = ada_get_search(data->url);
+        SearchParamsData *params =
+            search_params_init(ctx, obj, search.data ? search.data : "", search.length);
+        if (!params) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+        params->url = JS_DupValue(ctx, this_val);
+        data->search_params = obj;
+    }
+    return JS_DupValue(ctx, data->search_params);
+}
+
+/* toString() and toJSON() */
+static JSValue js_url_toString(JSContext *ctx, JSValueConst this_val, int argc,
+                               JSValueConst *argv) {
+    return js_url_get(ctx, this_val, URL_HREF);
+}
+
+#define URL_PART(name, part) WEBIDL_ATTRIBUTE_MAGIC(name, js_url_get, js_url_set, part)
+
+static const JSCFunctionListEntry js_url_proto_funcs[] = {
+    URL_PART("href", URL_HREF),
+    WEBIDL_ATTRIBUTE("origin", js_url_get_origin, NULL),
+    URL_PART("protocol", URL_PROTOCOL),
+    URL_PART("username", URL_USERNAME),
+    URL_PART("password", URL_PASSWORD),
+    URL_PART("host", URL_HOST),
+    URL_PART("hostname", URL_HOSTNAME),
+    URL_PART("port", URL_PORT),
+    URL_PART("pathname", URL_PATHNAME),
+    URL_PART("search", URL_SEARCH),
+    WEBIDL_ATTRIBUTE("searchParams", js_url_get_searchParams, NULL),
+    URL_PART("hash", URL_HASH),
+    WEBIDL_METHOD("toString", 0, js_url_toString),
+    WEBIDL_METHOD("toJSON", 0, js_url_toString),
+};
+
+static const JSCFunctionListEntry js_url_static_funcs[] = {
+    WEBIDL_METHOD("parse", 1, js_url_parse),
+    WEBIDL_METHOD("canParse", 1, js_url_canParse),
+};
+
+/* ================================================================
+ * Compact checkpoints. State is [string, the object it is linked to].
+ * ================================================================ */
+
+static JSValue checkpoint_state(JSContext *ctx, JSValue string, JSValueConst linked) {
+    if (JS_IsException(string)) return string;
+    return webidl_new_pair(ctx, string, JS_DupValue(ctx, linked));
+}
+
+/* Returns the string to free with JS_FreeCString, or NULL on exception. */
+static const char *read_checkpoint_state(JSContext *ctx, JSValueConst state, JSClassID linked_class,
+                                         size_t *size, JSValue *linked) {
+    JSValue string = JS_IsArray(state) ? JS_GetPropertyUint32(ctx, state, 0) : JS_UNDEFINED;
+    *linked = JS_IsArray(state) ? JS_GetPropertyUint32(ctx, state, 1) : JS_UNDEFINED;
+    const char *result = NULL;
+    if (JS_IsString(string) &&
+        (JS_IsUndefined(*linked) || JS_GetClassID(*linked) == linked_class))
+        result = JS_ToCStringLen(ctx, size, string);
+    else
+        JS_ThrowTypeError(ctx, "invalid URL checkpoint");
+    JS_FreeValue(ctx, string);
+    if (!result) JS_FreeValue(ctx, *linked);
+    return result;
+}
+
+static JSValue url_checkpoint_write(JSContext *ctx, JSValueConst obj) {
+    URLData *data = JS_GetOpaque2(ctx, obj, js_url_class_id);
+    if (!data) return JS_EXCEPTION;
+    return checkpoint_state(ctx, new_string(ctx, ada_get_href(data->url)), data->search_params);
+}
+
+static int url_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state) {
+    size_t size;
+    JSValue linked;
+    const char *href = read_checkpoint_state(ctx, state, js_search_params_class_id, &size, &linked);
+    if (!href) return -1;
+    ada_url url = ada_parse(href, size);
+    JS_FreeCString(ctx, href);
+    URLData *data = NULL;
+    if (ada_is_valid(url)) {
+        data = url_init(ctx, obj, url);
+    } else {
+        ada_free(url);
+        JS_ThrowTypeError(ctx, "invalid URL checkpoint");
+    }
+    if (data) data->search_params = linked;
+    else JS_FreeValue(ctx, linked);
+    return data ? 0 : -1;
+}
+
+static JSValue search_params_checkpoint_write(JSContext *ctx, JSValueConst obj) {
+    SearchParamsData *data = get_search_params(ctx, obj);
+    if (!data) return JS_EXCEPTION;
+    return checkpoint_state(ctx, new_owned_string(ctx, ada_search_params_to_string(data->params)),
+                            data->url);
+}
+
+static int search_params_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueConst state) {
+    size_t size;
+    JSValue linked;
+    const char *query = read_checkpoint_state(ctx, state, js_url_class_id, &size, &linked);
+    if (!query) return -1;
+    SearchParamsData *data = search_params_init(ctx, obj, query, size);
+    JS_FreeCString(ctx, query);
+    if (data) data->url = linked;
+    else JS_FreeValue(ctx, linked);
+    return data ? 0 : -1;
+}
+
+/* ================================================================
+ * Extension entry point
+ * ================================================================ */
 
 __attribute__((visibility("default")))
 int qjs_ext_url_init(JSContext *ctx, JSRuntime *rt) {
-    array_values = ext_capture_method(ctx, "Array", "values");
-
-    /* Register URL class */
+    webidl_init(ctx);
     QJS_EXTENSION_NEW_CLASS_ID(rt, &js_url_class_id);
-    if (JS_NewClass(rt, js_url_class_id, &js_url_class) < 0) {
-        return -1;
-    }
-    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:url:v1", js_url_class_id,
-                                     url_checkpoint_write, url_checkpoint_read) < 0) {
-        return -1;
-    }
-
-    JSValue url_ctor = JS_NewCFunction2(ctx, js_url_constructor, "URL", 1,
-                                         JS_CFUNC_constructor, 0);
-
-    JSValue url_proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, url_proto, js_url_proto_funcs,
-                               sizeof(js_url_proto_funcs) / sizeof(js_url_proto_funcs[0]));
-    /* Set prototype.constructor so that `new URL(...).constructor.name === "URL"` */
-    JS_DefinePropertyValueStr(ctx, url_proto, "constructor", JS_DupValue(ctx, url_ctor),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    JS_SetClassProto(ctx, js_url_class_id, url_proto);
-
-    JSValue url_proto_ref = JS_GetClassProto(ctx, js_url_class_id);
-    JS_DefinePropertyValueStr(ctx, url_ctor, "prototype", url_proto_ref, 0);
-
-    JS_SetPropertyStr(ctx, url_ctor, "canParse",
-        JS_NewCFunction(ctx, js_url_canParse, "canParse", 1));
-
-    JSValue global = JS_GetGlobalObject(ctx);
-    JS_DefinePropertyValueStr(ctx, global, "URL", url_ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    /* Register URLSearchParams class */
     QJS_EXTENSION_NEW_CLASS_ID(rt, &js_search_params_class_id);
-    if (JS_NewClass(rt, js_search_params_class_id, &js_search_params_class) < 0) {
-        JS_FreeValue(ctx, global);
+    if (JS_NewClass(rt, js_url_class_id, &js_url_class) < 0 ||
+        JS_NewClass(rt, js_search_params_class_id, &js_search_params_class) < 0 ||
+        JS_RegisterContinuationClass(ctx, "quickjs-wasi:url:v2", js_url_class_id,
+                                     url_checkpoint_write, url_checkpoint_read) < 0 ||
+        JS_RegisterContinuationClass(ctx, "quickjs-wasi:search-params:v2", js_search_params_class_id,
+                                     search_params_checkpoint_write,
+                                     search_params_checkpoint_read) < 0)
         return -1;
-    }
-    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:search-params:v1", js_search_params_class_id,
-                                     search_params_checkpoint_write, search_params_checkpoint_read) < 0) {
-        JS_FreeValue(ctx, global);
-        return -1;
-    }
 
-    JSValue sp_ctor = JS_NewCFunction2(ctx, js_search_params_constructor, "URLSearchParams", 0,
-                                        JS_CFUNC_constructor, 0);
-
-    JSValue sp_proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, sp_proto, js_search_params_proto_funcs,
-                               sizeof(js_search_params_proto_funcs) / sizeof(js_search_params_proto_funcs[0]));
-    JS_DefinePropertyValueStr(ctx, sp_proto, "constructor", JS_DupValue(ctx, sp_ctor),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    /* Set Symbol.iterator = entries (per WHATWG URL spec) */
-    {
-        JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
-        JSValue iter_sym = JS_GetPropertyStr(ctx, symbol, "iterator");
-        JSAtom atom = JS_ValueToAtom(ctx, iter_sym);
-        JS_FreeValue(ctx, iter_sym);
-        JS_FreeValue(ctx, symbol);
-
-        JSValue entries_fn = JS_GetPropertyStr(ctx, sp_proto, "entries");
-        JS_SetProperty(ctx, sp_proto, atom, entries_fn);
-        JS_FreeAtom(ctx, atom);
-    }
-
-    JS_SetClassProto(ctx, js_search_params_class_id, sp_proto);
-
-    JSValue sp_proto_ref = JS_GetClassProto(ctx, js_search_params_class_id);
-    JS_DefinePropertyValueStr(ctx, sp_ctor, "prototype", sp_proto_ref, 0);
-
-    JS_DefinePropertyValueStr(ctx, global, "URLSearchParams", sp_ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    JS_FreeValue(ctx, global);
-
-    return 0;
+    JSValue url = webidl_define_interface(ctx, js_url_class_id, "URL", js_url_constructor, 1,
+                                          js_url_proto_funcs, countof(js_url_proto_funcs));
+    JS_SetPropertyFunctionList(ctx, url, js_url_static_funcs, countof(js_url_static_funcs));
+    JS_FreeValue(ctx, url);
+    JS_FreeValue(ctx, webidl_define_interface(
+        ctx, js_search_params_class_id, "URLSearchParams", js_search_params_constructor, 0,
+        js_search_params_proto_funcs, countof(js_search_params_proto_funcs)));
+    return webidl_define_iterable(ctx, rt, js_search_params_class_id, "URLSearchParams Iterator",
+                                  "quickjs-wasi:search-params-iterator:v1", search_params_pair_at);
 }
 
 /*
@@ -824,7 +528,7 @@ int qjs_ext_url_init(JSContext *ctx, JSRuntime *rt) {
  */
 __attribute__((visibility("default")))
 const char *qjs_ext_url_versions(void) {
-    /* ada_get_version() returns a static string like "3.4.3" */
+    /* ada_get_version() returns a static string like "4.1.1" */
     static char buf[64];
     snprintf(buf, sizeof(buf), "ada=%s", ada_get_version());
     return buf;
