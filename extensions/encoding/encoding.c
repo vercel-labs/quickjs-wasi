@@ -1,32 +1,21 @@
 /*
  * QuickJS Extension: TextEncoder and TextDecoder
  *
- * A WHATWG Encoding Standard compliant implementation of the TextEncoder and
- * TextDecoder Web APIs. Compiled as a WASM shared library (.so) that links
- * against the QuickJS C API exported by the main quickjs.wasm module.
+ * Implements the TextEncoder and TextDecoder classes from the Encoding
+ * Standard: https://encoding.spec.whatwg.org/. Compiled as a WASM shared
+ * library (.so) that links against the QuickJS C API exported by the main
+ * quickjs.wasm module.
  *
- * Supported encodings:
- *   - UTF-8 (default, and the only encoding TextEncoder supports)
- *   - UTF-16LE
- *   - UTF-16BE
- *
- * Unsupported encoding labels cause the TextDecoder constructor to throw
- * a RangeError, per the spec.
- *
- * References:
- *   - https://encoding.spec.whatwg.org/
- *   - https://developer.mozilla.org/en-US/docs/Web/API/TextEncoder
- *   - https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder
- *
- * NOTE: All string conversions use JS_ToCStringLen() / JS_ToCStringLenUTF16()
- * to correctly handle JavaScript strings containing embedded null bytes.
+ * TextDecoder supports UTF-8, UTF-16LE and UTF-16BE. The labels of legacy
+ * encodings throw a RangeError, as unknown labels do.
  */
 
-#include "../intrinsics.h"
-#include <stdlib.h>
+#include "../webidl.h"
 #include <string.h>
 
-/* ---- Encoding enum ---- */
+#define countof(x) (sizeof(x) / sizeof((x)[0]))
+
+/* ---- Encodings ---- */
 
 typedef enum {
     ENCODING_UTF8 = 0,
@@ -34,123 +23,120 @@ typedef enum {
     ENCODING_UTF16BE = 2,
 } EncodingType;
 
-/* ---- Label lookup ---- */
+static const char *const encoding_names[] = { "utf-8", "utf-16le", "utf-16be" };
 
-/* Per the WHATWG Encoding spec, label matching is ASCII case-insensitive
-   with leading/trailing ASCII whitespace stripped. */
+static const struct { const char *label; EncodingType encoding; } encoding_labels[] = {
+    { "unicode-1-1-utf-8", ENCODING_UTF8 }, { "unicode11utf8", ENCODING_UTF8 },
+    { "unicode20utf8", ENCODING_UTF8 },     { "utf-8", ENCODING_UTF8 },
+    { "utf8", ENCODING_UTF8 },              { "x-unicode20utf8", ENCODING_UTF8 },
+    { "csunicode", ENCODING_UTF16LE },      { "iso-10646-ucs-2", ENCODING_UTF16LE },
+    { "ucs-2", ENCODING_UTF16LE },          { "unicode", ENCODING_UTF16LE },
+    { "unicodefeff", ENCODING_UTF16LE },    { "utf-16", ENCODING_UTF16LE },
+    { "utf-16le", ENCODING_UTF16LE },
+    { "unicodefffe", ENCODING_UTF16BE },    { "utf-16be", ENCODING_UTF16BE },
+};
 
-static int is_ascii_ws(char c) {
+static int is_ascii_whitespace(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
 }
 
-static char ascii_lower(char c) {
-    if (c >= 'A' && c <= 'Z') return c + ('a' - 'A');
-    return c;
+/* Get an encoding. Returns -1 if the label is unknown or not supported. */
+static int get_encoding(const char *label, size_t size) {
+    while (size > 0 && is_ascii_whitespace(label[0])) {
+        label++;
+        size--;
+    }
+    while (size > 0 && is_ascii_whitespace(label[size - 1])) size--;
+    for (size_t i = 0; i < countof(encoding_labels); i++) {
+        const char *candidate = encoding_labels[i].label;
+        if (strlen(candidate) != size) continue;
+        size_t j = 0;
+        while (j < size && (label[j] >= 'A' && label[j] <= 'Z' ? label[j] + 32 : label[j]) == candidate[j])
+            j++;
+        if (j == size) return encoding_labels[i].encoding;
+    }
+    return -1;
 }
 
-/* Compare a trimmed, lowercased input against a static label.
-   Returns 1 if match, 0 otherwise. */
-static int label_match(const char *input, size_t input_len, const char *label) {
-    /* Strip leading ASCII whitespace */
-    while (input_len > 0 && is_ascii_ws(input[0])) {
-        input++;
-        input_len--;
-    }
-    /* Strip trailing ASCII whitespace */
-    while (input_len > 0 && is_ascii_ws(input[input_len - 1])) {
-        input_len--;
-    }
+/* ---- TextEncoder ---- */
 
-    size_t label_len = strlen(label);
-    if (input_len != label_len) return 0;
+static JSClassID js_text_encoder_class_id;
 
-    for (size_t i = 0; i < input_len; i++) {
-        if (ascii_lower(input[i]) != label[i]) return 0;
-    }
-    return 1;
+static JSClassDef js_text_encoder_class = { "TextEncoder" };
+
+static int require_encoder(JSContext *ctx, JSValueConst this_val) {
+    if (JS_GetClassID(this_val) == js_text_encoder_class_id) return 0;
+    JS_ThrowTypeError(ctx, "TextEncoder object expected");
+    return -1;
 }
 
-/* Try to match label to a supported encoding. Returns -1 on failure. */
-static int get_encoding(const char *label, size_t label_len) {
-    /* UTF-8 labels per spec */
-    static const char *utf8_labels[] = {
-        "unicode-1-1-utf-8",
-        "unicode11utf8",
-        "unicode20utf8",
-        "utf-8",
-        "utf8",
-        "x-unicode20utf8",
-        NULL
-    };
-
-    /* UTF-16LE labels per spec */
-    static const char *utf16le_labels[] = {
-        "csunicode",
-        "iso-10646-ucs-2",
-        "ucs-2",
-        "unicode",
-        "unicodefeff",
-        "utf-16",
-        "utf-16le",
-        NULL
-    };
-
-    /* UTF-16BE labels per spec */
-    static const char *utf16be_labels[] = {
-        "unicodefffe",
-        "utf-16be",
-        NULL
-    };
-
-    for (const char **p = utf8_labels; *p; p++) {
-        if (label_match(label, label_len, *p)) return ENCODING_UTF8;
-    }
-    for (const char **p = utf16le_labels; *p; p++) {
-        if (label_match(label, label_len, *p)) return ENCODING_UTF16LE;
-    }
-    for (const char **p = utf16be_labels; *p; p++) {
-        if (label_match(label, label_len, *p)) return ENCODING_UTF16BE;
-    }
-
-    return -1; /* failure */
+static JSValue js_text_encoder_constructor(JSContext *ctx, JSValueConst new_target, int argc,
+                                           JSValueConst *argv) {
+    return webidl_new_object(ctx, new_target, js_text_encoder_class_id);
 }
 
-/* Check if a label matches the "replacement" encoding.
-   Per spec, these labels must cause a RangeError. */
-static int is_replacement_encoding(const char *label, size_t label_len) {
-    static const char *replacement_labels[] = {
-        "csiso2022kr",
-        "hz-gb-2312",
-        "iso-2022-cn",
-        "iso-2022-cn-ext",
-        "iso-2022-kr",
-        "replacement",
-        NULL
-    };
-    for (const char **p = replacement_labels; *p; p++) {
-        if (label_match(label, label_len, *p)) return 1;
-    }
-    return 0;
+static JSValue js_text_encoder_get_encoding(JSContext *ctx, JSValueConst this_val) {
+    if (require_encoder(ctx, this_val) < 0) return JS_EXCEPTION;
+    return JS_NewString(ctx, "utf-8");
 }
 
-/* ---- Encoding names ---- */
-
-static const char *encoding_name(EncodingType enc) {
-    switch (enc) {
-    case ENCODING_UTF8:    return "utf-8";
-    case ENCODING_UTF16LE: return "utf-16le";
-    case ENCODING_UTF16BE: return "utf-16be";
-    }
-    return "utf-8";
+static JSValue js_text_encoder_encode(JSContext *ctx, JSValueConst this_val, int argc,
+                                      JSValueConst *argv) {
+    if (require_encoder(ctx, this_val) < 0) return JS_EXCEPTION;
+    if (argc < 1 || JS_IsUndefined(argv[0])) return JS_NewUint8ArrayCopy(ctx, NULL, 0);
+    size_t size;
+    const char *input = webidl_to_usvstring(ctx, argv[0], &size);
+    if (!input) return JS_EXCEPTION;
+    JSValue result = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)input, size);
+    JS_FreeCString(ctx, input);
+    return result;
 }
 
-/* ======================================================================
- *  UTF-8 Encoder (for TextEncoder.encode / encodeInto)
- *
- *  Takes UTF-16 code units (from JS_ToCStringLenUTF16) and produces
- *  well-formed UTF-8. Lone surrogates are replaced with U+FFFD per the
- *  USVString conversion required by the spec.
- * ====================================================================== */
+static JSValue js_text_encoder_encodeInto(JSContext *ctx, JSValueConst this_val, int argc,
+                                          JSValueConst *argv) {
+    if (require_encoder(ctx, this_val) < 0 || webidl_require_arguments(ctx, argc, 2) < 0)
+        return JS_EXCEPTION;
+    size_t size;
+    const char *source = webidl_to_usvstring(ctx, argv[0], &size);
+    if (!source) return JS_EXCEPTION;
+    if (JS_GetTypedArrayType(argv[1]) != JS_TYPED_ARRAY_UINT8) {
+        JS_FreeCString(ctx, source);
+        return JS_ThrowTypeError(ctx, "The destination is not a Uint8Array");
+    }
+    /* Only now, because converting the source can run guest code that detaches
+     * or resizes the buffer. */
+    JSValue view = argv[1];
+    size_t available;
+    int err;
+    uint8_t *destination = qjs_get_bytes(&view, &available, &err);
+    if (err) available = 0;
+
+    /* Copy as many whole code points as fit. `read` counts UTF-16 code units. */
+    size_t written = 0, read = 0;
+    while (written < size) {
+        uint8_t lead = source[written];
+        size_t length = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+        if (length > available - written) break;
+        written += length;
+        read += length == 4 ? 2 : 1;
+    }
+    if (written) memcpy(destination, source, written);
+    JS_FreeCString(ctx, source);
+
+    JSValue result = JS_NewObject(ctx);
+    if (JS_IsException(result)) return result;
+    JS_DefinePropertyValueStr(ctx, result, "read", JS_NewInt64(ctx, read), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(ctx, result, "written", JS_NewInt64(ctx, written), JS_PROP_C_W_E);
+    return result;
+}
+
+static const JSCFunctionListEntry js_text_encoder_proto_funcs[] = {
+    WEBIDL_ATTRIBUTE("encoding", js_text_encoder_get_encoding, NULL),
+    WEBIDL_METHOD("encode", 0, js_text_encoder_encode),
+    WEBIDL_METHOD("encodeInto", 2, js_text_encoder_encodeInto),
+};
+
+/* ---- UTF-8 decoder (https://encoding.spec.whatwg.org/#utf-8-decoder) ---- */
 
 /* Encode a single code point to UTF-8, return number of bytes written. */
 static int utf8_encode_cp(uint8_t *buf, uint32_t cp) {
@@ -174,27 +160,6 @@ static int utf8_encode_cp(uint8_t *buf, uint32_t cp) {
         return 4;
     }
 }
-
-/* Return the number of UTF-8 bytes needed for a code point. */
-static int utf8_cp_len(uint32_t cp) {
-    if (cp < 0x80)    return 1;
-    if (cp < 0x800)   return 2;
-    if (cp < 0x10000) return 3;
-    return 4;
-}
-
-#define is_hi_surr(c)  ((c) >= 0xD800 && (c) <= 0xDBFF)
-#define is_lo_surr(c)  ((c) >= 0xDC00 && (c) <= 0xDFFF)
-#define surr_to_cp(hi, lo) (0x10000 + (((uint32_t)(hi) - 0xD800) << 10) + ((uint32_t)(lo) - 0xDC00))
-
-/* ======================================================================
- *  UTF-8 Decoder (for TextDecoder.decode with utf-8)
- *
- *  Implements the exact WHATWG spec algorithm with:
- *  - utf8_code_point, utf8_bytes_seen, utf8_bytes_needed
- *  - utf8_lower_boundary, utf8_upper_boundary
- *  - "Best Practices for Using U+FFFD" error recovery
- * ====================================================================== */
 
 typedef struct {
     uint32_t code_point;
@@ -290,106 +255,17 @@ static int32_t utf8_handler(UTF8DecoderState *st, int byte_or_eof,
     return (int32_t)cp;
 }
 
-/* ======================================================================
- *  UTF-16 Decoder (for TextDecoder.decode with utf-16le / utf-16be)
- *
- *  Per the WHATWG spec "shared UTF-16 decoder" algorithm.
- * ====================================================================== */
+/* ---- Shared UTF-16 decoder (https://encoding.spec.whatwg.org/#shared-utf-16-decoder) ---- */
 
 typedef struct {
-    int lead_byte;       /* -1 if no pending byte, otherwise 0..255 */
-    int lead_surrogate;  /* -1 if no pending surrogate, otherwise 0xD800..0xDBFF */
-    int be;              /* 1 for big-endian, 0 for little-endian */
+    int lead_byte;       /* -1 if none */
+    int lead_surrogate;  /* -1 if none */
+    int be;
 } UTF16DecoderState;
 
-static void utf16_decoder_reset(UTF16DecoderState *st, int big_endian) {
-    st->lead_byte = -1;
-    st->lead_surrogate = -1;
-    st->be = big_endian;
-}
+/* ---- TextDecoder ---- */
 
-/* UTF-16 handler: processes one byte at a time.
-   Returns a code point (>=0), HANDLER_FINISHED, HANDLER_CONTINUE, or HANDLER_ERROR. */
-static int32_t utf16_handler(UTF16DecoderState *st, int byte_or_eof) {
-    /* End-of-queue */
-    if (byte_or_eof < 0) {
-        if (st->lead_byte != -1 || st->lead_surrogate != -1) {
-            st->lead_byte = -1;
-            st->lead_surrogate = -1;
-            return HANDLER_ERROR;
-        }
-        return HANDLER_FINISHED;
-    }
-
-    uint8_t byte = (uint8_t)byte_or_eof;
-
-    /* If we have a pending lead_byte, combine to form a code unit */
-    if (st->lead_byte == -1) {
-        st->lead_byte = byte;
-        return HANDLER_CONTINUE;
-    }
-
-    uint16_t code_unit;
-    if (st->be) {
-        code_unit = ((uint16_t)st->lead_byte << 8) | byte;
-    } else {
-        code_unit = ((uint16_t)byte << 8) | (uint16_t)st->lead_byte;
-    }
-    st->lead_byte = -1;
-
-    /* If we have a pending lead surrogate */
-    if (st->lead_surrogate != -1) {
-        uint16_t lead = (uint16_t)st->lead_surrogate;
-        st->lead_surrogate = -1;
-        if (is_lo_surr(code_unit)) {
-            return (int32_t)surr_to_cp(lead, code_unit);
-        }
-        /* Not a trail surrogate: error for the lead surrogate.
-           But we need to re-process this code_unit. We handle this
-           by checking if it's a lead surrogate itself or a regular code unit. */
-        if (is_hi_surr(code_unit)) {
-            st->lead_surrogate = code_unit;
-            /* Return error for the previous unmatched lead surrogate */
-            return HANDLER_ERROR;
-        }
-        /* The current code_unit is a BMP code point. We emit error for
-           the unmatched lead, but we also need to emit the current code_unit.
-           Since we can only return one thing at a time, we store the result
-           and use a special approach: return the error, and the caller
-           will need to re-process. However, the spec's "process an item"
-           pushes error and continues, so we just mark error and the next
-           call will handle this code_unit. But we've already consumed the
-           byte pair... We need a different approach.
-
-           The spec's UTF-16 decoder processes 2 bytes at a time forming
-           code units, not single bytes. Let me restructure to buffer the
-           code unit for re-processing. */
-
-        /* Actually, for simplicity, we'll store the code_unit as needing
-           to be re-examined. We'll use a small queue approach. For now,
-           let's emit an error. The code_unit is lost, which is a bug.
-           Let me handle this properly with a pending_code_unit field. */
-
-        /* FIXME: this is handled below in the decode function by
-           using a different approach. For now, signal error. */
-        return HANDLER_ERROR;
-    }
-
-    if (is_hi_surr(code_unit)) {
-        st->lead_surrogate = code_unit;
-        return HANDLER_CONTINUE;
-    }
-
-    if (is_lo_surr(code_unit)) {
-        return HANDLER_ERROR;
-    }
-
-    return (int32_t)code_unit;
-}
-
-/* ======================================================================
- *  TextDecoder opaque data
- * ====================================================================== */
+static JSClassID js_text_decoder_class_id;
 
 typedef struct {
     EncodingType encoding;
@@ -397,225 +273,23 @@ typedef struct {
     int ignore_bom;
     int bom_seen;
     int do_not_flush;
-
-    /* Decoder state (depends on encoding) */
     union {
         UTF8DecoderState utf8;
         UTF16DecoderState utf16;
     } state;
 } TextDecoderData;
 
-static void decoder_init_state(TextDecoderData *d) {
+static void decoder_reset(TextDecoderData *d) {
     d->bom_seen = 0;
     d->do_not_flush = 0;
-    switch (d->encoding) {
-    case ENCODING_UTF8:
+    if (d->encoding == ENCODING_UTF8)
         utf8_decoder_reset(&d->state.utf8);
-        break;
-    case ENCODING_UTF16LE:
-        utf16_decoder_reset(&d->state.utf16, 0);
-        break;
-    case ENCODING_UTF16BE:
-        utf16_decoder_reset(&d->state.utf16, 1);
-        break;
-    }
+    else
+        d->state.utf16 = (UTF16DecoderState){ -1, -1, d->encoding == ENCODING_UTF16BE };
 }
-
-/* ======================================================================
- *  TextEncoder class
- * ====================================================================== */
-
-static JSClassID js_text_encoder_class_id;
-
-static JSClassDef js_text_encoder_class = {
-    "TextEncoder",
-};
-
-static JSValue js_text_encoder_constructor(JSContext *ctx, JSValueConst new_target,
-                                            int argc, JSValueConst *argv)
-{
-    /* Per spec: constructor takes no meaningful arguments (legacy label arg is ignored) */
-    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-    if (JS_IsException(proto))
-        return JS_EXCEPTION;
-
-    JSValue obj = JS_NewObjectProtoClass(ctx, proto, js_text_encoder_class_id);
-    JS_FreeValue(ctx, proto);
-    return obj;
-}
-
-static JSValue js_text_encoder_get_encoding(JSContext *ctx, JSValueConst this_val) {
-    return JS_NewString(ctx, "utf-8");
-}
-
-/* TextEncoder.encode(input)
- *
- * Takes a JS string, converts to UTF-8 with USVString semantics
- * (lone surrogates → U+FFFD), returns a Uint8Array.
- */
-static JSValue js_text_encoder_encode(JSContext *ctx, JSValueConst this_val,
-                                       int argc, JSValueConst *argv)
-{
-    /* Get the input string. Default is empty string. */
-    JSValue input_val;
-    if (argc < 1 || JS_IsUndefined(argv[0])) {
-        /* Return empty Uint8Array */
-        return JS_NewUint8ArrayCopy(ctx, NULL, 0);
-    }
-
-    /* Get UTF-16 representation for precise surrogate handling */
-    size_t utf16_len;
-    const uint16_t *utf16 = JS_ToCStringLenUTF16(ctx, &utf16_len, argv[0]);
-    if (!utf16) return JS_EXCEPTION;
-
-    /* First pass: compute output size */
-    size_t out_size = 0;
-    size_t i = 0;
-    while (i < utf16_len) {
-        uint16_t c = utf16[i++];
-        uint32_t cp;
-        if (is_hi_surr(c) && i < utf16_len && is_lo_surr(utf16[i])) {
-            cp = surr_to_cp(c, utf16[i]);
-            i++;
-        } else if (is_hi_surr(c) || is_lo_surr(c)) {
-            cp = 0xFFFD; /* lone surrogate → U+FFFD */
-        } else {
-            cp = c;
-        }
-        out_size += utf8_cp_len(cp);
-    }
-
-    /* Allocate output buffer */
-    uint8_t *buf = js_malloc(ctx, out_size > 0 ? out_size : 1);
-    if (!buf) {
-        JS_FreeCStringUTF16(ctx, utf16);
-        return JS_EXCEPTION;
-    }
-
-    /* Second pass: encode */
-    uint8_t *p = buf;
-    i = 0;
-    while (i < utf16_len) {
-        uint16_t c = utf16[i++];
-        uint32_t cp;
-        if (is_hi_surr(c) && i < utf16_len && is_lo_surr(utf16[i])) {
-            cp = surr_to_cp(c, utf16[i]);
-            i++;
-        } else if (is_hi_surr(c) || is_lo_surr(c)) {
-            cp = 0xFFFD;
-        } else {
-            cp = c;
-        }
-        p += utf8_encode_cp(p, cp);
-    }
-
-    JS_FreeCStringUTF16(ctx, utf16);
-
-    /* Create Uint8Array from buffer */
-    JSValue result = JS_NewUint8ArrayCopy(ctx, buf, out_size);
-    js_free(ctx, buf);
-    return result;
-}
-
-/* TextEncoder.encodeInto(source, destination)
- *
- * Encodes into an existing Uint8Array. Returns { read, written }.
- * 'read' counts UTF-16 code units consumed (surrogate pairs count as 2).
- */
-static JSValue js_text_encoder_encodeInto(JSContext *ctx, JSValueConst this_val,
-                                           int argc, JSValueConst *argv)
-{
-    if (argc < 2)
-        return JS_ThrowTypeError(ctx, "encodeInto requires 2 arguments");
-
-    /* Validate destination is a Uint8Array */
-    int ta_type = JS_GetTypedArrayType(argv[1]);
-    if (ta_type != JS_TYPED_ARRAY_UINT8) {
-        return JS_ThrowTypeError(ctx, "encodeInto destination must be a Uint8Array");
-    }
-
-    /* Get destination buffer */
-    size_t dest_byte_offset, dest_byte_length, dest_bpe;
-    JSValue dest_ab = JS_GetTypedArrayBuffer(ctx, argv[1],
-                                              &dest_byte_offset,
-                                              &dest_byte_length,
-                                              &dest_bpe);
-    if (JS_IsException(dest_ab))
-        return JS_EXCEPTION;
-
-    size_t ab_size;
-    uint8_t *ab_data = JS_GetArrayBuffer(ctx, &ab_size, dest_ab);
-    JS_FreeValue(ctx, dest_ab);
-
-    /* Handle detached buffer: ab_data is NULL but byte_length might be 0 */
-    uint8_t *dest = ab_data ? (ab_data + dest_byte_offset) : NULL;
-    size_t dest_len = dest_byte_length;
-
-    /* Get source as UTF-16 */
-    size_t utf16_len;
-    const uint16_t *utf16 = JS_ToCStringLenUTF16(ctx, &utf16_len, argv[0]);
-    if (!utf16) return JS_EXCEPTION;
-
-    size_t read_units = 0;   /* UTF-16 code units consumed */
-    size_t written = 0;      /* bytes written to destination */
-
-    size_t i = 0;
-    while (i < utf16_len) {
-        uint16_t c = utf16[i];
-        uint32_t cp;
-        int units_for_this; /* how many UTF-16 code units this consumes */
-
-        if (is_hi_surr(c) && (i + 1) < utf16_len && is_lo_surr(utf16[i + 1])) {
-            cp = surr_to_cp(c, utf16[i + 1]);
-            units_for_this = 2;
-        } else if (is_hi_surr(c) || is_lo_surr(c)) {
-            cp = 0xFFFD;
-            units_for_this = 1;
-        } else {
-            cp = c;
-            units_for_this = 1;
-        }
-
-        int needed = utf8_cp_len(cp);
-        if (dest_len - written < (size_t)needed) {
-            break; /* not enough space */
-        }
-
-        if (dest) {
-            written += utf8_encode_cp(dest + written, cp);
-        } else {
-            written += needed;
-        }
-        i += units_for_this;
-        read_units += units_for_this;
-    }
-
-    JS_FreeCStringUTF16(ctx, utf16);
-
-    /* Return { read, written } */
-    JSValue result = JS_NewObject(ctx);
-    JS_DefinePropertyValueStr(ctx, result, "read", JS_NewInt64(ctx, (int64_t)read_units), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, result, "written", JS_NewInt64(ctx, (int64_t)written), JS_PROP_C_W_E);
-    return result;
-}
-
-static const JSCFunctionListEntry js_text_encoder_proto_funcs[] = {
-    JS_CGETSET_DEF("encoding", js_text_encoder_get_encoding, NULL),
-    JS_CFUNC_DEF("encode", 0, js_text_encoder_encode),
-    JS_CFUNC_DEF("encodeInto", 2, js_text_encoder_encodeInto),
-};
-
-/* ======================================================================
- *  TextDecoder class
- * ====================================================================== */
-
-static JSClassID js_text_decoder_class_id;
 
 static void js_text_decoder_finalizer(JSRuntime *rt, JSValue val) {
-    TextDecoderData *d = (TextDecoderData *)JS_GetOpaque(val, js_text_decoder_class_id);
-    if (d) {
-        js_free_rt(rt, d);
-    }
+    js_free_rt(rt, JS_GetOpaque(val, js_text_decoder_class_id));
 }
 
 static JSClassDef js_text_decoder_class = {
@@ -623,400 +297,181 @@ static JSClassDef js_text_decoder_class = {
     .finalizer = js_text_decoder_finalizer,
 };
 
-static JSValue js_text_decoder_constructor(JSContext *ctx, JSValueConst new_target,
-                                            int argc, JSValueConst *argv)
-{
-    /* Parse label (default "utf-8") */
-    EncodingType enc = ENCODING_UTF8;
+/* Read a boolean member of a dictionary argument, which may be missing.
+ * Returns -1 on exception. */
+static int get_option(JSContext *ctx, int argc, JSValueConst *argv, const char *name) {
+    if (argc < 2 || JS_IsUndefined(argv[1]) || JS_IsNull(argv[1])) return 0;
+    if (!JS_IsObject(argv[1])) {
+        JS_ThrowTypeError(ctx, "Options is not an object");
+        return -1;
+    }
+    JSValue value = JS_GetPropertyStr(ctx, argv[1], name);
+    int result = JS_IsException(value) ? -1 : JS_ToBool(ctx, value);
+    JS_FreeValue(ctx, value);
+    return result;
+}
 
-    if (argc >= 1 && !JS_IsUndefined(argv[0])) {
-        size_t label_len;
-        const char *label = JS_ToCStringLen(ctx, &label_len, argv[0]);
+static JSValue js_text_decoder_constructor(JSContext *ctx, JSValueConst new_target, int argc,
+                                           JSValueConst *argv) {
+    const char *label = NULL;
+    size_t size;
+    if (argc > 0 && !JS_IsUndefined(argv[0])) {
+        label = JS_ToCStringLen(ctx, &size, argv[0]);
         if (!label) return JS_EXCEPTION;
-
-        int enc_result = get_encoding(label, label_len);
-        if (enc_result < 0) {
-            /* Check if it's a known but unsupported encoding, or replacement */
-            if (is_replacement_encoding(label, label_len)) {
-                JSValue err = JS_ThrowRangeError(ctx, "The encoding label provided ('%s') is not supported.", label);
-                JS_FreeCString(ctx, label);
-                return err;
-            }
-            JS_FreeCString(ctx, label);
-            return JS_ThrowRangeError(ctx, "The encoding label provided is not supported.");
-        }
-        JS_FreeCString(ctx, label);
-        enc = (EncodingType)enc_result;
     }
+    int fatal = get_option(ctx, argc, argv, "fatal");
+    int ignore_bom = fatal < 0 ? -1 : get_option(ctx, argc, argv, "ignoreBOM");
+    int encoding = label ? get_encoding(label, size) : ENCODING_UTF8;
+    if (ignore_bom >= 0 && encoding < 0)
+        JS_ThrowRangeError(ctx, "The encoding label provided ('%s') is not supported.", label);
+    JS_FreeCString(ctx, label);
+    if (ignore_bom < 0 || encoding < 0) return JS_EXCEPTION;
 
-    /* Parse options */
-    int fatal = 0;
-    int ignore_bom = 0;
-
-    if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
-        JSValue fatal_val = JS_GetPropertyStr(ctx, argv[1], "fatal");
-        if (JS_IsException(fatal_val)) return JS_EXCEPTION;
-        fatal = JS_ToBool(ctx, fatal_val);
-        JS_FreeValue(ctx, fatal_val);
-
-        JSValue ignore_bom_val = JS_GetPropertyStr(ctx, argv[1], "ignoreBOM");
-        if (JS_IsException(ignore_bom_val)) return JS_EXCEPTION;
-        ignore_bom = JS_ToBool(ctx, ignore_bom_val);
-        JS_FreeValue(ctx, ignore_bom_val);
+    JSValue obj = webidl_new_object(ctx, new_target, js_text_decoder_class_id);
+    if (JS_IsException(obj)) return obj;
+    TextDecoderData *d = js_mallocz(ctx, sizeof(*d));
+    if (!d) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
     }
-
-    /* Allocate opaque data */
-    TextDecoderData *d = js_mallocz(ctx, sizeof(TextDecoderData));
-    if (!d) return JS_EXCEPTION;
-
-    d->encoding = enc;
+    d->encoding = encoding;
     d->fatal = fatal;
     d->ignore_bom = ignore_bom;
-    decoder_init_state(d);
-
-    /* Create object */
-    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-    if (JS_IsException(proto)) {
-        js_free(ctx, d);
-        return JS_EXCEPTION;
-    }
-
-    JSValue obj = JS_NewObjectProtoClass(ctx, proto, js_text_decoder_class_id);
-    JS_FreeValue(ctx, proto);
-    if (JS_IsException(obj)) {
-        js_free(ctx, d);
-        return JS_EXCEPTION;
-    }
-
+    decoder_reset(d);
     JS_SetOpaque(obj, d);
     return obj;
 }
 
-/* ---- TextDecoder property getters ---- */
+enum { DECODER_ENCODING, DECODER_FATAL, DECODER_IGNORE_BOM };
 
-static JSValue js_text_decoder_get_encoding(JSContext *ctx, JSValueConst this_val) {
-    TextDecoderData *d = (TextDecoderData *)JS_GetOpaque(this_val, js_text_decoder_class_id);
+static JSValue js_text_decoder_get(JSContext *ctx, JSValueConst this_val, int attribute) {
+    const TextDecoderData *d = JS_GetOpaque2(ctx, this_val, js_text_decoder_class_id);
     if (!d) return JS_EXCEPTION;
-    return JS_NewString(ctx, encoding_name(d->encoding));
+    if (attribute == DECODER_ENCODING) return JS_NewString(ctx, encoding_names[d->encoding]);
+    return JS_NewBool(ctx, attribute == DECODER_FATAL ? d->fatal : d->ignore_bom);
 }
 
-static JSValue js_text_decoder_get_fatal(JSContext *ctx, JSValueConst this_val) {
-    TextDecoderData *d = (TextDecoderData *)JS_GetOpaque(this_val, js_text_decoder_class_id);
-    if (!d) return JS_EXCEPTION;
-    return JS_NewBool(ctx, d->fatal);
+typedef struct {
+    TextDecoderData *decoder;
+    uint8_t *data; /* UTF-8 */
+    size_t size;
+} Output;
+
+/* Add a code point, dropping a leading byte order mark. */
+static void output_code_point(Output *out, uint32_t cp) {
+    int first = !out->decoder->bom_seen;
+    out->decoder->bom_seen = 1;
+    if (first && cp == 0xFEFF && !out->decoder->ignore_bom) return;
+    out->size += utf8_encode_cp(out->data + out->size, cp);
 }
 
-static JSValue js_text_decoder_get_ignoreBOM(JSContext *ctx, JSValueConst this_val) {
-    TextDecoderData *d = (TextDecoderData *)JS_GetOpaque(this_val, js_text_decoder_class_id);
-    if (!d) return JS_EXCEPTION;
-    return JS_NewBool(ctx, d->ignore_bom);
+/* Returns -1 if errors are fatal. */
+static int output_error(Output *out) {
+    if (out->decoder->fatal) return -1;
+    output_code_point(out, 0xFFFD);
+    return 0;
 }
 
-/* ---- UTF-8 decode helper ---- */
-
-/* Decode UTF-8 input bytes to a JS string using the spec's algorithm.
-   Handles error mode (replacement vs fatal) and BOM stripping.
-   If streaming, the decoder state is preserved across calls.
-   Returns JS_EXCEPTION on fatal error. */
-static JSValue decode_utf8(JSContext *ctx, TextDecoderData *d,
-                            const uint8_t *input, size_t input_len,
-                            int stream)
-{
-    UTF8DecoderState *st = &d->state.utf8;
-
-    /* Allocate output buffer for scalar values (worst case: each byte → one code point).
-       Each code point can be up to 4 bytes in the output JS string (UTF-8 encoded).
-       We'll build a UTF-8 string directly. */
-    size_t max_out = (input_len + 4) * 3 + 16; /* generous upper bound */
-    uint8_t *out = js_malloc(ctx, max_out);
-    if (!out) return JS_EXCEPTION;
-    size_t out_len = 0;
-
-    size_t pos = 0;
-    while (1) {
-        int byte_or_eof;
-        if (pos < input_len) {
-            byte_or_eof = input[pos++];
-        } else if (!stream) {
-            byte_or_eof = -1; /* end-of-queue */
-        } else {
-            break; /* streaming: don't signal end-of-queue */
-        }
-
-        int restore_byte = 0;
-        int32_t result = utf8_handler(st, byte_or_eof, &restore_byte);
-
-        if (result == HANDLER_FINISHED) {
-            break;
-        } else if (result == HANDLER_CONTINUE) {
+/* The decoders return -1 on a fatal error. */
+static int decode_utf8(Output *out, const uint8_t *input, size_t size, int stream) {
+    UTF8DecoderState *state = &out->decoder->state.utf8;
+    size_t i = 0;
+    while (i < size || !stream) {
+        if (state->bytes_needed == 0 && i < size && input[i] < 0x80) {
+            out->decoder->bom_seen = 1;
+            do out->data[out->size++] = input[i++];
+            while (i < size && input[i] < 0x80);
             continue;
-        } else if (result == HANDLER_ERROR) {
-            if (d->fatal) {
-                js_free(ctx, out);
-                return JS_ThrowTypeError(ctx, "The encoded data was not valid.");
-            }
-            /* Replacement mode: emit U+FFFD */
-            uint32_t replacement = 0xFFFD;
-            /* BOM filtering for U+FFFD: it's not U+FEFF, so no filtering needed */
-            if (!d->bom_seen && !d->ignore_bom &&
-                (d->encoding == ENCODING_UTF8)) {
-                d->bom_seen = 1;
-                /* U+FFFD is not BOM, so we emit it */
-            }
-            out_len += utf8_encode_cp(out + out_len, replacement);
-
-            if (restore_byte) {
-                pos--; /* re-process the byte */
-            }
-        } else {
-            /* result is a code point */
-            uint32_t cp = (uint32_t)result;
-
-            /* BOM handling: per "serialize I/O queue" in the spec */
-            if (!d->bom_seen && !d->ignore_bom &&
-                d->encoding == ENCODING_UTF8) {
-                d->bom_seen = 1;
-                if (cp == 0xFEFF) {
-                    continue; /* strip BOM */
-                }
-            }
-
-            out_len += utf8_encode_cp(out + out_len, cp);
         }
+        int restore_byte;
+        int32_t result = utf8_handler(state, i < size ? input[i] : -1, &restore_byte);
+        if (result == HANDLER_FINISHED) break;
+        if (i < size && !restore_byte) i++;
+        if (result == HANDLER_CONTINUE) continue;
+        if (result != HANDLER_ERROR) output_code_point(out, result);
+        else if (output_error(out) < 0) return -1;
     }
-
-    JSValue str = JS_NewStringLen(ctx, (const char *)out, out_len);
-    js_free(ctx, out);
-    return str;
+    return 0;
 }
 
-/* ---- UTF-16 decode helper ---- */
-
-/* Decode UTF-16 input bytes to a JS string.
-   The spec's "shared UTF-16 decoder" processes bytes one at a time,
-   pairing them into code units, then handling surrogate pairs.
-   For simplicity and correctness, we process the bytes directly. */
-static JSValue decode_utf16(JSContext *ctx, TextDecoderData *d,
-                             const uint8_t *input, size_t input_len,
-                             int stream)
-{
-    /* For UTF-16: worst case output is input_len code points,
-       each up to 3 bytes UTF-8. Plus some for pending state. */
-    size_t max_out = (input_len + 4) * 3 + 16;
-    uint8_t *out = js_malloc(ctx, max_out);
-    if (!out) return JS_EXCEPTION;
-    size_t out_len = 0;
-
-    UTF16DecoderState *st = &d->state.utf16;
-
-    /* We process bytes forming code units, then handle surrogates.
-       To handle the edge case where an unmatched lead surrogate is
-       followed by a non-surrogate code unit, we need to be able to
-       "re-process" a code unit. We use a small pending queue. */
-
-    /* Collect code units from the byte stream */
-    size_t pos = 0;
-    int have_pending_cu = 0;
-    uint16_t pending_cu = 0;
-
-    while (1) {
-        uint16_t code_unit;
-        int have_cu = 0;
-
-        if (have_pending_cu) {
-            code_unit = pending_cu;
-            have_cu = 1;
-            have_pending_cu = 0;
-        } else {
-            /* Read two bytes to form a code unit */
-            if (st->lead_byte != -1) {
-                /* We have a pending byte from a previous call */
-                if (pos < input_len) {
-                    uint8_t b1 = (uint8_t)st->lead_byte;
-                    uint8_t b2 = input[pos++];
-                    if (st->be) {
-                        code_unit = ((uint16_t)b1 << 8) | b2;
-                    } else {
-                        code_unit = ((uint16_t)b2 << 8) | b1;
-                    }
-                    st->lead_byte = -1;
-                    have_cu = 1;
-                } else {
-                    /* No more input bytes; leave lead_byte pending */
-                    break;
-                }
-            } else if (pos + 1 < input_len) {
-                uint8_t b1 = input[pos];
-                uint8_t b2 = input[pos + 1];
-                pos += 2;
-                if (st->be) {
-                    code_unit = ((uint16_t)b1 << 8) | b2;
-                } else {
-                    code_unit = ((uint16_t)b2 << 8) | b1;
-                }
-                have_cu = 1;
-            } else if (pos < input_len) {
-                /* One byte left; save as lead_byte */
-                st->lead_byte = input[pos++];
-                break;
-            } else {
-                /* No more input */
-                break;
-            }
+static int decode_utf16(Output *out, const uint8_t *input, size_t size, int stream) {
+    UTF16DecoderState *state = &out->decoder->state.utf16;
+    for (size_t i = 0; i < size; i++) {
+        if (state->lead_byte < 0) {
+            state->lead_byte = input[i];
+            continue;
         }
-
-        if (!have_cu) break;
-
-        /* Handle surrogates */
-        if (st->lead_surrogate != -1) {
-            uint16_t lead = (uint16_t)st->lead_surrogate;
-            if (is_lo_surr(code_unit)) {
-                st->lead_surrogate = -1;
-                uint32_t cp = surr_to_cp(lead, code_unit);
-
-                /* BOM filtering */
-                if (!d->bom_seen && !d->ignore_bom) {
-                    d->bom_seen = 1;
-                    if (cp == 0xFEFF) continue;
-                }
-
-                out_len += utf8_encode_cp(out + out_len, cp);
+        uint32_t unit = state->be ? (uint32_t)state->lead_byte << 8 | input[i]
+                                  : (uint32_t)input[i] << 8 | state->lead_byte;
+        state->lead_byte = -1;
+        int is_trail = unit >= 0xDC00 && unit <= 0xDFFF;
+        if (state->lead_surrogate >= 0) {
+            uint32_t lead = state->lead_surrogate;
+            state->lead_surrogate = -1;
+            if (is_trail) {
+                output_code_point(out, 0x10000 + ((lead - 0xD800) << 10) + (unit - 0xDC00));
                 continue;
             }
-            /* Unmatched lead surrogate */
-            st->lead_surrogate = -1;
-            if (d->fatal) {
-                js_free(ctx, out);
-                return JS_ThrowTypeError(ctx, "The encoded data was not valid.");
-            }
-            /* Emit U+FFFD for the unmatched lead */
-            if (!d->bom_seen && !d->ignore_bom) {
-                d->bom_seen = 1;
-                /* U+FFFD is not BOM */
-            }
-            out_len += utf8_encode_cp(out + out_len, 0xFFFD);
-            /* Re-process current code_unit */
-            have_pending_cu = 1;
-            pending_cu = code_unit;
-            continue;
+            /* The lead was alone. The current unit is still to be decoded. */
+            if (output_error(out) < 0) return -1;
         }
-
-        if (is_hi_surr(code_unit)) {
-            st->lead_surrogate = code_unit;
-            continue;
-        }
-
-        if (is_lo_surr(code_unit)) {
-            if (d->fatal) {
-                js_free(ctx, out);
-                return JS_ThrowTypeError(ctx, "The encoded data was not valid.");
-            }
-            if (!d->bom_seen && !d->ignore_bom) {
-                d->bom_seen = 1;
-            }
-            out_len += utf8_encode_cp(out + out_len, 0xFFFD);
-            continue;
-        }
-
-        /* Regular BMP code point */
-        if (!d->bom_seen && !d->ignore_bom) {
-            d->bom_seen = 1;
-            if (code_unit == 0xFEFF) continue; /* strip BOM */
-        }
-        out_len += utf8_encode_cp(out + out_len, code_unit);
+        if (unit >= 0xD800 && unit <= 0xDBFF) state->lead_surrogate = unit;
+        else if (!is_trail) output_code_point(out, unit);
+        else if (output_error(out) < 0) return -1;
     }
-
-    /* If not streaming, flush pending state */
-    if (!stream) {
-        if (st->lead_surrogate != -1) {
-            if (d->fatal) {
-                js_free(ctx, out);
-                return JS_ThrowTypeError(ctx, "The encoded data was not valid.");
-            }
-            out_len += utf8_encode_cp(out + out_len, 0xFFFD);
-            st->lead_surrogate = -1;
-        }
-        if (st->lead_byte != -1) {
-            if (d->fatal) {
-                js_free(ctx, out);
-                return JS_ThrowTypeError(ctx, "The encoded data was not valid.");
-            }
-            out_len += utf8_encode_cp(out + out_len, 0xFFFD);
-            st->lead_byte = -1;
-        }
-    }
-
-    JSValue str = JS_NewStringLen(ctx, (const char *)out, out_len);
-    js_free(ctx, out);
-    return str;
+    if (stream || (state->lead_byte < 0 && state->lead_surrogate < 0)) return 0;
+    /* A pending surrogate and a pending byte are one error. */
+    state->lead_byte = state->lead_surrogate = -1;
+    return output_error(out);
 }
 
-/* ---- TextDecoder.decode() ---- */
-
-static JSValue js_text_decoder_decode(JSContext *ctx, JSValueConst this_val,
-                                       int argc, JSValueConst *argv)
-{
-    TextDecoderData *d = (TextDecoderData *)JS_GetOpaque(this_val, js_text_decoder_class_id);
+static JSValue js_text_decoder_decode(JSContext *ctx, JSValueConst this_val, int argc,
+                                      JSValueConst *argv) {
+    TextDecoderData *d = JS_GetOpaque2(ctx, this_val, js_text_decoder_class_id);
     if (!d) return JS_EXCEPTION;
-
-    /* Step 1: If do_not_flush is false, reset decoder state */
-    if (!d->do_not_flush) {
-        decoder_init_state(d);
+    JSValue source = argc > 0 ? argv[0] : JS_UNDEFINED;
+    const uint8_t *input = NULL;
+    size_t size = 0;
+    int err;
+    if (!JS_IsUndefined(source)) {
+        qjs_get_bytes(&source, &size, &err);
+        if (err && !JS_IsArrayBuffer(source) && !JS_IsDataView(source) &&
+            JS_GetTypedArrayType(source) < 0)
+            return JS_ThrowTypeError(ctx, "The input is not an ArrayBuffer or a view of one");
     }
+    int stream = get_option(ctx, argc, argv, "stream");
+    if (stream < 0) return JS_EXCEPTION;
+    size = 0;
+    /* Again, because the option's getter can run guest code. A detached or
+     * out-of-bounds buffer reads as empty. */
+    if (!JS_IsUndefined(source)) input = qjs_get_bytes(&source, &size, &err);
 
-    /* Step 2: Parse options.stream */
-    int stream = 0;
-    if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
-        JSValue stream_val = JS_GetPropertyStr(ctx, argv[1], "stream");
-        if (JS_IsException(stream_val)) return JS_EXCEPTION;
-        stream = JS_ToBool(ctx, stream_val);
-        JS_FreeValue(ctx, stream_val);
-    }
+    if (!d->do_not_flush) decoder_reset(d);
     d->do_not_flush = stream;
 
-    /* Step 3: Get input bytes */
-    const uint8_t *input = NULL;
-    size_t input_len = 0;
-
-    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
-        /* Accept ArrayBuffer, TypedArray, or DataView */
-        JSValue source = argv[0];
-        int err;
-        input = qjs_get_bytes(&source, &input_len, &err);
-        if (err) {
-            /* A detached or out-of-bounds buffer reads as empty. */
-            if (!JS_IsArrayBuffer(source) && !JS_IsDataView(source) &&
-                JS_GetTypedArrayType(source) < 0) {
-                return JS_ThrowTypeError(ctx, "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
-            }
-            input_len = 0;
-        }
-    }
-
-    /* Step 4-5: Decode */
-    switch (d->encoding) {
-    case ENCODING_UTF8:
-        return decode_utf8(ctx, d, input ? input : (const uint8_t *)"", input_len, stream);
-    case ENCODING_UTF16LE:
-    case ENCODING_UTF16BE:
-        return decode_utf16(ctx, d, input ? input : (const uint8_t *)"", input_len, stream);
-    }
-
-    return JS_NewString(ctx, "");
+    /* A byte becomes at most one U+FFFD, plus one for pending input. Longer
+     * strings are not possible. */
+    if (size > 1u << 30) return JS_ThrowRangeError(ctx, "The input is too long");
+    Output out = { d, js_malloc(ctx, size * 3 + 8), 0 };
+    if (!out.data) return JS_EXCEPTION;
+    int status = d->encoding == ENCODING_UTF8 ? decode_utf8(&out, input, size, stream)
+                                              : decode_utf16(&out, input, size, stream);
+    /* After a fatal error, the next call starts over. */
+    if (status < 0) d->do_not_flush = 0;
+    JSValue result = status < 0 ? JS_ThrowTypeError(ctx, "The encoded data was not valid.")
+                                : JS_NewStringLen(ctx, (const char *)out.data, out.size);
+    js_free(ctx, out.data);
+    return result;
 }
 
 static const JSCFunctionListEntry js_text_decoder_proto_funcs[] = {
-    JS_CGETSET_DEF("encoding", js_text_decoder_get_encoding, NULL),
-    JS_CGETSET_DEF("fatal", js_text_decoder_get_fatal, NULL),
-    JS_CGETSET_DEF("ignoreBOM", js_text_decoder_get_ignoreBOM, NULL),
-    JS_CFUNC_DEF("decode", 0, js_text_decoder_decode),
+    WEBIDL_ATTRIBUTE_MAGIC("encoding", js_text_decoder_get, NULL, DECODER_ENCODING),
+    WEBIDL_ATTRIBUTE_MAGIC("fatal", js_text_decoder_get, NULL, DECODER_FATAL),
+    WEBIDL_ATTRIBUTE_MAGIC("ignoreBOM", js_text_decoder_get, NULL, DECODER_IGNORE_BOM),
+    WEBIDL_METHOD("decode", 0, js_text_decoder_decode),
 };
 
-/* ======================================================================
- *  Extension entry point
- * ====================================================================== */
-
-#define countof(x) (sizeof(x) / sizeof((x)[0]))
+/* ---- Compact checkpoints ---- */
 
 static JSValue encoder_checkpoint_write(JSContext *ctx, JSValueConst obj)
 {
@@ -1115,68 +570,25 @@ static int decoder_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueCons
     return -1;
 }
 
+/* ---- Extension entry point ---- */
+
 __attribute__((visibility("default")))
 int qjs_ext_encoding_init(JSContext *ctx, JSRuntime *rt) {
-    JSValue global = JS_GetGlobalObject(ctx);
-
-    /* ---- TextEncoder ---- */
+    webidl_init(ctx);
     QJS_EXTENSION_NEW_CLASS_ID(rt, &js_text_encoder_class_id);
-    if (JS_NewClass(rt, js_text_encoder_class_id, &js_text_encoder_class) < 0) {
-        JS_FreeValue(ctx, global);
-        return -1;
-    }
-    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:text-encoder:v1", js_text_encoder_class_id,
-                                     encoder_checkpoint_write, encoder_checkpoint_read) < 0) {
-        JS_FreeValue(ctx, global);
-        return -1;
-    }
-
-    JSValue te_ctor = JS_NewCFunction2(ctx, js_text_encoder_constructor,
-                                        "TextEncoder", 0,
-                                        JS_CFUNC_constructor, 0);
-
-    JSValue te_proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, te_proto, js_text_encoder_proto_funcs,
-                               countof(js_text_encoder_proto_funcs));
-    JS_DefinePropertyValueStr(ctx, te_proto, "constructor", JS_DupValue(ctx, te_ctor),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    JS_SetClassProto(ctx, js_text_encoder_class_id, te_proto);
-
-    JSValue te_proto_ref = JS_GetClassProto(ctx, js_text_encoder_class_id);
-    JS_DefinePropertyValueStr(ctx, te_ctor, "prototype", te_proto_ref, 0);
-
-    JS_DefinePropertyValueStr(ctx, global, "TextEncoder", te_ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    /* ---- TextDecoder ---- */
     QJS_EXTENSION_NEW_CLASS_ID(rt, &js_text_decoder_class_id);
-    if (JS_NewClass(rt, js_text_decoder_class_id, &js_text_decoder_class) < 0) {
-        JS_FreeValue(ctx, global);
+    if (JS_NewClass(rt, js_text_encoder_class_id, &js_text_encoder_class) < 0 ||
+        JS_NewClass(rt, js_text_decoder_class_id, &js_text_decoder_class) < 0 ||
+        JS_RegisterContinuationClass(ctx, "quickjs-wasi:text-encoder:v1", js_text_encoder_class_id,
+                                     encoder_checkpoint_write, encoder_checkpoint_read) < 0 ||
+        JS_RegisterContinuationClass(ctx, "quickjs-wasi:text-decoder:v1", js_text_decoder_class_id,
+                                     decoder_checkpoint_write, decoder_checkpoint_read) < 0)
         return -1;
-    }
-    if (JS_RegisterContinuationClass(ctx, "quickjs-wasi:text-decoder:v1", js_text_decoder_class_id,
-                                     decoder_checkpoint_write, decoder_checkpoint_read) < 0) {
-        JS_FreeValue(ctx, global);
-        return -1;
-    }
-
-    JSValue td_ctor = JS_NewCFunction2(ctx, js_text_decoder_constructor,
-                                        "TextDecoder", 0,
-                                        JS_CFUNC_constructor, 0);
-
-    JSValue td_proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, td_proto, js_text_decoder_proto_funcs,
-                               countof(js_text_decoder_proto_funcs));
-    JS_DefinePropertyValueStr(ctx, td_proto, "constructor", JS_DupValue(ctx, td_ctor),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    JS_SetClassProto(ctx, js_text_decoder_class_id, td_proto);
-
-    JSValue td_proto_ref = JS_GetClassProto(ctx, js_text_decoder_class_id);
-    JS_DefinePropertyValueStr(ctx, td_ctor, "prototype", td_proto_ref, 0);
-
-    JS_DefinePropertyValueStr(ctx, global, "TextDecoder", td_ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-    JS_FreeValue(ctx, global);
+    JS_FreeValue(ctx, webidl_define_interface(
+        ctx, js_text_encoder_class_id, "TextEncoder", js_text_encoder_constructor, 0,
+        js_text_encoder_proto_funcs, countof(js_text_encoder_proto_funcs)));
+    JS_FreeValue(ctx, webidl_define_interface(
+        ctx, js_text_decoder_class_id, "TextDecoder", js_text_decoder_constructor, 0,
+        js_text_decoder_proto_funcs, countof(js_text_decoder_proto_funcs)));
     return 0;
 }

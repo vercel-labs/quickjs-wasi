@@ -445,3 +445,37 @@ describe('structuredClone recursion', () => {
     `)).toBe('RangeError');
   });
 });
+
+// The official tests cover the specification: `pnpm test:wpt structured-clone`.
+describe('structuredClone with guest code running', () => {
+  it('rejects a transfer that a getter already made', async () => {
+    expect(await evalJSON(`(() => {
+      const buffer = new ArrayBuffer(8);
+      let moved, name;
+      try {
+        structuredClone({ get x() { moved = buffer.transfer(); } }, { transfer: [buffer] });
+      } catch (error) { name = error.name; }
+      return [name, moved.byteLength];
+    })()`)).toEqual(['DataCloneError', 8]);
+  });
+
+  it('keeps every buffer when one cannot be transferred', async () => {
+    expect(await evalJSON(`(() => {
+      const buffer = new ArrayBuffer(8);
+      const results = [];
+      for (const transfer of [[buffer, buffer], [buffer, {}], [buffer, 1]]) {
+        try { structuredClone(null, { transfer }); } catch (error) { results.push(error.name); }
+      }
+      return [results, buffer.byteLength];
+    })()`)).toEqual([['DataCloneError', 'DataCloneError', 'TypeError'], 8]);
+  });
+
+  it('copies a collection that changes while it is cloned', async () => {
+    expect(await evalJSON(`(() => {
+      const map = new Map();
+      map.set('a', { get x() { map.clear(); return 1; } });
+      map.set('b', 2);
+      return [...structuredClone(map)];
+    })()`)).toEqual([['a', { x: 1 }], ['b', 2]]);
+  });
+});

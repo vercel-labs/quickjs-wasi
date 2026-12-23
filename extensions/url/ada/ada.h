@@ -1,4 +1,4 @@
-/* auto-generated on 2026-02-23 21:29:24 -0500. Do not edit! */
+/* auto-generated on 2026-11-19 15:19:30 -0500. Do not edit! */
 /* begin file include/ada.h */
 /**
  * @file ada.h
@@ -30,7 +30,7 @@
 #define ADA_H
 
 /* begin file include/ada/ada_idna.h */
-/* auto-generated on 2026-01-30 12:00:02 -0500. Do not edit! */
+/* auto-generated on 2026-11-19 15:08:48 -0500. Do not edit! */
 /* begin file include/idna.h */
 #ifndef ADA_IDNA_H
 #define ADA_IDNA_H
@@ -69,6 +69,10 @@ namespace ada::idna {
 void ascii_map(char* input, size_t length);
 // Map the characters according to IDNA, returning the empty string on error.
 std::u32string map(std::u32string_view input);
+// Map into an existing buffer (cleared on entry). Returns false if any code
+// point is disallowed. Reusing the buffer avoids repeated heap allocations
+// when called in a loop over multiple labels.
+bool map(std::u32string_view input, std::u32string& out);
 
 }  // namespace ada::idna
 
@@ -83,8 +87,15 @@ std::u32string map(std::u32string_view input);
 
 namespace ada::idna {
 
+// Returns true if `input` is already in Unicode Normalization Form C.
+// Requires that internal tables have been loaded (call ensure via normalize
+// or map first, or this returns false if tables are unavailable).
+[[nodiscard]] bool is_already_nfc(std::u32string_view input) noexcept;
+
 // Normalize the characters according to IDNA (Unicode Normalization Form C).
-void normalize(std::u32string& input);
+// Returns false if the internal Unicode tables could not be loaded; in that
+// case `input` is left unchanged. Skips work when the string is already NFC.
+[[nodiscard]] bool normalize(std::u32string& input);
 
 }  // namespace ada::idna
 #endif
@@ -131,6 +142,25 @@ bool is_label_valid(std::u32string_view label);
 #include <string>
 #include <string_view>
 
+/* begin file include/ada/idna/limits.h */
+#ifndef ADA_IDNA_LIMITS_H
+#define ADA_IDNA_LIMITS_H
+
+#include <cstddef>
+
+namespace ada::idna {
+
+// Maximum accepted UTF-8 domain length for non-ASCII to_ascii input and for
+// to_unicode input.
+// Bounds heap growth under untrusted input (DoS resistance). DNS wire limits
+// are smaller; this allows long Unicode labels used in URL tests/fixtures.
+inline constexpr size_t max_domain_input_bytes = 16384;
+
+}  // namespace ada::idna
+
+#endif  // ADA_IDNA_LIMITS_H
+/* end file include/ada/idna/limits.h */
+
 namespace ada::idna {
 
 // Converts a domain (e.g., www.google.com) possibly containing international
@@ -138,11 +168,16 @@ namespace ada::idna {
 // decoding: percent decoding should be done prior to calling this function. We
 // do not remove tabs and spaces, they should have been removed prior to calling
 // this function. We also do not trim control characters. We also assume that
-// the input is not empty. We return "" on error.
+// the input is not empty. We return "" on error. Non-ASCII inputs longer than
+// max_domain_input_bytes are rejected; ASCII inputs of any length are accepted
+// (they are only lowercased).
 //
-//
-// This function may accept or even produce invalid domains.
+// This function may accept or even produce invalid domains (WHATWG carve-outs).
 std::string to_ascii(std::string_view ut8_string);
+
+// Same as to_ascii, but writes into `out` and returns false on error without
+// relying on empty-string ambiguity.
+[[nodiscard]] bool to_ascii(std::string_view ut8_string, std::string& out);
 
 // Returns true if the string contains a forbidden code point according to the
 // WHATGL URL specification:
@@ -157,15 +192,23 @@ bool constexpr is_ascii(std::string_view view);
 #endif  // ADA_IDNA_TO_ASCII_H
 /* end file include/ada/idna/to_ascii.h */
 /* begin file include/ada/idna/to_unicode.h */
-
 #ifndef ADA_IDNA_TO_UNICODE_H
 #define ADA_IDNA_TO_UNICODE_H
 
+#include <string>
 #include <string_view>
 
 namespace ada::idna {
 
+// UTS #46 ToUnicode. Never fails per the standard: on step failure the original
+// label is kept. Inputs longer than max_domain_input_bytes are returned
+// unchanged as a safety measure under untrusted input.
 std::string to_unicode(std::string_view input);
+
+// Writes into `out`. Returns false only if the input exceeds
+// max_domain_input_bytes (out is left empty). Otherwise always returns true
+// (ToUnicode does not fail).
+[[nodiscard]] bool to_unicode(std::string_view input, std::string& out);
 
 }  // namespace ada::idna
 
@@ -254,10 +297,10 @@ bool valid_name_code_point(char32_t code_point, bool first);
 #endif
 
 // Align to N-byte boundary
-#define ADA_ROUNDUP_N(a, n) (((a) + ((n)-1)) & ~((n)-1))
-#define ADA_ROUNDDOWN_N(a, n) ((a) & ~((n)-1))
+#define ADA_ROUNDUP_N(a, n) (((a) + ((n) - 1)) & ~((n) - 1))
+#define ADA_ROUNDDOWN_N(a, n) ((a) & ~((n) - 1))
 
-#define ADA_ISALIGNED_N(ptr, n) (((uintptr_t)(ptr) & ((n)-1)) == 0)
+#define ADA_ISALIGNED_N(ptr, n) (((uintptr_t)(ptr) & ((n) - 1)) == 0)
 
 #if defined(ADA_REGULAR_VISUAL_STUDIO)
 
@@ -457,6 +500,12 @@ namespace ada {
 #define ADA_SSE2 1
 #endif
 
+// AVX-512 byte/word ops + 128/256-bit vectors of AVX-512 instructions.
+// Used for optional high-performance IP address parsing kernels.
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+#define ADA_AVX512 1
+#endif
+
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define ADA_NEON 1
 #endif
@@ -493,6 +542,14 @@ namespace ada {
 #define ADA_INCLUDE_URL_PATTERN 1
 #endif  // ADA_INCLUDE_URL_PATTERN
 
+// When set (the default), NEON all-zero tests use an integer compare. Define
+// it to 0 to reinterpret the bits as a double and compare against 0.0: that
+// avoids a GPR transfer but is incorrect if flush-to-zero is enabled (e.g.,
+// when the application is built with -ffast-math).
+#ifndef ADA_NEON_SAFE_ZERO_CHECK
+#define ADA_NEON_SAFE_ZERO_CHECK 1
+#endif  // ADA_NEON_SAFE_ZERO_CHECK
+
 #endif  // ADA_COMMON_DEFS_H
 /* end file include/ada/common_defs.h */
 #include <cstdint>
@@ -520,6 +577,8 @@ ada_really_inline constexpr bool bit_at(const uint8_t a[], uint8_t i);
 #ifndef ADA_CHARACTER_SETS_INL_H
 #define ADA_CHARACTER_SETS_INL_H
 
+
+#include <cstdint>
 
 /**
  * These functions are not part of our public API and may
@@ -1041,6 +1100,8 @@ ada_really_inline constexpr bool bit_at(const uint8_t a[], const uint8_t i) {
 #define ADA_CHECKERS_INL_H
 
 #include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 /* begin file include/ada/checkers.h */
 /**
@@ -1051,6 +1112,7 @@ ada_really_inline constexpr bool bit_at(const uint8_t a[], const uint8_t i) {
 #define ADA_CHECKERS_H
 
 
+#include <cstdint>
 #include <cstring>
 #include <string_view>
 
@@ -1079,20 +1141,6 @@ constexpr char to_lower(char x) noexcept;
  * @attention std::isalpha is not constexpr generally.
  */
 constexpr bool is_alpha(char x) noexcept;
-
-/**
- * @private
- * Check whether a string starts with 0x or 0X. The function is only
- * safe if input.size() >=2.
- *
- * @see has_hex_prefix
- */
-constexpr bool has_hex_prefix_unsafe(std::string_view input);
-/**
- * @private
- * Check whether a string starts with 0x or 0X.
- */
-constexpr bool has_hex_prefix(std::string_view input);
 
 /**
  * @private
@@ -1133,6 +1181,19 @@ ada_really_inline constexpr bool is_ipv4(std::string_view view) noexcept;
 
 /**
  * @private
+ * Cheap pre-check for the WHATWG "ends in a number" / IPv4-host cases.
+ * False means the host cannot be IPv4: the last label is empty, does not
+ * start with an ASCII digit, or contains a character other than a hex
+ * digit or x/X. True means the slower IPv4 parsers should run.
+ *
+ * Safe on mixed-case input (unlike is_ipv4, which expects a lowercased
+ * host).
+ */
+ada_really_inline constexpr bool last_label_may_be_a_number(
+    std::string_view view) noexcept;
+
+/**
+ * @private
  * Returns a bitset. If the first bit is set, then at least one character needs
  * percent encoding. If the second bit is set, a \\ is found. If the third bit
  * is set then we have a dot. If the fourth bit is set, then we have a percent
@@ -1163,8 +1224,7 @@ ada_really_inline constexpr bool verify_dns_length(
  * This is optimized for the common case where the input is a well-formed
  * decimal IPv4 address with exactly 4 octets.
  */
-ada_really_inline constexpr uint64_t try_parse_ipv4_fast(
-    std::string_view input) noexcept;
+ada_really_inline uint64_t try_parse_ipv4_fast(std::string_view input) noexcept;
 
 /**
  * Sentinel value indicating try_parse_ipv4_fast() did not succeed.
@@ -1177,28 +1237,44 @@ constexpr uint64_t ipv4_fast_fail = uint64_t(1) << 32;
 #endif  // ADA_CHECKERS_H
 /* end file include/ada/checkers.h */
 
+#if defined(ADA_AVX512) && defined(__AVX512VBMI2__)
+#include <immintrin.h>
+#endif
+
 namespace ada::checkers {
 
-constexpr bool has_hex_prefix_unsafe(std::string_view input) {
-  // This is actually efficient code, see has_hex_prefix for the assembly.
-  constexpr bool is_little_endian = std::endian::native == std::endian::little;
-  constexpr uint16_t word0x = 0x7830;
-  uint16_t two_first_bytes =
-      static_cast<uint16_t>(input[0]) |
-      static_cast<uint16_t>((static_cast<uint16_t>(input[1]) << 8));
-  if constexpr (is_little_endian) {
-    two_first_bytes |= 0x2000;
-  } else {
-    two_first_bytes |= 0x020;
-  }
-  return two_first_bytes == word0x;
-}
-
-constexpr bool has_hex_prefix(std::string_view input) {
-  return input.size() >= 2 && has_hex_prefix_unsafe(input);
-}
-
 constexpr bool is_digit(char x) noexcept { return (x >= '0') & (x <= '9'); }
+
+constexpr bool is_ipv4_number_char(char x) noexcept {
+  const unsigned char c = static_cast<unsigned char>(x);
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+         (c >= 'A' && c <= 'F') || c == 'x' || c == 'X';
+}
+
+constexpr bool last_label_may_be_a_number(std::string_view view) noexcept {
+  if (view.empty()) {
+    return false;
+  }
+  const char* start = view.data();
+  const char* end = start + view.size();
+  if (end[-1] == '.') {
+    --end;
+    if (end == start) {
+      return false;
+    }
+  }
+  if (!is_ipv4_number_char(end[-1])) {
+    return false;
+  }
+  const char* label = end;
+  while (label != start && is_ipv4_number_char(label[-1])) {
+    --label;
+  }
+  if (label != start && label[-1] != '.') {
+    return false;
+  }
+  return label != end && is_digit(*label);
+}
 
 constexpr char to_lower(char x) noexcept { return (x | 0x20); }
 
@@ -1215,65 +1291,185 @@ constexpr bool is_windows_drive_letter(std::string_view input) noexcept {
 
 constexpr bool is_normalized_windows_drive_letter(
     std::string_view input) noexcept {
-  return input.size() >= 2 && (is_alpha(input[0]) && (input[1] == ':'));
+  return input.size() == 2 && (is_alpha(input[0]) && (input[1] == ':'));
 }
 
-ada_really_inline constexpr uint64_t try_parse_ipv4_fast(
-    std::string_view input) noexcept {
-  const char* p = input.data();
-  const char* const pend = p + input.size();
+namespace detail {
 
+// Unrolled pure-decimal IPv4. The common portable path for 7-16 byte hosts.
+ada_really_inline uint64_t
+parse_ipv4_decimal_scalar(const char* p, const char* pend) noexcept {
   uint32_t ipv4 = 0;
-
   for (int i = 0; i < 4; ++i) {
-    if (p == pend) {
+    if (p == pend) [[unlikely]] {
       return ipv4_fast_fail;
     }
-
     uint32_t val;
     char c = *p;
-    if (c >= '0' && c <= '9') {
-      val = c - '0';
-      p++;
+    if (c >= '0' && c <= '9') [[likely]] {
+      val = static_cast<uint32_t>(c - '0');
+      ++p;
     } else {
       return ipv4_fast_fail;
     }
-
     if (p < pend) {
       c = *p;
       if (c >= '0' && c <= '9') {
-        if (val == 0) return ipv4_fast_fail;
-        val = val * 10 + (c - '0');
-        p++;
+        if (val == 0) [[unlikely]] {
+          return ipv4_fast_fail;
+        }
+        val = val * 10u + static_cast<uint32_t>(c - '0');
+        ++p;
         if (p < pend) {
           c = *p;
           if (c >= '0' && c <= '9') {
-            val = val * 10 + (c - '0');
-            p++;
-            if (val > 255) return ipv4_fast_fail;
+            val = val * 10u + static_cast<uint32_t>(c - '0');
+            ++p;
+            if (val > 255u) [[unlikely]] {
+              return ipv4_fast_fail;
+            }
           }
         }
       }
     }
-
     ipv4 = (ipv4 << 8) | val;
-
     if (i < 3) {
-      if (p == pend || *p != '.') {
+      if (p == pend || *p != '.') [[unlikely]] {
         return ipv4_fast_fail;
       }
-      p++;
+      ++p;
     }
   }
-
   if (p != pend) {
     if (p == pend - 1 && *p == '.') {
       return ipv4;
     }
     return ipv4_fast_fail;
   }
-
   return ipv4;
+}
+
+#if defined(ADA_AVX512) && defined(__AVX512VBMI2__)
+// Table-free AVX-512VL IPv4 parse (simdip parse_ipv4_avx512vl_notab5).
+// Needs VBMI2 for vpcompressb; ADA_AVX512 stays BW+VL (IPv6 does not use
+// VBMI2). Masked load of exactly `len` bytes (no over-read). Digit
+// placement is computed from compressed delimiter positions; octet > 255
+// is a dword compare on the zero-padded reversed digit group, in parallel
+// with the convert. Unusual-but-valid forms (octal, hex, leading zeros,
+// fewer than four parts) return ipv4_fast_fail so the general parser runs.
+ada_really_inline uint64_t try_parse_ipv4_avx512(const char* data,
+                                                 size_t len) noexcept {
+  // One trailing dot is WHATWG-legal ("1.2.3.4."); the SIMD kernel is
+  // strict four-group dotted-decimal.
+  if (data[len - 1] == '.') {
+    --len;
+  }
+  if (len > 15) [[unlikely]] {
+    return ipv4_fast_fail;
+  }
+
+#if defined(__BMI2__)
+  const uint32_t len_mask = _bzhi_u32(0xFFFFFFFFu, static_cast<unsigned>(len));
+#else
+  const uint32_t len_mask = (1u << static_cast<unsigned>(len)) - 1u;
+#endif
+  const __mmask16 len_k = static_cast<__mmask16>(len_mask);
+  const __m128i dot = _mm_set1_epi8('.');
+  const __m128i v =
+      _mm_mask_loadu_epi8(dot, len_k, reinterpret_cast<const void*>(data));
+
+  const __mmask16 delim = _mm_cmpeq_epi8_mask(v, dot);
+  const uint32_t dots = static_cast<uint32_t>(delim) & len_mask;
+  const uint32_t keep = len_mask & ~dots;
+
+  const __m128i zero = _mm_set1_epi8('0');
+  const __m128i digits = _mm_sub_epi8(v, zero);
+  const __mmask16 is_digit = _mm_cmple_epu8_mask(digits, _mm_set1_epi8(9));
+  // Junk in a digit slot: inside [0, len) yet neither a digit nor a dot.
+  const __mmask16 hole = _kandn_mask16(_kor_mask16(delim, is_digit), len_k);
+  const __m128i v0 = _mm_maskz_mov_epi8(is_digit, digits);
+
+  const __m128i iota =
+      _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  const __m128i c = _mm_maskz_compress_epi8(delim, iota);
+  const __m128i k_rep =
+      _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+  const __m128i qi = _mm_shuffle_epi8(c, k_rep);
+  const __m128i prev =
+      _mm_shuffle_epi8(_mm_alignr_epi8(c, _mm_set1_epi8(-1), 15), k_rep);
+  // Reversed group order: lane 4i+j fetches q_i-(j+1), so the dword is
+  // ones | tens<<8 | hundreds<<16, monotone in the decimal value.
+  const __m128i offr = _mm_setr_epi8(-1, -2, -3, -4, -1, -2, -3, -4, -1, -2, -3,
+                                     -4, -1, -2, -3, -4);
+  const __m128i idx = _mm_max_epi8(_mm_add_epi8(qi, offr), prev);
+  const __m128i padded = _mm_shuffle_epi8(v0, idx);
+
+  const __m128i lim =
+      _mm_setr_epi8(5, 5, 2, 0, 5, 5, 2, 0, 5, 5, 2, 0, 5, 5, 2, 0);
+  const __mmask8 over = _mm_cmpgt_epu32_mask(padded, lim);
+  const __m128i wtsr =
+      _mm_setr_epi8(1, 10, 100, 0, 1, 10, 100, 0, 1, 10, 100, 0, 1, 10, 100, 0);
+#if defined(__AVX512VNNI__)
+  const __m128i res = _mm_dpbusd_epi32(_mm_setzero_si128(), padded, wtsr);
+#else
+  const __m128i res =
+      _mm_madd_epi16(_mm_maddubs_epi16(padded, wtsr), _mm_set1_epi16(1));
+#endif
+
+  const __m128i gmin =
+      _mm_setr_epi8(1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  const __m128i gmax =
+      _mm_setr_epi8(2, 2, 2, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  const __m128i gap = _mm_sub_epi8(c, _mm_slli_si128(c, 1));
+  const __mmask16 bad_gap = _mm_cmpgt_epu8_mask(_mm_sub_epi8(gap, gmin), gmax);
+
+  const uint32_t zero_bits =
+      static_cast<uint32_t>(_mm_cmpeq_epi8_mask(v, zero));
+  const uint32_t start_bits = (dots << 1) | 1u;
+
+  const __mmask16 kerr =
+      _kor_mask16(_kor_mask16(hole, static_cast<__mmask16>(over)), bad_gap);
+  const uint32_t gerr = static_cast<uint32_t>(_mm_popcnt_u32(dots) ^ 3u) |
+                        (zero_bits & start_bits & (keep >> 1));
+
+  if ((gerr | static_cast<uint32_t>(kerr)) == 0) [[likely]] {
+    const uint32_t packed =
+        static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_cvtepi32_epi8(res)));
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint64_t>(__builtin_bswap32(packed));
+#else
+    return static_cast<uint64_t>(_byteswap_ulong(packed));
+#endif
+  }
+  return ipv4_fast_fail;
+}
+#endif  // ADA_AVX512 && __AVX512VBMI2__
+
+}  // namespace detail
+
+/**
+ * Fast pure-decimal IPv4 parse. Returns packed address or ipv4_fast_fail.
+ * Accepts an optional single trailing dot.
+ *
+ * On AVX-512BW+VL+VBMI2 targets, uses a table-free SIMD parse (masked
+ * load, no source over-read) based on parse_ipv4_avx512vl_notab5.
+ * Otherwise uses an unrolled scalar path (typically faster than SSE2/NEON
+ * pre-validation for these 7-16 byte hosts).
+ */
+ada_really_inline uint64_t
+try_parse_ipv4_fast(std::string_view input) noexcept {
+  const size_t len = input.size();
+  // Shortest pure decimal: "0.0.0.0" (7). Longest + trailing dot: 16.
+  if (len < 7 || len > 16) [[unlikely]] {
+    return ipv4_fast_fail;
+  }
+  const char* data = input.data();
+
+#if defined(ADA_AVX512) && defined(__AVX512VBMI2__)
+  return detail::try_parse_ipv4_avx512(data, len);
+#else
+  return detail::parse_ipv4_decimal_scalar(data, data + len);
+#endif
 }
 
 }  // namespace ada::checkers
@@ -1339,6 +1535,7 @@ constexpr ada_really_inline void log([[maybe_unused]] Args... args) {
 #define ADA_ENCODING_TYPE_H
 
 #include <string>
+#include <string_view>
 
 namespace ada {
 
@@ -1402,7 +1599,9 @@ ada_warn_unused std::string_view to_string(encoding_type type);
 #define ADA_SCHEME_H
 
 
+#include <cstdint>
 #include <string>
+#include <string_view>
 
 /**
  * @namespace ada::scheme
@@ -1473,6 +1672,8 @@ constexpr ada::scheme::type get_scheme_type(std::string_view scheme) noexcept;
 #endif  // ADA_SCHEME_H
 /* end file include/ada/scheme.h */
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -1607,11 +1808,15 @@ struct url_base {
 #endif
 /* end file include/ada/url_base.h */
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <optional>
+#include <utility>
 
 #if ADA_DEVELOPMENT_CHECKS
+#include <cstdlib>
 #include <iostream>
 #endif  // ADA_DEVELOPMENT_CHECKS
 
@@ -1845,6 +2050,8 @@ inline int fast_digit_count(uint32_t x) noexcept {
 #ifndef ADA_PARSER_H
 #define ADA_PARSER_H
 
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <variant>
 
@@ -1876,8 +2083,10 @@ inline int fast_digit_count(uint32_t x) noexcept {
 #define TL_EXPECTED_VERSION_MINOR 1
 #define TL_EXPECTED_VERSION_PATCH 0
 
+#include <cstddef>
 #include <exception>
 #include <functional>
+#include <initializer_list>
 #include <type_traits>
 #include <utility>
 
@@ -2002,25 +2211,25 @@ class unexpected {
   static_assert(!std::is_same<E, void>::value, "E must not be void");
 
   unexpected() = delete;
-  constexpr explicit unexpected(const E &e) : m_val(e) {}
+  constexpr explicit unexpected(const E& e) : m_val(e) {}
 
-  constexpr explicit unexpected(E &&e) : m_val(std::move(e)) {}
+  constexpr explicit unexpected(E&& e) : m_val(std::move(e)) {}
 
   template <class... Args, typename std::enable_if<std::is_constructible<
-                               E, Args &&...>::value>::type * = nullptr>
-  constexpr explicit unexpected(Args &&...args)
+                               E, Args&&...>::value>::type* = nullptr>
+  constexpr explicit unexpected(Args&&... args)
       : m_val(std::forward<Args>(args)...) {}
   template <
       class U, class... Args,
       typename std::enable_if<std::is_constructible<
-          E, std::initializer_list<U> &, Args &&...>::value>::type * = nullptr>
-  constexpr explicit unexpected(std::initializer_list<U> l, Args &&...args)
+          E, std::initializer_list<U>&, Args&&...>::value>::type* = nullptr>
+  constexpr explicit unexpected(std::initializer_list<U> l, Args&&... args)
       : m_val(l, std::forward<Args>(args)...) {}
 
-  constexpr const E &value() const & { return m_val; }
-  TL_EXPECTED_11_CONSTEXPR E &value() & { return m_val; }
-  TL_EXPECTED_11_CONSTEXPR E &&value() && { return std::move(m_val); }
-  constexpr const E &&value() const && { return std::move(m_val); }
+  constexpr const E& value() const& { return m_val; }
+  TL_EXPECTED_11_CONSTEXPR E& value() & { return m_val; }
+  TL_EXPECTED_11_CONSTEXPR E&& value() && { return std::move(m_val); }
+  constexpr const E&& value() const&& { return std::move(m_val); }
 
  private:
   E m_val;
@@ -2032,32 +2241,32 @@ unexpected(E) -> unexpected<E>;
 #endif
 
 template <class E>
-constexpr bool operator==(const unexpected<E> &lhs, const unexpected<E> &rhs) {
+constexpr bool operator==(const unexpected<E>& lhs, const unexpected<E>& rhs) {
   return lhs.value() == rhs.value();
 }
 template <class E>
-constexpr bool operator!=(const unexpected<E> &lhs, const unexpected<E> &rhs) {
+constexpr bool operator!=(const unexpected<E>& lhs, const unexpected<E>& rhs) {
   return lhs.value() != rhs.value();
 }
 template <class E>
-constexpr bool operator<(const unexpected<E> &lhs, const unexpected<E> &rhs) {
+constexpr bool operator<(const unexpected<E>& lhs, const unexpected<E>& rhs) {
   return lhs.value() < rhs.value();
 }
 template <class E>
-constexpr bool operator<=(const unexpected<E> &lhs, const unexpected<E> &rhs) {
+constexpr bool operator<=(const unexpected<E>& lhs, const unexpected<E>& rhs) {
   return lhs.value() <= rhs.value();
 }
 template <class E>
-constexpr bool operator>(const unexpected<E> &lhs, const unexpected<E> &rhs) {
+constexpr bool operator>(const unexpected<E>& lhs, const unexpected<E>& rhs) {
   return lhs.value() > rhs.value();
 }
 template <class E>
-constexpr bool operator>=(const unexpected<E> &lhs, const unexpected<E> &rhs) {
+constexpr bool operator>=(const unexpected<E>& lhs, const unexpected<E>& rhs) {
   return lhs.value() >= rhs.value();
 }
 
 template <class E>
-unexpected<typename std::decay<E>::type> make_unexpected(E &&e) {
+unexpected<typename std::decay<E>::type> make_unexpected(E&& e) {
   return unexpected<typename std::decay<E>::type>(std::forward<E>(e));
 }
 
@@ -2068,7 +2277,7 @@ static constexpr unexpect_t unexpect{};
 
 namespace detail {
 template <typename E>
-[[noreturn]] TL_EXPECTED_11_CONSTEXPR void throw_exception(E &&e) {
+[[noreturn]] TL_EXPECTED_11_CONSTEXPR void throw_exception(E&& e) {
 #ifdef TL_EXPECTED_EXCEPTIONS_ENABLED
   throw std::forward<E>(e);
 #else
@@ -2127,16 +2336,16 @@ template <class T, class Ret, class... Args>
 struct is_pointer_to_non_const_member_func<Ret (T::*)(Args...) volatile>
     : std::true_type {};
 template <class T, class Ret, class... Args>
-struct is_pointer_to_non_const_member_func<Ret (T::*)(Args...) volatile &>
+struct is_pointer_to_non_const_member_func<Ret (T::*)(Args...) volatile&>
     : std::true_type {};
 template <class T, class Ret, class... Args>
-struct is_pointer_to_non_const_member_func<Ret (T::*)(Args...) volatile &&>
+struct is_pointer_to_non_const_member_func<Ret (T::*)(Args...) volatile&&>
     : std::true_type {};
 
 template <class T>
 struct is_const_or_const_ref : std::false_type {};
 template <class T>
-struct is_const_or_const_ref<T const &> : std::true_type {};
+struct is_const_or_const_ref<T const&> : std::true_type {};
 template <class T>
 struct is_const_or_const_ref<T const> : std::true_type {};
 #endif
@@ -2150,7 +2359,7 @@ template <
                              is_const_or_const_ref<Args...>::value)>,
 #endif
     typename = enable_if_t<std::is_member_pointer<decay_t<Fn>>::value>, int = 0>
-constexpr auto invoke(Fn &&f, Args &&...args) noexcept(
+constexpr auto invoke(Fn&& f, Args&&... args) noexcept(
     noexcept(std::mem_fn(f)(std::forward<Args>(args)...)))
     -> decltype(std::mem_fn(f)(std::forward<Args>(args)...)) {
   return std::mem_fn(f)(std::forward<Args>(args)...);
@@ -2158,7 +2367,7 @@ constexpr auto invoke(Fn &&f, Args &&...args) noexcept(
 
 template <typename Fn, typename... Args,
           typename = enable_if_t<!std::is_member_pointer<decay_t<Fn>>::value>>
-constexpr auto invoke(Fn &&f, Args &&...args) noexcept(
+constexpr auto invoke(Fn&& f, Args&&... args) noexcept(
     noexcept(std::forward<Fn>(f)(std::forward<Args>(args)...)))
     -> decltype(std::forward<Fn>(f)(std::forward<Args>(args)...)) {
   return std::forward<Fn>(f)(std::forward<Args>(args)...);
@@ -2198,7 +2407,7 @@ namespace swap_adl_tests {
 struct tag {};
 
 template <class T>
-tag swap(T &, T &);
+tag swap(T&, T&);
 template <class T, std::size_t N>
 tag swap(T (&a)[N], T (&b)[N]);
 
@@ -2207,14 +2416,14 @@ tag swap(T (&a)[N], T (&b)[N]);
 template <class, class>
 std::false_type can_swap(...) noexcept(false);
 template <class T, class U,
-          class = decltype(swap(std::declval<T &>(), std::declval<U &>()))>
-std::true_type can_swap(int) noexcept(noexcept(swap(std::declval<T &>(),
-                                                    std::declval<U &>())));
+          class = decltype(swap(std::declval<T&>(), std::declval<U&>()))>
+std::true_type can_swap(int) noexcept(noexcept(swap(std::declval<T&>(),
+                                                    std::declval<U&>())));
 
 template <class, class>
 std::false_type uses_std(...);
 template <class T, class U>
-std::is_same<decltype(swap(std::declval<T &>(), std::declval<U &>())), tag>
+std::is_same<decltype(swap(std::declval<T&>(), std::declval<U&>())), tag>
 uses_std(int);
 
 template <class T>
@@ -2271,7 +2480,7 @@ using is_expected = is_expected_impl<decay_t<T>>;
 
 template <class T, class E, class U>
 using expected_enable_forward_value = detail::enable_if_t<
-    std::is_constructible<T, U &&>::value &&
+    std::is_constructible<T, U&&>::value &&
     !std::is_same<detail::decay_t<U>, in_place_t>::value &&
     !std::is_same<expected<T, E>, detail::decay_t<U>>::value &&
     !std::is_same<unexpected<E>, detail::decay_t<U>>::value>;
@@ -2280,14 +2489,14 @@ template <class T, class E, class U, class G, class UR, class GR>
 using expected_enable_from_other = detail::enable_if_t<
     std::is_constructible<T, UR>::value &&
     std::is_constructible<E, GR>::value &&
-    !std::is_constructible<T, expected<U, G> &>::value &&
-    !std::is_constructible<T, expected<U, G> &&>::value &&
-    !std::is_constructible<T, const expected<U, G> &>::value &&
-    !std::is_constructible<T, const expected<U, G> &&>::value &&
-    !std::is_convertible<expected<U, G> &, T>::value &&
-    !std::is_convertible<expected<U, G> &&, T>::value &&
-    !std::is_convertible<const expected<U, G> &, T>::value &&
-    !std::is_convertible<const expected<U, G> &&, T>::value>;
+    !std::is_constructible<T, expected<U, G>&>::value &&
+    !std::is_constructible<T, expected<U, G>&&>::value &&
+    !std::is_constructible<T, const expected<U, G>&>::value &&
+    !std::is_constructible<T, const expected<U, G>&&>::value &&
+    !std::is_convertible<expected<U, G>&, T>::value &&
+    !std::is_convertible<expected<U, G>&&, T>::value &&
+    !std::is_convertible<const expected<U, G>&, T>::value &&
+    !std::is_convertible<const expected<U, G>&&, T>::value>;
 
 template <class T, class U>
 using is_void_or = conditional_t<std::is_void<T>::value, std::true_type, U>;
@@ -2325,29 +2534,29 @@ struct expected_storage_base {
   constexpr expected_storage_base(no_init_t) : m_no_init(), m_has_val(false) {}
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<T, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<T, Args&&...>::value>* =
                 nullptr>
-  constexpr expected_storage_base(in_place_t, Args &&...args)
+  constexpr expected_storage_base(in_place_t, Args&&... args)
       : m_val(std::forward<Args>(args)...), m_has_val(true) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                T, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                T, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr expected_storage_base(in_place_t, std::initializer_list<U> il,
-                                  Args &&...args)
+                                  Args&&... args)
       : m_val(il, std::forward<Args>(args)...), m_has_val(true) {}
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<E, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<E, Args&&...>::value>* =
                 nullptr>
-  constexpr explicit expected_storage_base(unexpect_t, Args &&...args)
+  constexpr explicit expected_storage_base(unexpect_t, Args&&... args)
       : m_unexpect(std::forward<Args>(args)...), m_has_val(false) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                E, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                E, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr explicit expected_storage_base(unexpect_t,
                                            std::initializer_list<U> il,
-                                           Args &&...args)
+                                           Args&&... args)
       : m_unexpect(il, std::forward<Args>(args)...), m_has_val(false) {}
 
   ~expected_storage_base() {
@@ -2373,29 +2582,29 @@ struct expected_storage_base<T, E, true, true> {
   constexpr expected_storage_base(no_init_t) : m_no_init(), m_has_val(false) {}
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<T, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<T, Args&&...>::value>* =
                 nullptr>
-  constexpr expected_storage_base(in_place_t, Args &&...args)
+  constexpr expected_storage_base(in_place_t, Args&&... args)
       : m_val(std::forward<Args>(args)...), m_has_val(true) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                T, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                T, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr expected_storage_base(in_place_t, std::initializer_list<U> il,
-                                  Args &&...args)
+                                  Args&&... args)
       : m_val(il, std::forward<Args>(args)...), m_has_val(true) {}
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<E, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<E, Args&&...>::value>* =
                 nullptr>
-  constexpr explicit expected_storage_base(unexpect_t, Args &&...args)
+  constexpr explicit expected_storage_base(unexpect_t, Args&&... args)
       : m_unexpect(std::forward<Args>(args)...), m_has_val(false) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                E, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                E, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr explicit expected_storage_base(unexpect_t,
                                            std::initializer_list<U> il,
-                                           Args &&...args)
+                                           Args&&... args)
       : m_unexpect(il, std::forward<Args>(args)...), m_has_val(false) {}
 
   ~expected_storage_base() = default;
@@ -2415,29 +2624,29 @@ struct expected_storage_base<T, E, true, false> {
       : m_no_init(), m_has_val(false) {}
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<T, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<T, Args&&...>::value>* =
                 nullptr>
-  constexpr expected_storage_base(in_place_t, Args &&...args)
+  constexpr expected_storage_base(in_place_t, Args&&... args)
       : m_val(std::forward<Args>(args)...), m_has_val(true) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                T, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                T, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr expected_storage_base(in_place_t, std::initializer_list<U> il,
-                                  Args &&...args)
+                                  Args&&... args)
       : m_val(il, std::forward<Args>(args)...), m_has_val(true) {}
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<E, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<E, Args&&...>::value>* =
                 nullptr>
-  constexpr explicit expected_storage_base(unexpect_t, Args &&...args)
+  constexpr explicit expected_storage_base(unexpect_t, Args&&... args)
       : m_unexpect(std::forward<Args>(args)...), m_has_val(false) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                E, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                E, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr explicit expected_storage_base(unexpect_t,
                                            std::initializer_list<U> il,
-                                           Args &&...args)
+                                           Args&&... args)
       : m_unexpect(il, std::forward<Args>(args)...), m_has_val(false) {}
 
   ~expected_storage_base() {
@@ -2461,29 +2670,29 @@ struct expected_storage_base<T, E, false, true> {
   constexpr expected_storage_base(no_init_t) : m_no_init(), m_has_val(false) {}
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<T, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<T, Args&&...>::value>* =
                 nullptr>
-  constexpr expected_storage_base(in_place_t, Args &&...args)
+  constexpr expected_storage_base(in_place_t, Args&&... args)
       : m_val(std::forward<Args>(args)...), m_has_val(true) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                T, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                T, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr expected_storage_base(in_place_t, std::initializer_list<U> il,
-                                  Args &&...args)
+                                  Args&&... args)
       : m_val(il, std::forward<Args>(args)...), m_has_val(true) {}
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<E, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<E, Args&&...>::value>* =
                 nullptr>
-  constexpr explicit expected_storage_base(unexpect_t, Args &&...args)
+  constexpr explicit expected_storage_base(unexpect_t, Args&&... args)
       : m_unexpect(std::forward<Args>(args)...), m_has_val(false) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                E, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                E, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr explicit expected_storage_base(unexpect_t,
                                            std::initializer_list<U> il,
-                                           Args &&...args)
+                                           Args&&... args)
       : m_unexpect(il, std::forward<Args>(args)...), m_has_val(false) {}
 
   ~expected_storage_base() {
@@ -2514,17 +2723,17 @@ struct expected_storage_base<void, E, false, true> {
   constexpr expected_storage_base(in_place_t) : m_has_val(true) {}
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<E, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<E, Args&&...>::value>* =
                 nullptr>
-  constexpr explicit expected_storage_base(unexpect_t, Args &&...args)
+  constexpr explicit expected_storage_base(unexpect_t, Args&&... args)
       : m_unexpect(std::forward<Args>(args)...), m_has_val(false) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                E, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                E, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr explicit expected_storage_base(unexpect_t,
                                            std::initializer_list<U> il,
-                                           Args &&...args)
+                                           Args&&... args)
       : m_unexpect(il, std::forward<Args>(args)...), m_has_val(false) {}
 
   ~expected_storage_base() = default;
@@ -2545,17 +2754,17 @@ struct expected_storage_base<void, E, false, false> {
   constexpr expected_storage_base(in_place_t) : m_dummy(), m_has_val(true) {}
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<E, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<E, Args&&...>::value>* =
                 nullptr>
-  constexpr explicit expected_storage_base(unexpect_t, Args &&...args)
+  constexpr explicit expected_storage_base(unexpect_t, Args&&... args)
       : m_unexpect(std::forward<Args>(args)...), m_has_val(false) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                E, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                E, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr explicit expected_storage_base(unexpect_t,
                                            std::initializer_list<U> il,
-                                           Args &&...args)
+                                           Args&&... args)
       : m_unexpect(il, std::forward<Args>(args)...), m_has_val(false) {}
 
   ~expected_storage_base() {
@@ -2578,20 +2787,20 @@ struct expected_operations_base : expected_storage_base<T, E> {
   using expected_storage_base<T, E>::expected_storage_base;
 
   template <class... Args>
-  void construct(Args &&...args) noexcept {
+  void construct(Args&&... args) noexcept {
     new (std::addressof(this->m_val)) T(std::forward<Args>(args)...);
     this->m_has_val = true;
   }
 
   template <class Rhs>
   // NOLINTNEXTLINE(bugprone-exception-escape)
-  void construct_with(Rhs &&rhs) noexcept {
+  void construct_with(Rhs&& rhs) noexcept {
     new (std::addressof(this->m_val)) T(std::forward<Rhs>(rhs).get());
     this->m_has_val = true;
   }
 
   template <class... Args>
-  void construct_error(Args &&...args) noexcept {
+  void construct_error(Args&&... args) noexcept {
     new (std::addressof(this->m_unexpect))
         unexpected<E>(std::forward<Args>(args)...);
     this->m_has_val = false;
@@ -2606,9 +2815,9 @@ struct expected_operations_base : expected_storage_base<T, E> {
   // This overload handles the case where we can just copy-construct `T`
   // directly into place without throwing.
   template <class U = T,
-            detail::enable_if_t<std::is_nothrow_copy_constructible<U>::value>
-                * = nullptr>
-  void assign(const expected_operations_base &rhs) noexcept {
+            detail::enable_if_t<std::is_nothrow_copy_constructible<U>::value>* =
+                nullptr>
+  void assign(const expected_operations_base& rhs) noexcept {
     if (!this->m_has_val && rhs.m_has_val) {
       geterr().~unexpected<E>();
       construct(rhs.get());
@@ -2621,9 +2830,9 @@ struct expected_operations_base : expected_storage_base<T, E> {
   // `T`, then no-throw move it into place if the copy was successful.
   template <class U = T,
             detail::enable_if_t<!std::is_nothrow_copy_constructible<U>::value &&
-                                std::is_nothrow_move_constructible<U>::value>
-                * = nullptr>
-  void assign(const expected_operations_base &rhs) noexcept {
+                                std::is_nothrow_move_constructible<U>::value>* =
+                nullptr>
+  void assign(const expected_operations_base& rhs) noexcept {
     if (!this->m_has_val && rhs.m_has_val) {
       T tmp = rhs.get();
       geterr().~unexpected<E>();
@@ -2639,10 +2848,10 @@ struct expected_operations_base : expected_storage_base<T, E> {
   // then we move the old unexpected value back into place before rethrowing the
   // exception.
   template <class U = T,
-            detail::enable_if_t<!std::is_nothrow_copy_constructible<U>::value &&
-                                !std::is_nothrow_move_constructible<U>::value>
-                * = nullptr>
-  void assign(const expected_operations_base &rhs) {
+            detail::enable_if_t<
+                !std::is_nothrow_copy_constructible<U>::value &&
+                !std::is_nothrow_move_constructible<U>::value>* = nullptr>
+  void assign(const expected_operations_base& rhs) {
     if (!this->m_has_val && rhs.m_has_val) {
       auto tmp = std::move(geterr());
       geterr().~unexpected<E>();
@@ -2664,9 +2873,9 @@ struct expected_operations_base : expected_storage_base<T, E> {
 
   // These overloads do the same as above, but for rvalues
   template <class U = T,
-            detail::enable_if_t<std::is_nothrow_move_constructible<U>::value>
-                * = nullptr>
-  void assign(expected_operations_base &&rhs) noexcept {
+            detail::enable_if_t<std::is_nothrow_move_constructible<U>::value>* =
+                nullptr>
+  void assign(expected_operations_base&& rhs) noexcept {
     if (!this->m_has_val && rhs.m_has_val) {
       geterr().~unexpected<E>();
       construct(std::move(rhs).get());
@@ -2676,9 +2885,9 @@ struct expected_operations_base : expected_storage_base<T, E> {
   }
 
   template <class U = T,
-            detail::enable_if_t<!std::is_nothrow_move_constructible<U>::value>
-                * = nullptr>
-  void assign(expected_operations_base &&rhs) {
+            detail::enable_if_t<
+                !std::is_nothrow_move_constructible<U>::value>* = nullptr>
+  void assign(expected_operations_base&& rhs) {
     if (!this->m_has_val && rhs.m_has_val) {
       auto tmp = std::move(geterr());
       geterr().~unexpected<E>();
@@ -2700,7 +2909,7 @@ struct expected_operations_base : expected_storage_base<T, E> {
 #else
 
   // If exceptions are disabled then we can just copy-construct
-  void assign(const expected_operations_base &rhs) noexcept {
+  void assign(const expected_operations_base& rhs) noexcept {
     if (!this->m_has_val && rhs.m_has_val) {
       geterr().~unexpected<E>();
       construct(rhs.get());
@@ -2709,7 +2918,7 @@ struct expected_operations_base : expected_storage_base<T, E> {
     }
   }
 
-  void assign(expected_operations_base &&rhs) noexcept {
+  void assign(expected_operations_base&& rhs) noexcept {
     if (!this->m_has_val && rhs.m_has_val) {
       geterr().~unexpected<E>();
       construct(std::move(rhs).get());
@@ -2722,7 +2931,7 @@ struct expected_operations_base : expected_storage_base<T, E> {
 
   // The common part of move/copy assigning
   template <class Rhs>
-  void assign_common(Rhs &&rhs) {
+  void assign_common(Rhs&& rhs) {
     if (this->m_has_val) {
       if (rhs.m_has_val) {
         get() = std::forward<Rhs>(rhs).get();
@@ -2739,22 +2948,22 @@ struct expected_operations_base : expected_storage_base<T, E> {
 
   bool has_value() const { return this->m_has_val; }
 
-  TL_EXPECTED_11_CONSTEXPR T &get() & { return this->m_val; }
-  constexpr const T &get() const & { return this->m_val; }
-  TL_EXPECTED_11_CONSTEXPR T &&get() && { return std::move(this->m_val); }
+  TL_EXPECTED_11_CONSTEXPR T& get() & { return this->m_val; }
+  constexpr const T& get() const& { return this->m_val; }
+  TL_EXPECTED_11_CONSTEXPR T&& get() && { return std::move(this->m_val); }
 #ifndef TL_EXPECTED_NO_CONSTRR
-  constexpr const T &&get() const && { return std::move(this->m_val); }
+  constexpr const T&& get() const&& { return std::move(this->m_val); }
 #endif
 
-  TL_EXPECTED_11_CONSTEXPR unexpected<E> &geterr() & {
+  TL_EXPECTED_11_CONSTEXPR unexpected<E>& geterr() & {
     return this->m_unexpect;
   }
-  constexpr const unexpected<E> &geterr() const & { return this->m_unexpect; }
-  TL_EXPECTED_11_CONSTEXPR unexpected<E> &&geterr() && {
+  constexpr const unexpected<E>& geterr() const& { return this->m_unexpect; }
+  TL_EXPECTED_11_CONSTEXPR unexpected<E>&& geterr() && {
     return std::move(this->m_unexpect);
   }
 #ifndef TL_EXPECTED_NO_CONSTRR
-  constexpr const unexpected<E> &&geterr() const && {
+  constexpr const unexpected<E>&& geterr() const&& {
     return std::move(this->m_unexpect);
   }
 #endif
@@ -2776,19 +2985,19 @@ struct expected_operations_base<void, E> : expected_storage_base<void, E> {
   // This function doesn't use its argument, but needs it so that code in
   // levels above this can work independently of whether T is void
   template <class Rhs>
-  void construct_with(Rhs &&) noexcept {
+  void construct_with(Rhs&&) noexcept {
     this->m_has_val = true;
   }
 
   template <class... Args>
-  void construct_error(Args &&...args) noexcept {
+  void construct_error(Args&&... args) noexcept {
     new (std::addressof(this->m_unexpect))
         unexpected<E>(std::forward<Args>(args)...);
     this->m_has_val = false;
   }
 
   template <class Rhs>
-  void assign(Rhs &&rhs) noexcept {
+  void assign(Rhs&& rhs) noexcept {
     if (!this->m_has_val) {
       if (rhs.m_has_val) {
         geterr().~unexpected<E>();
@@ -2805,15 +3014,15 @@ struct expected_operations_base<void, E> : expected_storage_base<void, E> {
 
   bool has_value() const { return this->m_has_val; }
 
-  TL_EXPECTED_11_CONSTEXPR unexpected<E> &geterr() & {
+  TL_EXPECTED_11_CONSTEXPR unexpected<E>& geterr() & {
     return this->m_unexpect;
   }
-  constexpr const unexpected<E> &geterr() const & { return this->m_unexpect; }
-  TL_EXPECTED_11_CONSTEXPR unexpected<E> &&geterr() && {
+  constexpr const unexpected<E>& geterr() const& { return this->m_unexpect; }
+  TL_EXPECTED_11_CONSTEXPR unexpected<E>&& geterr() && {
     return std::move(this->m_unexpect);
   }
 #ifndef TL_EXPECTED_NO_CONSTRR
-  constexpr const unexpected<E> &&geterr() const && {
+  constexpr const unexpected<E>&& geterr() const&& {
     return std::move(this->m_unexpect);
   }
 #endif
@@ -2839,7 +3048,7 @@ struct expected_copy_base<T, E, false> : expected_operations_base<T, E> {
   using expected_operations_base<T, E>::expected_operations_base;
 
   expected_copy_base() = default;
-  expected_copy_base(const expected_copy_base &rhs)
+  expected_copy_base(const expected_copy_base& rhs)
       : expected_operations_base<T, E>(no_init) {
     if (rhs.has_value()) {
       this->construct_with(rhs);
@@ -2848,9 +3057,9 @@ struct expected_copy_base<T, E, false> : expected_operations_base<T, E> {
     }
   }
 
-  expected_copy_base(expected_copy_base &&rhs) = default;
-  expected_copy_base &operator=(const expected_copy_base &rhs) = default;
-  expected_copy_base &operator=(expected_copy_base &&rhs) = default;
+  expected_copy_base(expected_copy_base&& rhs) = default;
+  expected_copy_base& operator=(const expected_copy_base& rhs) = default;
+  expected_copy_base& operator=(expected_copy_base&& rhs) = default;
 };
 
 // This class manages conditionally having a trivial move constructor
@@ -2875,9 +3084,9 @@ struct expected_move_base<T, E, false> : expected_copy_base<T, E> {
   using expected_copy_base<T, E>::expected_copy_base;
 
   expected_move_base() = default;
-  expected_move_base(const expected_move_base &rhs) = default;
+  expected_move_base(const expected_move_base& rhs) = default;
 
-  expected_move_base(expected_move_base &&rhs) noexcept(
+  expected_move_base(expected_move_base&& rhs) noexcept(
       std::is_nothrow_move_constructible<T>::value)
       : expected_copy_base<T, E>(no_init) {
     if (rhs.has_value()) {
@@ -2886,8 +3095,8 @@ struct expected_move_base<T, E, false> : expected_copy_base<T, E> {
       this->construct_error(std::move(rhs.geterr()));
     }
   }
-  expected_move_base &operator=(const expected_move_base &rhs) = default;
-  expected_move_base &operator=(expected_move_base &&rhs) = default;
+  expected_move_base& operator=(const expected_move_base& rhs) = default;
+  expected_move_base& operator=(expected_move_base&& rhs) = default;
 };
 
 // This class manages conditionally having a trivial copy assignment operator
@@ -2910,14 +3119,14 @@ struct expected_copy_assign_base<T, E, false> : expected_move_base<T, E> {
   using expected_move_base<T, E>::expected_move_base;
 
   expected_copy_assign_base() = default;
-  expected_copy_assign_base(const expected_copy_assign_base &rhs) = default;
+  expected_copy_assign_base(const expected_copy_assign_base& rhs) = default;
 
-  expected_copy_assign_base(expected_copy_assign_base &&rhs) = default;
-  expected_copy_assign_base &operator=(const expected_copy_assign_base &rhs) {
+  expected_copy_assign_base(expected_copy_assign_base&& rhs) = default;
+  expected_copy_assign_base& operator=(const expected_copy_assign_base& rhs) {
     this->assign(rhs);
     return *this;
   }
-  expected_copy_assign_base &operator=(expected_copy_assign_base &&rhs) =
+  expected_copy_assign_base& operator=(expected_copy_assign_base&& rhs) =
       default;
 };
 
@@ -2950,17 +3159,17 @@ struct expected_move_assign_base<T, E, false>
   using expected_copy_assign_base<T, E>::expected_copy_assign_base;
 
   expected_move_assign_base() = default;
-  expected_move_assign_base(const expected_move_assign_base &rhs) = default;
+  expected_move_assign_base(const expected_move_assign_base& rhs) = default;
 
-  expected_move_assign_base(expected_move_assign_base &&rhs) = default;
+  expected_move_assign_base(expected_move_assign_base&& rhs) = default;
 
-  expected_move_assign_base &operator=(const expected_move_assign_base &rhs) =
+  expected_move_assign_base& operator=(const expected_move_assign_base& rhs) =
       default;
 
-  expected_move_assign_base &operator=(
-      expected_move_assign_base
-          &&rhs) noexcept(std::is_nothrow_move_constructible<T>::value &&
-                          std::is_nothrow_move_assignable<T>::value) {
+  expected_move_assign_base&
+  operator=(expected_move_assign_base&& rhs) noexcept(
+      std::is_nothrow_move_constructible<T>::value &&
+      std::is_nothrow_move_assignable<T>::value) {
     this->assign(std::move(rhs));
     return *this;
   }
@@ -2975,44 +3184,44 @@ template <class T, class E,
                              std::is_move_constructible<E>::value)>
 struct expected_delete_ctor_base {
   expected_delete_ctor_base() = default;
-  expected_delete_ctor_base(const expected_delete_ctor_base &) = default;
-  expected_delete_ctor_base(expected_delete_ctor_base &&) noexcept = default;
-  expected_delete_ctor_base &operator=(const expected_delete_ctor_base &) =
+  expected_delete_ctor_base(const expected_delete_ctor_base&) = default;
+  expected_delete_ctor_base(expected_delete_ctor_base&&) noexcept = default;
+  expected_delete_ctor_base& operator=(const expected_delete_ctor_base&) =
       default;
-  expected_delete_ctor_base &operator=(expected_delete_ctor_base &&) noexcept =
+  expected_delete_ctor_base& operator=(expected_delete_ctor_base&&) noexcept =
       default;
 };
 
 template <class T, class E>
 struct expected_delete_ctor_base<T, E, true, false> {
   expected_delete_ctor_base() = default;
-  expected_delete_ctor_base(const expected_delete_ctor_base &) = default;
-  expected_delete_ctor_base(expected_delete_ctor_base &&) noexcept = delete;
-  expected_delete_ctor_base &operator=(const expected_delete_ctor_base &) =
+  expected_delete_ctor_base(const expected_delete_ctor_base&) = default;
+  expected_delete_ctor_base(expected_delete_ctor_base&&) noexcept = delete;
+  expected_delete_ctor_base& operator=(const expected_delete_ctor_base&) =
       default;
-  expected_delete_ctor_base &operator=(expected_delete_ctor_base &&) noexcept =
+  expected_delete_ctor_base& operator=(expected_delete_ctor_base&&) noexcept =
       default;
 };
 
 template <class T, class E>
 struct expected_delete_ctor_base<T, E, false, true> {
   expected_delete_ctor_base() = default;
-  expected_delete_ctor_base(const expected_delete_ctor_base &) = delete;
-  expected_delete_ctor_base(expected_delete_ctor_base &&) noexcept = default;
-  expected_delete_ctor_base &operator=(const expected_delete_ctor_base &) =
+  expected_delete_ctor_base(const expected_delete_ctor_base&) = delete;
+  expected_delete_ctor_base(expected_delete_ctor_base&&) noexcept = default;
+  expected_delete_ctor_base& operator=(const expected_delete_ctor_base&) =
       default;
-  expected_delete_ctor_base &operator=(expected_delete_ctor_base &&) noexcept =
+  expected_delete_ctor_base& operator=(expected_delete_ctor_base&&) noexcept =
       default;
 };
 
 template <class T, class E>
 struct expected_delete_ctor_base<T, E, false, false> {
   expected_delete_ctor_base() = default;
-  expected_delete_ctor_base(const expected_delete_ctor_base &) = delete;
-  expected_delete_ctor_base(expected_delete_ctor_base &&) noexcept = delete;
-  expected_delete_ctor_base &operator=(const expected_delete_ctor_base &) =
+  expected_delete_ctor_base(const expected_delete_ctor_base&) = delete;
+  expected_delete_ctor_base(expected_delete_ctor_base&&) noexcept = delete;
+  expected_delete_ctor_base& operator=(const expected_delete_ctor_base&) =
       default;
-  expected_delete_ctor_base &operator=(expected_delete_ctor_base &&) noexcept =
+  expected_delete_ctor_base& operator=(expected_delete_ctor_base&&) noexcept =
       default;
 };
 
@@ -3030,49 +3239,45 @@ template <class T, class E,
                              std::is_move_assignable<E>::value)>
 struct expected_delete_assign_base {
   expected_delete_assign_base() = default;
-  expected_delete_assign_base(const expected_delete_assign_base &) = default;
-  expected_delete_assign_base(expected_delete_assign_base &&) noexcept =
+  expected_delete_assign_base(const expected_delete_assign_base&) = default;
+  expected_delete_assign_base(expected_delete_assign_base&&) noexcept = default;
+  expected_delete_assign_base& operator=(const expected_delete_assign_base&) =
       default;
-  expected_delete_assign_base &operator=(const expected_delete_assign_base &) =
-      default;
-  expected_delete_assign_base &operator=(
-      expected_delete_assign_base &&) noexcept = default;
+  expected_delete_assign_base& operator=(
+      expected_delete_assign_base&&) noexcept = default;
 };
 
 template <class T, class E>
 struct expected_delete_assign_base<T, E, true, false> {
   expected_delete_assign_base() = default;
-  expected_delete_assign_base(const expected_delete_assign_base &) = default;
-  expected_delete_assign_base(expected_delete_assign_base &&) noexcept =
+  expected_delete_assign_base(const expected_delete_assign_base&) = default;
+  expected_delete_assign_base(expected_delete_assign_base&&) noexcept = default;
+  expected_delete_assign_base& operator=(const expected_delete_assign_base&) =
       default;
-  expected_delete_assign_base &operator=(const expected_delete_assign_base &) =
-      default;
-  expected_delete_assign_base &operator=(
-      expected_delete_assign_base &&) noexcept = delete;
+  expected_delete_assign_base& operator=(
+      expected_delete_assign_base&&) noexcept = delete;
 };
 
 template <class T, class E>
 struct expected_delete_assign_base<T, E, false, true> {
   expected_delete_assign_base() = default;
-  expected_delete_assign_base(const expected_delete_assign_base &) = default;
-  expected_delete_assign_base(expected_delete_assign_base &&) noexcept =
-      default;
-  expected_delete_assign_base &operator=(const expected_delete_assign_base &) =
+  expected_delete_assign_base(const expected_delete_assign_base&) = default;
+  expected_delete_assign_base(expected_delete_assign_base&&) noexcept = default;
+  expected_delete_assign_base& operator=(const expected_delete_assign_base&) =
       delete;
-  expected_delete_assign_base &operator=(
-      expected_delete_assign_base &&) noexcept = default;
+  expected_delete_assign_base& operator=(
+      expected_delete_assign_base&&) noexcept = default;
 };
 
 template <class T, class E>
 struct expected_delete_assign_base<T, E, false, false> {
   expected_delete_assign_base() = default;
-  expected_delete_assign_base(const expected_delete_assign_base &) = default;
-  expected_delete_assign_base(expected_delete_assign_base &&) noexcept =
-      default;
-  expected_delete_assign_base &operator=(const expected_delete_assign_base &) =
+  expected_delete_assign_base(const expected_delete_assign_base&) = default;
+  expected_delete_assign_base(expected_delete_assign_base&&) noexcept = default;
+  expected_delete_assign_base& operator=(const expected_delete_assign_base&) =
       delete;
-  expected_delete_assign_base &operator=(
-      expected_delete_assign_base &&) noexcept = delete;
+  expected_delete_assign_base& operator=(
+      expected_delete_assign_base&&) noexcept = delete;
 };
 
 // This is needed to be able to construct the expected_default_ctor_base which
@@ -3090,13 +3295,13 @@ template <class T, class E,
 struct expected_default_ctor_base {
   constexpr expected_default_ctor_base() noexcept = default;
   constexpr expected_default_ctor_base(
-      expected_default_ctor_base const &) noexcept = default;
-  constexpr expected_default_ctor_base(expected_default_ctor_base &&) noexcept =
+      expected_default_ctor_base const&) noexcept = default;
+  constexpr expected_default_ctor_base(expected_default_ctor_base&&) noexcept =
       default;
-  expected_default_ctor_base &operator=(
-      expected_default_ctor_base const &) noexcept = default;
-  expected_default_ctor_base &operator=(
-      expected_default_ctor_base &&) noexcept = default;
+  expected_default_ctor_base& operator=(
+      expected_default_ctor_base const&) noexcept = default;
+  expected_default_ctor_base& operator=(expected_default_ctor_base&&) noexcept =
+      default;
 
   constexpr explicit expected_default_ctor_base(default_constructor_tag) {}
 };
@@ -3106,13 +3311,13 @@ template <class T, class E>
 struct expected_default_ctor_base<T, E, false> {
   constexpr expected_default_ctor_base() noexcept = delete;
   constexpr expected_default_ctor_base(
-      expected_default_ctor_base const &) noexcept = default;
-  constexpr expected_default_ctor_base(expected_default_ctor_base &&) noexcept =
+      expected_default_ctor_base const&) noexcept = default;
+  constexpr expected_default_ctor_base(expected_default_ctor_base&&) noexcept =
       default;
-  expected_default_ctor_base &operator=(
-      expected_default_ctor_base const &) noexcept = default;
-  expected_default_ctor_base &operator=(
-      expected_default_ctor_base &&) noexcept = default;
+  expected_default_ctor_base& operator=(
+      expected_default_ctor_base const&) noexcept = default;
+  expected_default_ctor_base& operator=(expected_default_ctor_base&&) noexcept =
+      default;
 
   constexpr explicit expected_default_ctor_base(default_constructor_tag) {}
 };
@@ -3123,14 +3328,14 @@ class bad_expected_access : public std::exception {
  public:
   explicit bad_expected_access(E e) : m_val(std::move(e)) {}
 
-  virtual const char *what() const noexcept override {
+  virtual const char* what() const noexcept override {
     return "Bad expected access";
   }
 
-  const E &error() const & { return m_val; }
-  E &error() & { return m_val; }
-  const E &&error() const && { return std::move(m_val); }
-  E &&error() && { return std::move(m_val); }
+  const E& error() const& { return m_val; }
+  E& error() & { return m_val; }
+  const E&& error() const&& { return std::move(m_val); }
+  E&& error() && { return std::move(m_val); }
 
  private:
   E m_val;
@@ -3158,26 +3363,26 @@ class expected : private detail::expected_move_assign_base<T, E>,
       "T must not be unexpected<E>");
   static_assert(!std::is_reference<E>::value, "E must not be a reference");
 
-  T *valptr() { return std::addressof(this->m_val); }
-  const T *valptr() const { return std::addressof(this->m_val); }
-  unexpected<E> *errptr() { return std::addressof(this->m_unexpect); }
-  const unexpected<E> *errptr() const {
+  T* valptr() { return std::addressof(this->m_val); }
+  const T* valptr() const { return std::addressof(this->m_val); }
+  unexpected<E>* errptr() { return std::addressof(this->m_unexpect); }
+  const unexpected<E>* errptr() const {
     return std::addressof(this->m_unexpect);
   }
 
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR U &val() {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR U& val() {
     return this->m_val;
   }
-  TL_EXPECTED_11_CONSTEXPR unexpected<E> &err() { return this->m_unexpect; }
+  TL_EXPECTED_11_CONSTEXPR unexpected<E>& err() { return this->m_unexpect; }
 
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  constexpr const U &val() const {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  constexpr const U& val() const {
     return this->m_val;
   }
-  constexpr const unexpected<E> &err() const { return this->m_unexpect; }
+  constexpr const unexpected<E>& err() const { return this->m_unexpect; }
 
   using impl_base = detail::expected_move_assign_base<T, E>;
   using ctor_base = detail::expected_default_ctor_base<T, E>;
@@ -3190,46 +3395,46 @@ class expected : private detail::expected_move_assign_base<T, E>,
 #if defined(TL_EXPECTED_CXX14) && !defined(TL_EXPECTED_GCC49) && \
     !defined(TL_EXPECTED_GCC54) && !defined(TL_EXPECTED_GCC55)
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto and_then(F &&f) & {
+  TL_EXPECTED_11_CONSTEXPR auto and_then(F&& f) & {
     return and_then_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto and_then(F &&f) && {
+  TL_EXPECTED_11_CONSTEXPR auto and_then(F&& f) && {
     return and_then_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr auto and_then(F &&f) const & {
+  constexpr auto and_then(F&& f) const& {
     return and_then_impl(*this, std::forward<F>(f));
   }
 
 #ifndef TL_EXPECTED_NO_CONSTRR
   template <class F>
-  constexpr auto and_then(F &&f) const && {
+  constexpr auto and_then(F&& f) const&& {
     return and_then_impl(std::move(*this), std::forward<F>(f));
   }
 #endif
 
 #else
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto and_then(F &&f) & -> decltype(and_then_impl(
-      std::declval<expected &>(), std::forward<F>(f))) {
+  TL_EXPECTED_11_CONSTEXPR auto and_then(F&& f) & -> decltype(and_then_impl(
+      std::declval<expected&>(), std::forward<F>(f))) {
     return and_then_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto and_then(F &&f) && -> decltype(and_then_impl(
-      std::declval<expected &&>(), std::forward<F>(f))) {
+  TL_EXPECTED_11_CONSTEXPR auto and_then(F&& f) && -> decltype(and_then_impl(
+      std::declval<expected&&>(), std::forward<F>(f))) {
     return and_then_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr auto and_then(F &&f) const & -> decltype(and_then_impl(
-      std::declval<expected const &>(), std::forward<F>(f))) {
+  constexpr auto and_then(F&& f) const& -> decltype(and_then_impl(
+      std::declval<expected const&>(), std::forward<F>(f))) {
     return and_then_impl(*this, std::forward<F>(f));
   }
 
 #ifndef TL_EXPECTED_NO_CONSTRR
   template <class F>
-  constexpr auto and_then(F &&f) const && -> decltype(and_then_impl(
-      std::declval<expected const &&>(), std::forward<F>(f))) {
+  constexpr auto and_then(F&& f) const&& -> decltype(and_then_impl(
+      std::declval<expected const&&>(), std::forward<F>(f))) {
     return and_then_impl(std::move(*this), std::forward<F>(f));
   }
 #endif
@@ -3238,46 +3443,45 @@ class expected : private detail::expected_move_assign_base<T, E>,
 #if defined(TL_EXPECTED_CXX14) && !defined(TL_EXPECTED_GCC49) && \
     !defined(TL_EXPECTED_GCC54) && !defined(TL_EXPECTED_GCC55)
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto map(F &&f) & {
+  TL_EXPECTED_11_CONSTEXPR auto map(F&& f) & {
     return expected_map_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto map(F &&f) && {
+  TL_EXPECTED_11_CONSTEXPR auto map(F&& f) && {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr auto map(F &&f) const & {
+  constexpr auto map(F&& f) const& {
     return expected_map_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  constexpr auto map(F &&f) const && {
+  constexpr auto map(F&& f) const&& {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
 #else
   template <class F>
   TL_EXPECTED_11_CONSTEXPR decltype(expected_map_impl(
-      std::declval<expected &>(), std::declval<F &&>()))
-  map(F &&f) & {
+      std::declval<expected&>(), std::declval<F&&>())) map(F&& f) & {
     return expected_map_impl(*this, std::forward<F>(f));
   }
   template <class F>
   TL_EXPECTED_11_CONSTEXPR decltype(expected_map_impl(std::declval<expected>(),
-                                                      std::declval<F &&>()))
-  map(F &&f) && {
+                                                      std::declval<F&&>()))
+  map(F&& f) && {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr decltype(expected_map_impl(std::declval<const expected &>(),
-                                       std::declval<F &&>()))
-  map(F &&f) const & {
+  constexpr decltype(expected_map_impl(std::declval<const expected&>(),
+                                       std::declval<F&&>()))
+  map(F&& f) const& {
     return expected_map_impl(*this, std::forward<F>(f));
   }
 
 #ifndef TL_EXPECTED_NO_CONSTRR
   template <class F>
-  constexpr decltype(expected_map_impl(std::declval<const expected &&>(),
-                                       std::declval<F &&>()))
-  map(F &&f) const && {
+  constexpr decltype(expected_map_impl(std::declval<const expected&&>(),
+                                       std::declval<F&&>())) map(F&& f)
+      const&& {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
 #endif
@@ -3286,46 +3490,45 @@ class expected : private detail::expected_move_assign_base<T, E>,
 #if defined(TL_EXPECTED_CXX14) && !defined(TL_EXPECTED_GCC49) && \
     !defined(TL_EXPECTED_GCC54) && !defined(TL_EXPECTED_GCC55)
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto transform(F &&f) & {
+  TL_EXPECTED_11_CONSTEXPR auto transform(F&& f) & {
     return expected_map_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto transform(F &&f) && {
+  TL_EXPECTED_11_CONSTEXPR auto transform(F&& f) && {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr auto transform(F &&f) const & {
+  constexpr auto transform(F&& f) const& {
     return expected_map_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  constexpr auto transform(F &&f) const && {
+  constexpr auto transform(F&& f) const&& {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
 #else
   template <class F>
   TL_EXPECTED_11_CONSTEXPR decltype(expected_map_impl(
-      std::declval<expected &>(), std::declval<F &&>()))
-  transform(F &&f) & {
+      std::declval<expected&>(), std::declval<F&&>())) transform(F&& f) & {
     return expected_map_impl(*this, std::forward<F>(f));
   }
   template <class F>
   TL_EXPECTED_11_CONSTEXPR decltype(expected_map_impl(std::declval<expected>(),
-                                                      std::declval<F &&>()))
-  transform(F &&f) && {
+                                                      std::declval<F&&>()))
+  transform(F&& f) && {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr decltype(expected_map_impl(std::declval<const expected &>(),
-                                       std::declval<F &&>()))
-  transform(F &&f) const & {
+  constexpr decltype(expected_map_impl(std::declval<const expected&>(),
+                                       std::declval<F&&>()))
+  transform(F&& f) const& {
     return expected_map_impl(*this, std::forward<F>(f));
   }
 
 #ifndef TL_EXPECTED_NO_CONSTRR
   template <class F>
-  constexpr decltype(expected_map_impl(std::declval<const expected &&>(),
-                                       std::declval<F &&>()))
-  transform(F &&f) const && {
+  constexpr decltype(expected_map_impl(std::declval<const expected&&>(),
+                                       std::declval<F&&>())) transform(F&& f)
+      const&& {
     return expected_map_impl(std::move(*this), std::forward<F>(f));
   }
 #endif
@@ -3334,46 +3537,45 @@ class expected : private detail::expected_move_assign_base<T, E>,
 #if defined(TL_EXPECTED_CXX14) && !defined(TL_EXPECTED_GCC49) && \
     !defined(TL_EXPECTED_GCC54) && !defined(TL_EXPECTED_GCC55)
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto map_error(F &&f) & {
+  TL_EXPECTED_11_CONSTEXPR auto map_error(F&& f) & {
     return map_error_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto map_error(F &&f) && {
+  TL_EXPECTED_11_CONSTEXPR auto map_error(F&& f) && {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr auto map_error(F &&f) const & {
+  constexpr auto map_error(F&& f) const& {
     return map_error_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  constexpr auto map_error(F &&f) const && {
+  constexpr auto map_error(F&& f) const&& {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
 #else
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(std::declval<expected &>(),
-                                                   std::declval<F &&>()))
-  map_error(F &&f) & {
+  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(
+      std::declval<expected&>(), std::declval<F&&>())) map_error(F&& f) & {
     return map_error_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(std::declval<expected &&>(),
-                                                   std::declval<F &&>()))
-  map_error(F &&f) && {
+  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(std::declval<expected&&>(),
+                                                   std::declval<F&&>()))
+  map_error(F&& f) && {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr decltype(map_error_impl(std::declval<const expected &>(),
-                                    std::declval<F &&>()))
-  map_error(F &&f) const & {
+  constexpr decltype(map_error_impl(std::declval<const expected&>(),
+                                    std::declval<F&&>()))
+  map_error(F&& f) const& {
     return map_error_impl(*this, std::forward<F>(f));
   }
 
 #ifndef TL_EXPECTED_NO_CONSTRR
   template <class F>
-  constexpr decltype(map_error_impl(std::declval<const expected &&>(),
-                                    std::declval<F &&>()))
-  map_error(F &&f) const && {
+  constexpr decltype(map_error_impl(std::declval<const expected&&>(),
+                                    std::declval<F&&>())) map_error(F&& f)
+      const&& {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
 #endif
@@ -3381,164 +3583,147 @@ class expected : private detail::expected_move_assign_base<T, E>,
 #if defined(TL_EXPECTED_CXX14) && !defined(TL_EXPECTED_GCC49) && \
     !defined(TL_EXPECTED_GCC54) && !defined(TL_EXPECTED_GCC55)
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto transform_error(F &&f) & {
+  TL_EXPECTED_11_CONSTEXPR auto transform_error(F&& f) & {
     return map_error_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR auto transform_error(F &&f) && {
+  TL_EXPECTED_11_CONSTEXPR auto transform_error(F&& f) && {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr auto transform_error(F &&f) const & {
+  constexpr auto transform_error(F&& f) const& {
     return map_error_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  constexpr auto transform_error(F &&f) const && {
+  constexpr auto transform_error(F&& f) const&& {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
 #else
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(std::declval<expected &>(),
-                                                   std::declval<F &&>()))
-  transform_error(F &&f) & {
+  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(
+      std::declval<expected&>(),
+      std::declval<F&&>())) transform_error(F&& f) & {
     return map_error_impl(*this, std::forward<F>(f));
   }
   template <class F>
-  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(std::declval<expected &&>(),
-                                                   std::declval<F &&>()))
-  transform_error(F &&f) && {
+  TL_EXPECTED_11_CONSTEXPR decltype(map_error_impl(std::declval<expected&&>(),
+                                                   std::declval<F&&>()))
+  transform_error(F&& f) && {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
   template <class F>
-  constexpr decltype(map_error_impl(std::declval<const expected &>(),
-                                    std::declval<F &&>()))
-  transform_error(F &&f) const & {
+  constexpr decltype(map_error_impl(std::declval<const expected&>(),
+                                    std::declval<F&&>()))
+  transform_error(F&& f) const& {
     return map_error_impl(*this, std::forward<F>(f));
   }
 
 #ifndef TL_EXPECTED_NO_CONSTRR
   template <class F>
-  constexpr decltype(map_error_impl(std::declval<const expected &&>(),
-                                    std::declval<F &&>()))
-  transform_error(F &&f) const && {
+  constexpr decltype(map_error_impl(std::declval<const expected&&>(),
+                                    std::declval<F&&>())) transform_error(F&& f)
+      const&& {
     return map_error_impl(std::move(*this), std::forward<F>(f));
   }
 #endif
 #endif
   template <class F>
-  expected TL_EXPECTED_11_CONSTEXPR or_else(F &&f) & {
+  expected TL_EXPECTED_11_CONSTEXPR or_else(F&& f) & {
     return or_else_impl(*this, std::forward<F>(f));
   }
 
   template <class F>
-  expected TL_EXPECTED_11_CONSTEXPR or_else(F &&f) && {
+  expected TL_EXPECTED_11_CONSTEXPR or_else(F&& f) && {
     return or_else_impl(std::move(*this), std::forward<F>(f));
   }
 
   template <class F>
-  expected constexpr or_else(F &&f) const & {
+  expected constexpr or_else(F&& f) const& {
     return or_else_impl(*this, std::forward<F>(f));
   }
 
 #ifndef TL_EXPECTED_NO_CONSTRR
   template <class F>
-  expected constexpr or_else(F &&f) const && {
+  expected constexpr or_else(F&& f) const&& {
     return or_else_impl(std::move(*this), std::forward<F>(f));
   }
 #endif
   constexpr expected() = default;
-  constexpr expected(const expected &rhs) = default;
-  constexpr expected(expected &&rhs) = default;
-  expected &operator=(const expected &rhs) = default;
-  expected &operator=(expected &&rhs) = default;
+  constexpr expected(const expected& rhs) = default;
+  constexpr expected(expected&& rhs) = default;
+  expected& operator=(const expected& rhs) = default;
+  expected& operator=(expected&& rhs) = default;
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<T, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<T, Args&&...>::value>* =
                 nullptr>
-  constexpr expected(in_place_t, Args &&...args)
+  constexpr expected(in_place_t, Args&&... args)
       : impl_base(in_place, std::forward<Args>(args)...),
         ctor_base(detail::default_constructor_tag{}) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                T, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
-  constexpr expected(in_place_t, std::initializer_list<U> il, Args &&...args)
+                T, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
+  constexpr expected(in_place_t, std::initializer_list<U> il, Args&&... args)
       : impl_base(in_place, il, std::forward<Args>(args)...),
         ctor_base(detail::default_constructor_tag{}) {}
 
-  template <class G = E,
-            detail::enable_if_t<std::is_constructible<E, const G &>::value> * =
-                nullptr,
-            detail::enable_if_t<!std::is_convertible<const G &, E>::value> * =
-                nullptr>
-  explicit constexpr expected(const unexpected<G> &e)
+  template <
+      class G = E,
+      detail::enable_if_t<std::is_constructible<E, const G&>::value>* = nullptr,
+      detail::enable_if_t<!std::is_convertible<const G&, E>::value>* = nullptr>
+  explicit constexpr expected(const unexpected<G>& e)
       : impl_base(unexpect, e.value()),
         ctor_base(detail::default_constructor_tag{}) {}
 
   template <
       class G = E,
-      detail::enable_if_t<std::is_constructible<E, const G &>::value> * =
-          nullptr,
-      detail::enable_if_t<std::is_convertible<const G &, E>::value> * = nullptr>
-  constexpr expected(unexpected<G> const &e)
+      detail::enable_if_t<std::is_constructible<E, const G&>::value>* = nullptr,
+      detail::enable_if_t<std::is_convertible<const G&, E>::value>* = nullptr>
+  constexpr expected(unexpected<G> const& e)
       : impl_base(unexpect, e.value()),
         ctor_base(detail::default_constructor_tag{}) {}
 
   template <
       class G = E,
-      detail::enable_if_t<std::is_constructible<E, G &&>::value> * = nullptr,
-      detail::enable_if_t<!std::is_convertible<G &&, E>::value> * = nullptr>
-  explicit constexpr expected(unexpected<G> &&e) noexcept(
-      std::is_nothrow_constructible<E, G &&>::value)
+      detail::enable_if_t<std::is_constructible<E, G&&>::value>* = nullptr,
+      detail::enable_if_t<!std::is_convertible<G&&, E>::value>* = nullptr>
+  explicit constexpr expected(unexpected<G>&& e) noexcept(
+      std::is_nothrow_constructible<E, G&&>::value)
       : impl_base(unexpect, std::move(e.value())),
         ctor_base(detail::default_constructor_tag{}) {}
 
   template <
       class G = E,
-      detail::enable_if_t<std::is_constructible<E, G &&>::value> * = nullptr,
-      detail::enable_if_t<std::is_convertible<G &&, E>::value> * = nullptr>
-  constexpr expected(unexpected<G> &&e) noexcept(
-      std::is_nothrow_constructible<E, G &&>::value)
+      detail::enable_if_t<std::is_constructible<E, G&&>::value>* = nullptr,
+      detail::enable_if_t<std::is_convertible<G&&, E>::value>* = nullptr>
+  constexpr expected(unexpected<G>&& e) noexcept(
+      std::is_nothrow_constructible<E, G&&>::value)
       : impl_base(unexpect, std::move(e.value())),
         ctor_base(detail::default_constructor_tag{}) {}
 
   template <class... Args,
-            detail::enable_if_t<std::is_constructible<E, Args &&...>::value> * =
+            detail::enable_if_t<std::is_constructible<E, Args&&...>::value>* =
                 nullptr>
-  constexpr explicit expected(unexpect_t, Args &&...args)
+  constexpr explicit expected(unexpect_t, Args&&... args)
       : impl_base(unexpect, std::forward<Args>(args)...),
         ctor_base(detail::default_constructor_tag{}) {}
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_constructible<
-                E, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
+                E, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
   constexpr explicit expected(unexpect_t, std::initializer_list<U> il,
-                              Args &&...args)
+                              Args&&... args)
       : impl_base(unexpect, il, std::forward<Args>(args)...),
         ctor_base(detail::default_constructor_tag{}) {}
 
   template <class U, class G,
-            detail::enable_if_t<!(std::is_convertible<U const &, T>::value &&
-                                  std::is_convertible<G const &, E>::value)> * =
+            detail::enable_if_t<!(std::is_convertible<U const&, T>::value &&
+                                  std::is_convertible<G const&, E>::value)>* =
                 nullptr,
-            detail::expected_enable_from_other<T, E, U, G, const U &, const G &>
-                * = nullptr>
-  explicit TL_EXPECTED_11_CONSTEXPR expected(const expected<U, G> &rhs)
-      : ctor_base(detail::default_constructor_tag{}) {
-    if (rhs.has_value()) {
-      this->construct(*rhs);
-    } else {
-      this->construct_error(rhs.error());
-    }
-  }
-
-  template <class U, class G,
-            detail::enable_if_t<(std::is_convertible<U const &, T>::value &&
-                                 std::is_convertible<G const &, E>::value)> * =
-                nullptr,
-            detail::expected_enable_from_other<T, E, U, G, const U &, const G &>
-                * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR expected(const expected<U, G> &rhs)
+            detail::expected_enable_from_other<T, E, U, G, const U&,
+                                               const G&>* = nullptr>
+  explicit TL_EXPECTED_11_CONSTEXPR expected(const expected<U, G>& rhs)
       : ctor_base(detail::default_constructor_tag{}) {
     if (rhs.has_value()) {
       this->construct(*rhs);
@@ -3549,10 +3734,25 @@ class expected : private detail::expected_move_assign_base<T, E>,
 
   template <
       class U, class G,
-      detail::enable_if_t<!(std::is_convertible<U &&, T>::value &&
-                            std::is_convertible<G &&, E>::value)> * = nullptr,
-      detail::expected_enable_from_other<T, E, U, G, U &&, G &&> * = nullptr>
-  explicit TL_EXPECTED_11_CONSTEXPR expected(expected<U, G> &&rhs)
+      detail::enable_if_t<(std::is_convertible<U const&, T>::value &&
+                           std::is_convertible<G const&, E>::value)>* = nullptr,
+      detail::expected_enable_from_other<T, E, U, G, const U&, const G&>* =
+          nullptr>
+  TL_EXPECTED_11_CONSTEXPR expected(const expected<U, G>& rhs)
+      : ctor_base(detail::default_constructor_tag{}) {
+    if (rhs.has_value()) {
+      this->construct(*rhs);
+    } else {
+      this->construct_error(rhs.error());
+    }
+  }
+
+  template <
+      class U, class G,
+      detail::enable_if_t<!(std::is_convertible<U&&, T>::value &&
+                            std::is_convertible<G&&, E>::value)>* = nullptr,
+      detail::expected_enable_from_other<T, E, U, G, U&&, G&&>* = nullptr>
+  explicit TL_EXPECTED_11_CONSTEXPR expected(expected<U, G>&& rhs)
       : ctor_base(detail::default_constructor_tag{}) {
     if (rhs.has_value()) {
       this->construct(std::move(*rhs));
@@ -3563,10 +3763,10 @@ class expected : private detail::expected_move_assign_base<T, E>,
 
   template <
       class U, class G,
-      detail::enable_if_t<(std::is_convertible<U &&, T>::value &&
-                           std::is_convertible<G &&, E>::value)> * = nullptr,
-      detail::expected_enable_from_other<T, E, U, G, U &&, G &&> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR expected(expected<U, G> &&rhs)
+      detail::enable_if_t<(std::is_convertible<U&&, T>::value &&
+                           std::is_convertible<G&&, E>::value)>* = nullptr,
+      detail::expected_enable_from_other<T, E, U, G, U&&, G&&>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR expected(expected<U, G>&& rhs)
       : ctor_base(detail::default_constructor_tag{}) {
     if (rhs.has_value()) {
       this->construct(std::move(*rhs));
@@ -3575,33 +3775,31 @@ class expected : private detail::expected_move_assign_base<T, E>,
     }
   }
 
-  template <
-      class U = T,
-      detail::enable_if_t<!std::is_convertible<U &&, T>::value> * = nullptr,
-      detail::expected_enable_forward_value<T, E, U> * = nullptr>
-  explicit TL_EXPECTED_MSVC2015_CONSTEXPR expected(U &&v)
+  template <class U = T,
+            detail::enable_if_t<!std::is_convertible<U&&, T>::value>* = nullptr,
+            detail::expected_enable_forward_value<T, E, U>* = nullptr>
+  explicit TL_EXPECTED_MSVC2015_CONSTEXPR expected(U&& v)
       : expected(in_place, std::forward<U>(v)) {}
 
-  template <
-      class U = T,
-      detail::enable_if_t<std::is_convertible<U &&, T>::value> * = nullptr,
-      detail::expected_enable_forward_value<T, E, U> * = nullptr>
-  TL_EXPECTED_MSVC2015_CONSTEXPR expected(U &&v)
+  template <class U = T,
+            detail::enable_if_t<std::is_convertible<U&&, T>::value>* = nullptr,
+            detail::expected_enable_forward_value<T, E, U>* = nullptr>
+  TL_EXPECTED_MSVC2015_CONSTEXPR expected(U&& v)
       : expected(in_place, std::forward<U>(v)) {}
 
   template <
       class U = T, class G = T,
-      detail::enable_if_t<std::is_nothrow_constructible<T, U &&>::value> * =
+      detail::enable_if_t<std::is_nothrow_constructible<T, U&&>::value>* =
           nullptr,
-      detail::enable_if_t<!std::is_void<G>::value> * = nullptr,
+      detail::enable_if_t<!std::is_void<G>::value>* = nullptr,
       detail::enable_if_t<
           (!std::is_same<expected<T, E>, detail::decay_t<U>>::value &&
            !detail::conjunction<std::is_scalar<T>,
                                 std::is_same<T, detail::decay_t<U>>>::value &&
            std::is_constructible<T, U>::value &&
-           std::is_assignable<G &, U>::value &&
-           std::is_nothrow_move_constructible<E>::value)> * = nullptr>
-  expected &operator=(U &&v) {
+           std::is_assignable<G&, U>::value &&
+           std::is_nothrow_move_constructible<E>::value)>* = nullptr>
+  expected& operator=(U&& v) {
     if (has_value()) {
       val() = std::forward<U>(v);
     } else {
@@ -3615,17 +3813,17 @@ class expected : private detail::expected_move_assign_base<T, E>,
 
   template <
       class U = T, class G = T,
-      detail::enable_if_t<!std::is_nothrow_constructible<T, U &&>::value> * =
+      detail::enable_if_t<!std::is_nothrow_constructible<T, U&&>::value>* =
           nullptr,
-      detail::enable_if_t<!std::is_void<U>::value> * = nullptr,
+      detail::enable_if_t<!std::is_void<U>::value>* = nullptr,
       detail::enable_if_t<
           (!std::is_same<expected<T, E>, detail::decay_t<U>>::value &&
            !detail::conjunction<std::is_scalar<T>,
                                 std::is_same<T, detail::decay_t<U>>>::value &&
            std::is_constructible<T, U>::value &&
-           std::is_assignable<G &, U>::value &&
-           std::is_nothrow_move_constructible<E>::value)> * = nullptr>
-  expected &operator=(U &&v) {
+           std::is_assignable<G&, U>::value &&
+           std::is_nothrow_move_constructible<E>::value)>* = nullptr>
+  expected& operator=(U&& v) {
     if (has_value()) {
       val() = std::forward<U>(v);
     } else {
@@ -3651,8 +3849,8 @@ class expected : private detail::expected_move_assign_base<T, E>,
 
   template <class G = E,
             detail::enable_if_t<std::is_nothrow_copy_constructible<G>::value &&
-                                std::is_assignable<G &, G>::value> * = nullptr>
-  expected &operator=(const unexpected<G> &rhs) {
+                                std::is_assignable<G&, G>::value>* = nullptr>
+  expected& operator=(const unexpected<G>& rhs) {
     if (!has_value()) {
       err() = rhs;
     } else {
@@ -3666,8 +3864,8 @@ class expected : private detail::expected_move_assign_base<T, E>,
 
   template <class G = E,
             detail::enable_if_t<std::is_nothrow_move_constructible<G>::value &&
-                                std::is_move_assignable<G>::value> * = nullptr>
-  expected &operator=(unexpected<G> &&rhs) noexcept {
+                                std::is_move_assignable<G>::value>* = nullptr>
+  expected& operator=(unexpected<G>&& rhs) noexcept {
     if (!has_value()) {
       err() = std::move(rhs);
     } else {
@@ -3680,8 +3878,8 @@ class expected : private detail::expected_move_assign_base<T, E>,
   }
 
   template <class... Args, detail::enable_if_t<std::is_nothrow_constructible<
-                               T, Args &&...>::value> * = nullptr>
-  void emplace(Args &&...args) {
+                               T, Args&&...>::value>* = nullptr>
+  void emplace(Args&&... args) {
     if (has_value()) {
       val().~T();
     } else {
@@ -3692,8 +3890,8 @@ class expected : private detail::expected_move_assign_base<T, E>,
   }
 
   template <class... Args, detail::enable_if_t<!std::is_nothrow_constructible<
-                               T, Args &&...>::value> * = nullptr>
-  void emplace(Args &&...args) {
+                               T, Args&&...>::value>* = nullptr>
+  void emplace(Args&&... args) {
     if (has_value()) {
       val().~T();
       ::new (valptr()) T(std::forward<Args>(args)...);
@@ -3718,8 +3916,8 @@ class expected : private detail::expected_move_assign_base<T, E>,
 
   template <class U, class... Args,
             detail::enable_if_t<std::is_nothrow_constructible<
-                T, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
-  void emplace(std::initializer_list<U> il, Args &&...args) {
+                T, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
+  void emplace(std::initializer_list<U> il, Args&&... args) {
     if (has_value()) {
       T t(il, std::forward<Args>(args)...);
       val() = std::move(t);
@@ -3732,8 +3930,8 @@ class expected : private detail::expected_move_assign_base<T, E>,
 
   template <class U, class... Args,
             detail::enable_if_t<!std::is_nothrow_constructible<
-                T, std::initializer_list<U> &, Args &&...>::value> * = nullptr>
-  void emplace(std::initializer_list<U> il, Args &&...args) {
+                T, std::initializer_list<U>&, Args&&...>::value>* = nullptr>
+  void emplace(std::initializer_list<U> il, Args&&... args) {
     if (has_value()) {
       T t(il, std::forward<Args>(args)...);
       val() = std::move(t);
@@ -3764,30 +3962,30 @@ class expected : private detail::expected_move_assign_base<T, E>,
   using e_is_nothrow_move_constructible = std::true_type;
   using move_constructing_e_can_throw = std::false_type;
 
-  void swap_where_both_have_value(expected & /*rhs*/, t_is_void) noexcept {
+  void swap_where_both_have_value(expected& /*rhs*/, t_is_void) noexcept {
     // swapping void is a no-op
   }
 
-  void swap_where_both_have_value(expected &rhs, t_is_not_void) {
+  void swap_where_both_have_value(expected& rhs, t_is_not_void) {
     using std::swap;
     swap(val(), rhs.val());
   }
 
-  void swap_where_only_one_has_value(expected &rhs, t_is_void) noexcept(
+  void swap_where_only_one_has_value(expected& rhs, t_is_void) noexcept(
       std::is_nothrow_move_constructible<E>::value) {
     ::new (errptr()) unexpected_type(std::move(rhs.err()));
     rhs.err().~unexpected_type();
     std::swap(this->m_has_val, rhs.m_has_val);
   }
 
-  void swap_where_only_one_has_value(expected &rhs, t_is_not_void) {
+  void swap_where_only_one_has_value(expected& rhs, t_is_not_void) {
     swap_where_only_one_has_value_and_t_is_not_void(
         rhs, typename std::is_nothrow_move_constructible<T>::type{},
         typename std::is_nothrow_move_constructible<E>::type{});
   }
 
   void swap_where_only_one_has_value_and_t_is_not_void(
-      expected &rhs, t_is_nothrow_move_constructible,
+      expected& rhs, t_is_nothrow_move_constructible,
       e_is_nothrow_move_constructible) noexcept {
     auto temp = std::move(val());
     val().~T();
@@ -3798,7 +3996,7 @@ class expected : private detail::expected_move_assign_base<T, E>,
   }
 
   void swap_where_only_one_has_value_and_t_is_not_void(
-      expected &rhs, t_is_nothrow_move_constructible,
+      expected& rhs, t_is_nothrow_move_constructible,
       move_constructing_e_can_throw) {
     auto temp = std::move(val());
     val().~T();
@@ -3821,7 +4019,7 @@ class expected : private detail::expected_move_assign_base<T, E>,
   }
 
   void swap_where_only_one_has_value_and_t_is_not_void(
-      expected &rhs, move_constructing_t_can_throw,
+      expected& rhs, move_constructing_t_can_throw,
       e_is_nothrow_move_constructible) {
     auto temp = std::move(rhs.err());
     rhs.err().~unexpected_type();
@@ -3849,7 +4047,7 @@ class expected : private detail::expected_move_assign_base<T, E>,
                       detail::is_swappable<OE>::value &&
                       (std::is_nothrow_move_constructible<OT>::value ||
                        std::is_nothrow_move_constructible<OE>::value)>
-  swap(expected &rhs) noexcept(std::is_nothrow_move_constructible<T>::value &&
+  swap(expected& rhs) noexcept(std::is_nothrow_move_constructible<T>::value &&
                                detail::is_nothrow_swappable<T>::value &&
                                std::is_nothrow_move_constructible<E>::value &&
                                detail::is_nothrow_swappable<E>::value) {
@@ -3865,36 +4063,36 @@ class expected : private detail::expected_move_assign_base<T, E>,
     }
   }
 
-  constexpr const T *operator->() const {
+  constexpr const T* operator->() const {
     TL_ASSERT(has_value());
     return valptr();
   }
-  TL_EXPECTED_11_CONSTEXPR T *operator->() {
+  TL_EXPECTED_11_CONSTEXPR T* operator->() {
     TL_ASSERT(has_value());
     return valptr();
   }
 
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  constexpr const U &operator*() const & {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  constexpr const U& operator*() const& {
     TL_ASSERT(has_value());
     return val();
   }
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR U &operator*() & {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR U& operator*() & {
     TL_ASSERT(has_value());
     return val();
   }
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  constexpr const U &&operator*() const && {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  constexpr const U&& operator*() const&& {
     TL_ASSERT(has_value());
     return std::move(val());
   }
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR U &&operator*() && {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR U&& operator*() && {
     TL_ASSERT(has_value());
     return std::move(val());
   }
@@ -3903,62 +4101,62 @@ class expected : private detail::expected_move_assign_base<T, E>,
   constexpr explicit operator bool() const noexcept { return this->m_has_val; }
 
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR const U &value() const & {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR const U& value() const& {
     if (!has_value())
       detail::throw_exception(bad_expected_access<E>(err().value()));
     return val();
   }
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR U &value() & {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR U& value() & {
     if (!has_value())
       detail::throw_exception(bad_expected_access<E>(err().value()));
     return val();
   }
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR const U &&value() const && {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR const U&& value() const&& {
     if (!has_value())
       detail::throw_exception(bad_expected_access<E>(std::move(err()).value()));
     return std::move(val());
   }
   template <class U = T,
-            detail::enable_if_t<!std::is_void<U>::value> * = nullptr>
-  TL_EXPECTED_11_CONSTEXPR U &&value() && {
+            detail::enable_if_t<!std::is_void<U>::value>* = nullptr>
+  TL_EXPECTED_11_CONSTEXPR U&& value() && {
     if (!has_value())
       detail::throw_exception(bad_expected_access<E>(std::move(err()).value()));
     return std::move(val());
   }
 
-  constexpr const E &error() const & {
+  constexpr const E& error() const& {
     TL_ASSERT(!has_value());
     return err().value();
   }
-  TL_EXPECTED_11_CONSTEXPR E &error() & {
+  TL_EXPECTED_11_CONSTEXPR E& error() & {
     TL_ASSERT(!has_value());
     return err().value();
   }
-  constexpr const E &&error() const && {
+  constexpr const E&& error() const&& {
     TL_ASSERT(!has_value());
     return std::move(err().value());
   }
-  TL_EXPECTED_11_CONSTEXPR E &&error() && {
+  TL_EXPECTED_11_CONSTEXPR E&& error() && {
     TL_ASSERT(!has_value());
     return std::move(err().value());
   }
 
   template <class U>
-  constexpr T value_or(U &&v) const & {
+  constexpr T value_or(U&& v) const& {
     static_assert(std::is_copy_constructible<T>::value &&
-                      std::is_convertible<U &&, T>::value,
+                      std::is_convertible<U&&, T>::value,
                   "T must be copy-constructible and convertible to from U&&");
     return bool(*this) ? **this : static_cast<T>(std::forward<U>(v));
   }
   template <class U>
-  TL_EXPECTED_11_CONSTEXPR T value_or(U &&v) && {
+  TL_EXPECTED_11_CONSTEXPR T value_or(U&& v) && {
     static_assert(std::is_move_constructible<T>::value &&
-                      std::is_convertible<U &&, T>::value,
+                      std::is_convertible<U&&, T>::value,
                   "T must be move-constructible and convertible to from U&&");
     return bool(*this) ? std::move(**this) : static_cast<T>(std::forward<U>(v));
   }
@@ -3974,10 +4172,10 @@ using ret_t = expected<Ret, err_t<Exp>>;
 
 #ifdef TL_EXPECTED_CXX14
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               *std::declval<Exp>()))>
-constexpr auto and_then_impl(Exp &&exp, F &&f) {
+constexpr auto and_then_impl(Exp&& exp, F&& f) {
   static_assert(detail::is_expected<Ret>::value, "F must return an expected");
 
   return exp.has_value()
@@ -3986,9 +4184,9 @@ constexpr auto and_then_impl(Exp &&exp, F &&f) {
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>()))>
-constexpr auto and_then_impl(Exp &&exp, F &&f) {
+constexpr auto and_then_impl(Exp&& exp, F&& f) {
   static_assert(detail::is_expected<Ret>::value, "F must return an expected");
 
   return exp.has_value() ? detail::invoke(std::forward<F>(f))
@@ -4000,8 +4198,8 @@ struct TC;
 template <class Exp, class F,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               *std::declval<Exp>())),
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr>
-auto and_then_impl(Exp &&exp, F &&f) -> Ret {
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr>
+auto and_then_impl(Exp&& exp, F&& f) -> Ret {
   static_assert(detail::is_expected<Ret>::value, "F must return an expected");
 
   return exp.has_value()
@@ -4011,8 +4209,8 @@ auto and_then_impl(Exp &&exp, F &&f) -> Ret {
 
 template <class Exp, class F,
           class Ret = decltype(detail::invoke(std::declval<F>())),
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr>
-constexpr auto and_then_impl(Exp &&exp, F &&f) -> Ret {
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr>
+constexpr auto and_then_impl(Exp&& exp, F&& f) -> Ret {
   static_assert(detail::is_expected<Ret>::value, "F must return an expected");
 
   return exp.has_value() ? detail::invoke(std::forward<F>(f))
@@ -4022,11 +4220,11 @@ constexpr auto and_then_impl(Exp &&exp, F &&f) -> Ret {
 
 #ifdef TL_EXPECTED_CXX14
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               *std::declval<Exp>())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-constexpr auto expected_map_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+constexpr auto expected_map_impl(Exp&& exp, F&& f) {
   using result = ret_t<Exp, detail::decay_t<Ret>>;
   return exp.has_value() ? result(detail::invoke(std::forward<F>(f),
                                                  *std::forward<Exp>(exp)))
@@ -4034,11 +4232,11 @@ constexpr auto expected_map_impl(Exp &&exp, F &&f) {
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               *std::declval<Exp>())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-auto expected_map_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+auto expected_map_impl(Exp&& exp, F&& f) {
   using result = expected<void, err_t<Exp>>;
   if (exp.has_value()) {
     detail::invoke(std::forward<F>(f), *std::forward<Exp>(exp));
@@ -4049,20 +4247,20 @@ auto expected_map_impl(Exp &&exp, F &&f) {
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-constexpr auto expected_map_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+constexpr auto expected_map_impl(Exp&& exp, F&& f) {
   using result = ret_t<Exp, detail::decay_t<Ret>>;
   return exp.has_value() ? result(detail::invoke(std::forward<F>(f)))
                          : result(unexpect, std::forward<Exp>(exp).error());
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-auto expected_map_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+auto expected_map_impl(Exp&& exp, F&& f) {
   using result = expected<void, err_t<Exp>>;
   if (exp.has_value()) {
     detail::invoke(std::forward<F>(f));
@@ -4073,12 +4271,12 @@ auto expected_map_impl(Exp &&exp, F &&f) {
 }
 #else
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               *std::declval<Exp>())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
 
-constexpr auto expected_map_impl(Exp &&exp, F &&f)
+constexpr auto expected_map_impl(Exp&& exp, F&& f)
     -> ret_t<Exp, detail::decay_t<Ret>> {
   using result = ret_t<Exp, detail::decay_t<Ret>>;
 
@@ -4088,12 +4286,12 @@ constexpr auto expected_map_impl(Exp &&exp, F &&f)
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               *std::declval<Exp>())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
 
-auto expected_map_impl(Exp &&exp, F &&f) -> expected<void, err_t<Exp>> {
+auto expected_map_impl(Exp&& exp, F&& f) -> expected<void, err_t<Exp>> {
   if (exp.has_value()) {
     detail::invoke(std::forward<F>(f), *std::forward<Exp>(exp));
     return {};
@@ -4103,11 +4301,11 @@ auto expected_map_impl(Exp &&exp, F &&f) -> expected<void, err_t<Exp>> {
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
 
-constexpr auto expected_map_impl(Exp &&exp, F &&f)
+constexpr auto expected_map_impl(Exp&& exp, F&& f)
     -> ret_t<Exp, detail::decay_t<Ret>> {
   using result = ret_t<Exp, detail::decay_t<Ret>>;
 
@@ -4116,11 +4314,11 @@ constexpr auto expected_map_impl(Exp &&exp, F &&f)
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
 
-auto expected_map_impl(Exp &&exp, F &&f) -> expected<void, err_t<Exp>> {
+auto expected_map_impl(Exp&& exp, F&& f) -> expected<void, err_t<Exp>> {
   if (exp.has_value()) {
     detail::invoke(std::forward<F>(f));
     return {};
@@ -4133,11 +4331,11 @@ auto expected_map_impl(Exp &&exp, F &&f) -> expected<void, err_t<Exp>> {
 #if defined(TL_EXPECTED_CXX14) && !defined(TL_EXPECTED_GCC49) && \
     !defined(TL_EXPECTED_GCC54) && !defined(TL_EXPECTED_GCC55)
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-constexpr auto map_error_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+constexpr auto map_error_impl(Exp&& exp, F&& f) {
   using result = expected<exp_t<Exp>, detail::decay_t<Ret>>;
   return exp.has_value()
              ? result(*std::forward<Exp>(exp))
@@ -4145,11 +4343,11 @@ constexpr auto map_error_impl(Exp &&exp, F &&f) {
                                                std::forward<Exp>(exp).error()));
 }
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-auto map_error_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+auto map_error_impl(Exp&& exp, F&& f) {
   using result = expected<exp_t<Exp>, monostate>;
   if (exp.has_value()) {
     return result(*std::forward<Exp>(exp));
@@ -4159,11 +4357,11 @@ auto map_error_impl(Exp &&exp, F &&f) {
   return result(unexpect, monostate{});
 }
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-constexpr auto map_error_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+constexpr auto map_error_impl(Exp&& exp, F&& f) {
   using result = expected<exp_t<Exp>, detail::decay_t<Ret>>;
   return exp.has_value()
              ? result()
@@ -4171,11 +4369,11 @@ constexpr auto map_error_impl(Exp &&exp, F &&f) {
                                                std::forward<Exp>(exp).error()));
 }
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-auto map_error_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+auto map_error_impl(Exp&& exp, F&& f) {
   using result = expected<exp_t<Exp>, monostate>;
   if (exp.has_value()) {
     return result();
@@ -4186,11 +4384,11 @@ auto map_error_impl(Exp &&exp, F &&f) {
 }
 #else
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-constexpr auto map_error_impl(Exp &&exp, F &&f)
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+constexpr auto map_error_impl(Exp&& exp, F&& f)
     -> expected<exp_t<Exp>, detail::decay_t<Ret>> {
   using result = expected<exp_t<Exp>, detail::decay_t<Ret>>;
 
@@ -4201,11 +4399,11 @@ constexpr auto map_error_impl(Exp &&exp, F &&f)
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<!std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-auto map_error_impl(Exp &&exp, F &&f) -> expected<exp_t<Exp>, monostate> {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+auto map_error_impl(Exp&& exp, F&& f) -> expected<exp_t<Exp>, monostate> {
   using result = expected<exp_t<Exp>, monostate>;
   if (exp.has_value()) {
     return result(*std::forward<Exp>(exp));
@@ -4216,11 +4414,11 @@ auto map_error_impl(Exp &&exp, F &&f) -> expected<exp_t<Exp>, monostate> {
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-constexpr auto map_error_impl(Exp &&exp, F &&f)
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+constexpr auto map_error_impl(Exp&& exp, F&& f)
     -> expected<exp_t<Exp>, detail::decay_t<Ret>> {
   using result = expected<exp_t<Exp>, detail::decay_t<Ret>>;
 
@@ -4231,11 +4429,11 @@ constexpr auto map_error_impl(Exp &&exp, F &&f)
 }
 
 template <class Exp, class F,
-          detail::enable_if_t<std::is_void<exp_t<Exp>>::value> * = nullptr,
+          detail::enable_if_t<std::is_void<exp_t<Exp>>::value>* = nullptr,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-auto map_error_impl(Exp &&exp, F &&f) -> expected<exp_t<Exp>, monostate> {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+auto map_error_impl(Exp&& exp, F&& f) -> expected<exp_t<Exp>, monostate> {
   using result = expected<exp_t<Exp>, monostate>;
   if (exp.has_value()) {
     return result();
@@ -4250,8 +4448,8 @@ auto map_error_impl(Exp &&exp, F &&f) -> expected<exp_t<Exp>, monostate> {
 template <class Exp, class F,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-constexpr auto or_else_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+constexpr auto or_else_impl(Exp&& exp, F&& f) {
   static_assert(detail::is_expected<Ret>::value, "F must return an expected");
   return exp.has_value() ? std::forward<Exp>(exp)
                          : detail::invoke(std::forward<F>(f),
@@ -4261,8 +4459,8 @@ constexpr auto or_else_impl(Exp &&exp, F &&f) {
 template <class Exp, class F,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-detail::decay_t<Exp> or_else_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+detail::decay_t<Exp> or_else_impl(Exp&& exp, F&& f) {
   return exp.has_value() ? std::forward<Exp>(exp)
                          : (detail::invoke(std::forward<F>(f),
                                            std::forward<Exp>(exp).error()),
@@ -4272,8 +4470,8 @@ detail::decay_t<Exp> or_else_impl(Exp &&exp, F &&f) {
 template <class Exp, class F,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<!std::is_void<Ret>::value> * = nullptr>
-auto or_else_impl(Exp &&exp, F &&f) -> Ret {
+          detail::enable_if_t<!std::is_void<Ret>::value>* = nullptr>
+auto or_else_impl(Exp&& exp, F&& f) -> Ret {
   static_assert(detail::is_expected<Ret>::value, "F must return an expected");
   return exp.has_value() ? std::forward<Exp>(exp)
                          : detail::invoke(std::forward<F>(f),
@@ -4283,8 +4481,8 @@ auto or_else_impl(Exp &&exp, F &&f) -> Ret {
 template <class Exp, class F,
           class Ret = decltype(detail::invoke(std::declval<F>(),
                                               std::declval<Exp>().error())),
-          detail::enable_if_t<std::is_void<Ret>::value> * = nullptr>
-detail::decay_t<Exp> or_else_impl(Exp &&exp, F &&f) {
+          detail::enable_if_t<std::is_void<Ret>::value>* = nullptr>
+detail::decay_t<Exp> or_else_impl(Exp&& exp, F&& f) {
   return exp.has_value() ? std::forward<Exp>(exp)
                          : (detail::invoke(std::forward<F>(f),
                                            std::forward<Exp>(exp).error()),
@@ -4294,65 +4492,65 @@ detail::decay_t<Exp> or_else_impl(Exp &&exp, F &&f) {
 }  // namespace detail
 
 template <class T, class E, class U, class F>
-constexpr bool operator==(const expected<T, E> &lhs,
-                          const expected<U, F> &rhs) {
+constexpr bool operator==(const expected<T, E>& lhs,
+                          const expected<U, F>& rhs) {
   return (lhs.has_value() != rhs.has_value())
              ? false
              : (!lhs.has_value() ? lhs.error() == rhs.error() : *lhs == *rhs);
 }
 template <class T, class E, class U, class F>
-constexpr bool operator!=(const expected<T, E> &lhs,
-                          const expected<U, F> &rhs) {
+constexpr bool operator!=(const expected<T, E>& lhs,
+                          const expected<U, F>& rhs) {
   return (lhs.has_value() != rhs.has_value())
              ? true
              : (!lhs.has_value() ? lhs.error() != rhs.error() : *lhs != *rhs);
 }
 template <class E, class F>
-constexpr bool operator==(const expected<void, E> &lhs,
-                          const expected<void, F> &rhs) {
+constexpr bool operator==(const expected<void, E>& lhs,
+                          const expected<void, F>& rhs) {
   return (lhs.has_value() != rhs.has_value())
              ? false
              : (!lhs.has_value() ? lhs.error() == rhs.error() : true);
 }
 template <class E, class F>
-constexpr bool operator!=(const expected<void, E> &lhs,
-                          const expected<void, F> &rhs) {
+constexpr bool operator!=(const expected<void, E>& lhs,
+                          const expected<void, F>& rhs) {
   return (lhs.has_value() != rhs.has_value())
              ? true
              : (!lhs.has_value() ? lhs.error() == rhs.error() : false);
 }
 
 template <class T, class E, class U>
-constexpr bool operator==(const expected<T, E> &x, const U &v) {
+constexpr bool operator==(const expected<T, E>& x, const U& v) {
   return x.has_value() ? *x == v : false;
 }
 template <class T, class E, class U>
-constexpr bool operator==(const U &v, const expected<T, E> &x) {
+constexpr bool operator==(const U& v, const expected<T, E>& x) {
   return x.has_value() ? *x == v : false;
 }
 template <class T, class E, class U>
-constexpr bool operator!=(const expected<T, E> &x, const U &v) {
+constexpr bool operator!=(const expected<T, E>& x, const U& v) {
   return x.has_value() ? *x != v : true;
 }
 template <class T, class E, class U>
-constexpr bool operator!=(const U &v, const expected<T, E> &x) {
+constexpr bool operator!=(const U& v, const expected<T, E>& x) {
   return x.has_value() ? *x != v : true;
 }
 
 template <class T, class E>
-constexpr bool operator==(const expected<T, E> &x, const unexpected<E> &e) {
+constexpr bool operator==(const expected<T, E>& x, const unexpected<E>& e) {
   return x.has_value() ? false : x.error() == e.value();
 }
 template <class T, class E>
-constexpr bool operator==(const unexpected<E> &e, const expected<T, E> &x) {
+constexpr bool operator==(const unexpected<E>& e, const expected<T, E>& x) {
   return x.has_value() ? false : x.error() == e.value();
 }
 template <class T, class E>
-constexpr bool operator!=(const expected<T, E> &x, const unexpected<E> &e) {
+constexpr bool operator!=(const expected<T, E>& x, const unexpected<E>& e) {
   return x.has_value() ? true : x.error() != e.value();
 }
 template <class T, class E>
-constexpr bool operator!=(const unexpected<E> &e, const expected<T, E> &x) {
+constexpr bool operator!=(const unexpected<E>& e, const expected<T, E>& x) {
   return x.has_value() ? true : x.error() != e.value();
 }
 
@@ -4361,9 +4559,9 @@ template <class T, class E,
                                std::is_move_constructible<T>::value) &&
                               detail::is_swappable<T>::value &&
                               std::is_move_constructible<E>::value &&
-                              detail::is_swappable<E>::value> * = nullptr>
-void swap(expected<T, E> &lhs,
-          expected<T, E> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
+                              detail::is_swappable<E>::value>* = nullptr>
+void swap(expected<T, E>& lhs,
+          expected<T, E>& rhs) noexcept(noexcept(lhs.swap(rhs))) {
   lhs.swap(rhs);
 }
 }  // namespace tl
@@ -4379,8 +4577,11 @@ void swap(expected<T, E> &lhs,
 #ifndef ADA_URL_PATTERN_REGEX_H
 #define ADA_URL_PATTERN_REGEX_H
 
+#include <concepts>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef ADA_USE_UNSAFE_STD_REGEX_PROVIDER
 #include <regex>
@@ -4389,6 +4590,31 @@ void swap(expected<T, E> &lhs,
 #if ADA_INCLUDE_URL_PATTERN
 namespace ada::url_pattern_regex {
 
+/**
+ * @brief Concept defining the interface for regex engine providers used by
+ * URLPattern.
+ *
+ * A regex provider supplies the regular expression engine used for
+ * pattern compilation and matching.
+ *
+ * Requirements:
+ * - typename T::regex_type: The compiled regex object type.
+ * - T::create_instance(pattern, ignore_case): Compiles the regex pattern
+ * string. Returns std::nullopt if the pattern is invalid or cannot be compiled.
+ * - T::regex_search(input, pattern): Executes a regex search against the input,
+ *     returning a vector of capture group values (with std::nullopt for
+ * unmatched optional groups) or std::nullopt if the input does not match.
+ * - T::regex_match(input, pattern): Returns true if the input matches the
+ * pattern, or false otherwise.
+ *
+ * Exception contract:
+ * Provider methods may throw exceptions (for example, on allocation failure,
+ * input length limits, complexity limits, or internal engine errors). In
+ * environments where C++ exceptions are enabled, exceptions thrown by the
+ * provider will propagate out of URLPattern functions (such as fast_test,
+ * fast_match, test, exec, match, etc.). Providers that prefer non-throwing
+ * operation should handle internal errors and return false or std::nullopt.
+ */
 template <typename T>
 concept regex_concept = requires(T t, std::string_view pattern,
                                  bool ignore_case, std::string_view input) {
@@ -4466,10 +4692,12 @@ enum class errors : uint8_t {
 #endif  // ADA_ERRORS_H
 /* end file include/ada/errors.h */
 
-#include <string_view>
-#include <string>
-#include <optional>
+#include <concepts>
+#include <cstdint>
 #include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
 
 #if ADA_TESTING
 #include <iostream>
@@ -4640,10 +4868,29 @@ template <typename result_type = url_aggregator, bool store_values = true>
 result_type parse_url_impl(std::string_view user_input,
                            const result_type* base_url = nullptr);
 
-extern template url_aggregator parse_url_impl<url_aggregator>(
+extern template url_aggregator parse_url_impl<url_aggregator, true>(
     std::string_view user_input, const url_aggregator* base_url);
-extern template url parse_url_impl<url>(std::string_view user_input,
-                                        const url* base_url);
+extern template url_aggregator parse_url_impl<url_aggregator, false>(
+    std::string_view user_input, const url_aggregator* base_url);
+extern template url parse_url_impl<url, true>(std::string_view user_input,
+                                              const url* base_url);
+
+/** @private */
+template <class result_type>
+bool try_parse_simple_absolute(std::string_view input, result_type& out);
+
+/** @private */
+template <class result_type>
+bool finish_simple_absolute_with_port(std::string_view input, result_type& out,
+                                      ada::scheme::type scheme_type,
+                                      uint32_t protocol_end, size_t host_start,
+                                      size_t host_end, size_t host_len,
+                                      bool has_upper);
+
+/** @private */
+template <class result_type>
+bool try_parse_simple_relative(std::string_view input, const result_type& base,
+                               result_type& out);
 
 #if ADA_INCLUDE_URL_PATTERN
 template <url_pattern_regex::regex_concept regex_provider>
@@ -4692,9 +4939,12 @@ tl::expected<url_pattern<regex_provider>, errors> parse_url_pattern_impl(
 #ifndef ADA_IMPLEMENTATION_H
 #define ADA_IMPLEMENTATION_H
 
+#include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <optional>
+#include <variant>
 
 /* begin file include/ada/url.h */
 /**
@@ -4711,6 +4961,8 @@ tl::expected<url_pattern<regex_provider>, errors> parse_url_pattern_impl(
 #define ADA_URL_H
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -4727,6 +4979,9 @@ tl::expected<url_pattern<regex_provider>, errors> parse_url_pattern_impl(
  */
 #ifndef ADA_URL_COMPONENTS_H
 #define ADA_URL_COMPONENTS_H
+
+#include <cstdint>
+#include <string>
 
 namespace ada {
 
@@ -4760,10 +5015,10 @@ struct url_components {
   constexpr static uint32_t omitted = uint32_t(-1);
 
   url_components() = default;
-  url_components(const url_components &u) = default;
-  url_components(url_components &&u) noexcept = default;
-  url_components &operator=(url_components &&u) noexcept = default;
-  url_components &operator=(const url_components &u) = default;
+  url_components(const url_components& u) = default;
+  url_components(url_components&& u) noexcept = default;
+  url_components& operator=(url_components&& u) noexcept = default;
+  url_components& operator=(const url_components& u) = default;
   ~url_components() = default;
 
   /** Offset of the end of the protocol/scheme (position of ':'). */
@@ -4849,38 +5104,25 @@ struct url_aggregator;
  */
 struct url : url_base {
   url() = default;
-  url(const url &u) = default;
-  url(url &&u) noexcept = default;
-  url &operator=(url &&u) noexcept = default;
-  url &operator=(const url &u) = default;
+  url(const url& u) = default;
+  url(url&& u) noexcept = default;
+  url& operator=(url&& u) noexcept = default;
+  url& operator=(const url& u) = default;
   ~url() override = default;
 
-  /**
-   * @private
-   * A URL's username is an ASCII string identifying a username. It is initially
-   * the empty string.
-   */
-  std::string username{};
-
-  /**
-   * @private
-   * A URL's password is an ASCII string identifying a password. It is initially
-   * the empty string.
-   */
-  std::string password{};
+  // Fields are ordered so that the most frequently accessed components
+  // tend to occupy earlier cache lines and remain close together in memory.
+  //
+  // Note: The exact object layout (including cache-line boundaries, byte
+  // offsets, and member sizes) is implementation- and platform-dependent.
+  // This ordering expresses an intent for better cache locality but does not
+  // guarantee any specific in-memory layout.
 
   /**
    * @private
    * A URL's host is null or a host. It is initially null.
    */
   std::optional<std::string> host{};
-
-  /**
-   * @private
-   * A URL's port is either null or a 16-bit unsigned integer that identifies a
-   * networking port. It is initially null.
-   */
-  std::optional<uint16_t> port{};
 
   /**
    * @private
@@ -4902,6 +5144,27 @@ struct url : url_base {
    * is initially null.
    */
   std::optional<std::string> hash{};
+
+  /**
+   * @private
+   * A URL's port is either null or a 16-bit unsigned integer that identifies a
+   * networking port. It is initially null.
+   */
+  std::optional<uint16_t> port{};
+
+  /**
+   * @private
+   * A URL's username is an ASCII string identifying a username. It is initially
+   * the empty string.
+   */
+  std::string username{};
+
+  /**
+   * @private
+   * A URL's password is an ASCII string identifying a password. It is initially
+   * the empty string.
+   */
+  std::string password{};
 
   /**
    * Checks if the URL has an empty hostname (host is set but empty string).
@@ -4941,6 +5204,12 @@ struct url : url_base {
    * @see https://url.spec.whatwg.org/#dom-url-href
    */
   [[nodiscard]] ada_really_inline std::string get_href() const;
+
+  /**
+   * Returns the byte length of the serialized URL without allocating a string.
+   * @return Size of the href in bytes.
+   */
+  [[nodiscard]] size_t get_href_size() const noexcept;
 
   /**
    * Returns the URL's origin as a string (scheme + host + port for special
@@ -5000,7 +5269,7 @@ struct url : url_base {
    * @return A constant reference to the username string.
    * @see https://url.spec.whatwg.org/#dom-url-username
    */
-  [[nodiscard]] const std::string &get_username() const noexcept;
+  [[nodiscard]] const std::string& get_username() const noexcept;
 
   /**
    * Sets the URL's username, percent-encoding special characters.
@@ -5085,7 +5354,7 @@ struct url : url_base {
    * @return A constant reference to the password string.
    * @see https://url.spec.whatwg.org/#dom-url-password
    */
-  [[nodiscard]] const std::string &get_password() const noexcept;
+  [[nodiscard]] const std::string& get_password() const noexcept;
 
   /**
    * Returns the URL's port as a string (e.g., "8080").
@@ -5128,8 +5397,7 @@ struct url : url_base {
    * @return A newly constructed url_components struct.
    * @see https://github.com/servo/rust-url
    */
-  [[nodiscard]] ada_really_inline ada::url_components get_components()
-      const noexcept;
+  [[nodiscard]] ada_really_inline ada::url_components get_components() const;
 
   /**
    * Checks if the URL has a fragment/hash component.
@@ -5145,26 +5413,45 @@ struct url : url_base {
 
  private:
   friend ada::url ada::parser::parse_url<ada::url>(std::string_view,
-                                                   const ada::url *);
+                                                   const ada::url*);
   friend ada::url_aggregator ada::parser::parse_url<ada::url_aggregator>(
-      std::string_view, const ada::url_aggregator *);
+      std::string_view, const ada::url_aggregator*);
   friend void ada::helpers::strip_trailing_spaces_from_opaque_path<ada::url>(
-      ada::url &url);
+      ada::url& url);
 
   friend ada::url ada::parser::parse_url_impl<ada::url, true>(std::string_view,
-                                                              const ada::url *);
+                                                              const ada::url*);
   friend ada::url_aggregator ada::parser::parse_url_impl<
-      ada::url_aggregator, true>(std::string_view, const ada::url_aggregator *);
+      ada::url_aggregator, true>(std::string_view, const ada::url_aggregator*);
+  friend ada::url_aggregator ada::parser::parse_url_impl<
+      ada::url_aggregator, false>(std::string_view, const ada::url_aggregator*);
+  template <class result_type>
+  friend bool ada::parser::try_parse_simple_absolute(std::string_view,
+                                                     result_type&);
+  template <class result_type>
+  friend bool ada::parser::finish_simple_absolute_with_port(
+      std::string_view, result_type&, ada::scheme::type, uint32_t, size_t,
+      size_t, size_t, bool);
+  template <class result_type>
+  friend bool ada::parser::try_parse_simple_relative(std::string_view,
+                                                     const result_type&,
+                                                     result_type&);
 
   inline void update_unencoded_base_hash(std::string_view input);
   inline void update_base_hostname(std::string_view input);
   inline void update_base_search(std::string_view input,
                                  const uint8_t query_percent_encode_set[]);
-  inline void update_base_search(std::optional<std::string> &&input);
+  inline void update_base_search(std::optional<std::string>&& input);
   inline void update_base_pathname(std::string_view input);
   inline void update_base_username(std::string_view input);
   inline void update_base_password(std::string_view input);
   inline void update_base_port(std::optional<uint16_t> input);
+
+  /**
+   * Returns true if growing href by input_len (worst case) could exceed
+   * get_max_input_length(), meaning a rollback snapshot is actually needed.
+   */
+  [[nodiscard]] bool needs_rollback_snapshot(size_t input_len) const noexcept;
 
   /**
    * Sets the host or hostname according to override condition.
@@ -5250,23 +5537,23 @@ struct url : url_base {
    * scheme string, be lower-cased, not contain spaces or tabs. It should
    * have no spurious trailing or leading content.
    */
-  inline void set_scheme(std::string &&new_scheme) noexcept;
+  inline void set_scheme(std::string&& new_scheme) noexcept;
 
   /**
    * Take the scheme from another URL. The scheme string is moved from the
    * provided url.
    */
-  constexpr void copy_scheme(ada::url &&u);
+  constexpr void copy_scheme(ada::url&& u);
 
   /**
    * Take the scheme from another URL. The scheme string is copied from the
    * provided url.
    */
-  constexpr void copy_scheme(const ada::url &u);
+  constexpr void copy_scheme(const ada::url& u);
 
 };  // struct url
 
-inline std::ostream &operator<<(std::ostream &out, const ada::url &u);
+inline std::ostream& operator<<(std::ostream& out, const ada::url& u);
 }  // namespace ada
 
 #endif  // ADA_URL_H
@@ -5317,6 +5604,11 @@ using result = tl::expected<result_type, ada::errors>;
  *
  * @note The parser is fully compliant with the WHATWG URL Standard.
  *
+ * Parsing fails if the input or the resulting normalized URL exceeds
+ * `get_max_input_length()` bytes (default ~4 GB, configurable via
+ * `set_max_input_length()`). This accounts for percent-encoding expansion:
+ * a short input that normalizes into a long URL is still rejected.
+ *
  * @example
  * ```cpp
  * // Parse an absolute URL
@@ -5351,29 +5643,12 @@ extern template ada::result<url_aggregator> parse<url_aggregator>(
 /**
  * Checks whether a URL string can be successfully parsed.
  *
- * This is a fast validation function that checks if a URL string is valid
- * according to the WHATWG URL Standard without fully constructing a URL
- * object. Use this when you only need to validate URLs without needing
- * their parsed components.
+ * Equivalent to `parse(input, base).has_value()` for every input, including
+ * when `set_max_input_length` rejects a normalized href that exceeds the limit.
  *
  * @param input The URL string to validate. Must be valid ASCII or UTF-8.
- * @param base_input Optional pointer to a base URL string for resolving
- *        relative URLs. If nullptr (default), the input is validated as
- *        an absolute URL.
- *
- * @return `true` if the URL can be parsed successfully, `false` otherwise.
- *
- * @example
- * ```cpp
- * // Check absolute URL
- * bool valid = ada::can_parse("https://example.com"); // true
- * bool invalid = ada::can_parse("not a url");         // false
- *
- * // Check relative URL with base
- * std::string_view base = "https://example.com/";
- * bool relative_valid = ada::can_parse("../path", &base); // true
- * ```
- *
+ * @param base_input Optional base URL string for relative inputs.
+ * @return `true` if parsing would succeed, `false` otherwise.
  * @see https://url.spec.whatwg.org/#dom-url-canparse
  */
 bool can_parse(std::string_view input,
@@ -5405,6 +5680,52 @@ ada_warn_unused tl::expected<url_pattern<regex_provider>, errors>
 parse_url_pattern(std::variant<std::string_view, url_pattern_init>&& input,
                   const std::string_view* base_url = nullptr,
                   const url_pattern_options* options = nullptr);
+
+template <url_pattern_regex::regex_concept regex_provider>
+class url_pattern_list;
+
+/**
+ * Compiles a set of URLPattern pathname patterns into an ada::url_pattern_list
+ * (experimental): one structure that answers "which route matches this
+ * pathname, and what are its group values?" without a loop over the
+ * patterns and without executing regular expressions for routes written in
+ * the static / ":param" / "*" subset.
+ *
+ * @tparam regex_provider The regex implementation, as for parse_url_pattern;
+ *         it is used only for routes that need URLPattern regexp semantics.
+ *
+ * @param pathname_patterns URLPattern pathname patterns (valid UTF-8), for
+ *        example "/users/:id". The index of a pattern is the route index
+ *        reported by url_pattern_list::match; duplicates are allowed.
+ * @param base_url Optional pointer to a base URL string (valid UTF-8): each
+ *        pattern is then processed as the pathname of a URLPatternInit with
+ *        that base URL (relative patterns resolve against its path).
+ * @param options Optional pointer to configuration options (ignore_case),
+ *        applied to every route as parse_url_pattern applies them.
+ *
+ * @return A `tl::expected` containing either the compiled list on success,
+ *         or an error code when a pattern is not a valid URLPattern pathname
+ *         pattern (errors::type_error, as the URLPattern constructor).
+ *
+ * @see https://github.com/whatwg/urlpattern/issues/166
+ */
+template <url_pattern_regex::regex_concept regex_provider>
+ada_warn_unused tl::expected<url_pattern_list<regex_provider>, errors>
+parse_url_pattern_list(std::span<const std::string_view> pathname_patterns,
+                       const std::string_view* base_url = nullptr,
+                       const url_pattern_options* options = nullptr);
+
+/**
+ * Compiles the pathname components of existing url_pattern objects into an
+ * ada::url_pattern_list (experimental). Only the pathname component of each
+ * pattern is used; routes that need the regex provider reuse the pattern's
+ * already compiled pathname component. All patterns must share the same
+ * ignore_case setting (errors::type_error otherwise); the pathname is
+ * compiled as for a special-scheme URL.
+ */
+template <url_pattern_regex::regex_concept regex_provider>
+ada_warn_unused tl::expected<url_pattern_list<regex_provider>, errors>
+parse_url_pattern_list(std::span<const url_pattern<regex_provider>> patterns);
 #endif  // ADA_INCLUDE_URL_PATTERN
 
 /**
@@ -5413,20 +5734,49 @@ parse_url_pattern(std::variant<std::string_view, url_pattern_init>&& input,
  * Creates a properly formatted file URL from a local file system path.
  * Handles platform-specific path separators and percent-encoding.
  *
+ * Respects `get_max_input_length()`: if the input path or the resulting
+ * `file://` href would exceed the limit, returns an empty string.
+ *
  * @param path The file system path to convert. Must be valid ASCII or UTF-8.
  *
- * @return A file:// URL string representing the given path.
+ * @return A file:// URL string representing the given path, or empty on
+ *         length-limit rejection.
  */
 std::string href_from_file(std::string_view path);
+
+/**
+ * Sets the maximum allowed length for URLs.
+ *
+ * Both the raw input and the resulting normalized URL (the href) are checked
+ * against this limit. Parsing or setter calls that would produce a URL
+ * exceeding this length are rejected. The same limit also applies to
+ * `href_from_file` and to query strings passed to `url_search_params`
+ * construction / `reset`. The value must fit in a uint32_t.
+ * The default is std::numeric_limits<uint32_t>::max() (approximately 4 GB).
+ *
+ * @param length The new maximum URL length in bytes.
+ */
+void set_max_input_length(uint32_t length);
+
+/**
+ * Returns the current maximum allowed length for URLs.
+ *
+ * @return The current maximum URL length in bytes.
+ */
+uint32_t get_max_input_length();
+
 }  // namespace ada
 
 #endif  // ADA_IMPLEMENTATION_H
 /* end file include/ada/implementation.h */
 
+#include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -5515,7 +5865,7 @@ struct url_pattern_compile_component_options {
   url_pattern_compile_component_options() = default;
   explicit url_pattern_compile_component_options(
       std::optional<char> new_delimiter = std::nullopt,
-      std::optional<char> new_prefix = std::nullopt)
+      std::optional<char> new_prefix = std::nullopt) noexcept
       : delimiter(new_delimiter), prefix(new_prefix) {}
 
   inline std::string_view get_delimiter() const ada_warn_unused;
@@ -5606,7 +5956,8 @@ class url_pattern_component {
 
   // Fast path test that returns true/false without constructing result groups.
   // Uses cached pattern type to skip regex evaluation for simple patterns.
-  bool fast_test(std::string_view input) const noexcept;
+  // Note: Not marked noexcept because the regex provider may throw.
+  bool fast_test(std::string_view input) const;
 
   // Fast path match that returns capture groups without regex for simple
   // patterns. Returns nullopt if pattern doesn't match, otherwise returns
@@ -5643,6 +5994,10 @@ using url_pattern_input = std::variant<std::string_view, url_pattern_init>;
 // A struct providing the URLPattern matching results for all
 // components of a URL. The URLPatternResult API is defined as
 // part of the URLPattern specification.
+//
+// string_view entries in `inputs` that were filled by exec/match
+// point at storage owned by this object and stay valid for its
+// lifetime, including after copy and move.
 struct url_pattern_result {
   std::vector<url_pattern_input> inputs;
   url_pattern_component_result protocol;
@@ -5653,6 +6008,32 @@ struct url_pattern_result {
   url_pattern_component_result pathname;
   url_pattern_component_result search;
   url_pattern_component_result hash;
+
+  url_pattern_result() = default;
+  url_pattern_result(const url_pattern_result& other);
+  url_pattern_result(url_pattern_result&& other) noexcept;
+  url_pattern_result& operator=(const url_pattern_result& other);
+  url_pattern_result& operator=(url_pattern_result&& other) noexcept;
+  ~url_pattern_result() = default;
+
+ private:
+  // At most two strings: the input URL and the optional base URL.
+  // Filled only by store_inputs.
+  std::vector<std::string> owned_strings_{};
+
+  // Point each inputs[] view that aliases `from[i]` at the same
+  // offset inside owned_strings_[i].
+  void rebind_owned_input_views(const std::pair<const char*, size_t>* from,
+                                size_t from_size);
+  // Move inputs + owned_strings_ from other and rebind. other is
+  // left with empty inputs / owned_strings_. Component results are
+  // not touched.
+  void take_inputs(url_pattern_result& other) noexcept;
+  void store_inputs(const url_pattern_input& input,
+                    const std::string_view* base_url = nullptr);
+
+  template <url_pattern_regex::regex_concept regex_provider>
+  friend class url_pattern;
 };
 
 struct url_pattern_options {
@@ -5832,8 +6213,14 @@ class url_pattern {
 #define ADA_URL_PATTERN_HELPERS_H
 
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #if ADA_INCLUDE_URL_PATTERN
@@ -5924,6 +6311,10 @@ class url_pattern_parser {
   std::string pending_fixed_value{};
   size_t index = 0;
   size_t next_numeric_name = 0;
+  // Names already taken by a part, for the "is a duplicate name" check in
+  // add_part. A linear scan of the part list there is O(n^2) over a pattern
+  // with n named parts (e.g. "/*" repeated); this set keeps it amortized O(1).
+  std::unordered_set<std::string> seen_names{};
 };
 
 // @see https://urlpattern.spec.whatwg.org/#tokenizer
@@ -5934,6 +6325,9 @@ class Tokenizer {
 
   // @see https://urlpattern.spec.whatwg.org/#get-the-next-code-point
   constexpr void get_next_code_point();
+
+  // True when the most recent decoded unit was malformed UTF-8.
+  bool had_invalid_code_point() const { return invalid_code_point; }
 
   // @see https://urlpattern.spec.whatwg.org/#seek-and-get-the-next-code-point
   constexpr void seek_and_get_next_code_point(size_t index);
@@ -5971,6 +6365,8 @@ class Tokenizer {
   size_t next_index = 0;
   // has an associated code point, a Unicode code point, initially null.
   char32_t code_point{};
+  // Tracks whether the last decoded code point was malformed UTF-8.
+  bool invalid_code_point = false;
 };
 
 // @see https://urlpattern.spec.whatwg.org/#constructor-string-parser
@@ -6172,8 +6568,10 @@ std::string generate_segment_wildcard_regexp(
 #endif
 /* end file include/ada/url_pattern_helpers.h */
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 namespace ada::parser {
@@ -6256,9 +6654,12 @@ tl::expected<url_pattern<regex_provider>, errors> parse_url_pattern_impl(
   // using ASCII digits then set processedInit["port"] to the empty string.
   // TODO: Optimization opportunity.
   if (scheme::is_special(*processed_init->protocol)) {
-    std::string_view port = processed_init->port.value();
-    if (std::to_string(scheme::get_special_port(*processed_init->protocol)) ==
-        port) {
+    // file is the only special scheme with no default port; get_special_port
+    // returns 0 as its sentinel, so a literal "0" port must not be mistaken for
+    // a default and dropped.
+    uint16_t default_port = scheme::get_special_port(*processed_init->protocol);
+    if (default_port != 0 &&
+        std::to_string(default_port) == processed_init->port.value()) {
       processed_init->port->clear();
     }
   }
@@ -6362,6 +6763,9 @@ tl::expected<url_pattern<regex_provider>, errors> parse_url_pattern_impl(
   auto compile_options = url_pattern_compile_component_options::DEFAULT;
   if (options) {
     compile_options.ignore_case = options->ignore_case;
+    // Recorded on the pattern so that url_pattern::ignore_case() reports the
+    // option it was created with.
+    url_pattern_.ignore_case_ = options->ignore_case;
   }
 
   // TODO: Optimization opportunity: Simplify this if statement.
@@ -6445,6 +6849,10 @@ tl::expected<url_pattern<regex_provider>, errors> parse_url_pattern_impl(
 #define ADA_SCHEME_INL_H
 
 
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
 namespace ada::scheme {
 
 /**
@@ -6458,6 +6866,39 @@ constexpr std::string_view is_special_list[] = {"http", " ",   "https", "ws",
                                                 "ftp",  "wss", "file",  " "};
 // for use with get_special_port
 constexpr uint16_t special_ports[] = {80, 0, 443, 80, 21, 443, 0, 0};
+
+// @private
+// convert a string_view to a 64-bit integer key for fast comparison
+constexpr uint64_t make_key(std::string_view sv) {
+  uint64_t val = 0;
+  for (size_t i = 0; i < sv.size(); i++)
+    val |= (uint64_t)(uint8_t)sv[i] << (i * 8);
+  return val;
+}
+// precomputed keys for the special schemes, indexed by a hash of the input
+// string
+constexpr uint64_t scheme_keys[] = {
+    make_key("http"),   // 0: HTTP
+    0,                  // 1: sentinel
+    make_key("https"),  // 2: HTTPS
+    make_key("ws"),     // 3: WS
+    make_key("ftp"),    // 4: FTP
+    make_key("wss"),    // 5: WSS
+    make_key("file"),   // 6: FILE
+    0,                  // 7: sentinel
+};
+
+// @private
+// branchless load of up to 5 characters into a uint64_t, padding with zeros if
+// n < 5
+inline uint64_t branchless_load5(const char* p, size_t n) {
+  uint64_t input = (uint8_t)p[0];
+  input |= ((uint64_t)(uint8_t)p[n > 1] << 8) & (0 - (uint64_t)(n > 1));
+  input |= ((uint64_t)(uint8_t)p[(n > 2) * 2] << 16) & (0 - (uint64_t)(n > 2));
+  input |= ((uint64_t)(uint8_t)p[(n > 3) * 3] << 24) & (0 - (uint64_t)(n > 3));
+  input |= ((uint64_t)(uint8_t)p[(n > 4) * 4] << 32) & (0 - (uint64_t)(n > 4));
+  return input;
+}
 }  // namespace details
 
 /****
@@ -6498,7 +6939,9 @@ constexpr uint16_t get_special_port(std::string_view scheme) noexcept {
   }
   int hash_value = (2 * scheme.size() + (unsigned)(scheme[0])) & 7;
   const std::string_view target = details::is_special_list[hash_value];
-  if ((target[0] == scheme[0]) && (target.substr(1) == scheme.substr(1))) {
+  if (scheme.size() == target.size() &&
+      details::branchless_load5(scheme.data(), scheme.size()) ==
+          details::scheme_keys[hash_value]) {
     return details::special_ports[hash_value];
   } else {
     return 0;
@@ -6513,7 +6956,9 @@ constexpr ada::scheme::type get_scheme_type(std::string_view scheme) noexcept {
   }
   int hash_value = (2 * scheme.size() + (unsigned)(scheme[0])) & 7;
   const std::string_view target = details::is_special_list[hash_value];
-  if ((target[0] == scheme[0]) && (target.substr(1) == scheme.substr(1))) {
+  if (scheme.size() == target.size() &&
+      details::branchless_load5(scheme.data(), scheme.size()) ==
+          details::scheme_keys[hash_value]) {
     return ada::scheme::type(hash_value);
   } else {
     return ada::scheme::NOT_SPECIAL;
@@ -6537,6 +6982,8 @@ constexpr ada::scheme::type get_scheme_type(std::string_view scheme) noexcept {
 
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 /**
@@ -6729,9 +7176,11 @@ ada_warn_unused std::string to_string(ada::state s);
 #define ADA_UNICODE_H
 
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <optional>
 
 /**
  * Unicode operations. These functions are not part of our public API and may
@@ -6919,6 +7368,16 @@ ada_really_inline unsigned constexpr convert_hex_to_binary(char c) noexcept;
 std::string percent_decode(std::string_view input, size_t first_percent);
 
 /**
+ * Decode an application/x-www-form-urlencoded component: map '+' to space,
+ * then percent-decode. Single allocation; no intermediate string.
+ *
+ * @param input A form-urlencoded component (key or value).
+ * @return The decoded string.
+ * @see https://url.spec.whatwg.org/#concept-urlencoded-parser
+ */
+std::string form_urlencoded_decode(std::string_view input);
+
+/**
  * @private
  * Returns a percent-encoding string whether percent encoding was needed or not.
  * @see https://github.com/nodejs/node/blob/main/src/node_url.cc#L226
@@ -6970,6 +7429,7 @@ constexpr bool to_lower_ascii(char* input, size_t length) noexcept;
 #define ADA_URL_BASE_INL_H
 
 
+#include <cstdint>
 #include <string>
 #if ADA_REGULAR_VISUAL_STUDIO
 #include <intrin.h>
@@ -7005,8 +7465,14 @@ url_base::scheme_default_port() const noexcept {
 
 
 #include <charconv>
+#include <cstdint>
+#include <cstring>
 #include <optional>
+#include <ostream>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #if ADA_REGULAR_VISUAL_STUDIO
 #include <intrin.h>
 #endif  // ADA_REGULAR_VISUAL_STUDIO
@@ -7019,19 +7485,18 @@ namespace ada {
   return port.has_value();
 }
 [[nodiscard]] inline bool url::cannot_have_credentials_or_port() const {
-  return !host.has_value() || host.value().empty() ||
-         type == ada::scheme::type::FILE;
+  return !host.has_value() || host->empty() || type == ada::scheme::type::FILE;
 }
 [[nodiscard]] inline bool url::has_empty_hostname() const noexcept {
   if (!host.has_value()) {
     return false;
   }
-  return host.value().empty();
+  return host->empty();
 }
 [[nodiscard]] inline bool url::has_hostname() const noexcept {
   return host.has_value();
 }
-inline std::ostream &operator<<(std::ostream &out, const ada::url &u) {
+inline std::ostream& operator<<(std::ostream& out, const ada::url& u) {
   return out << u.to_string();
 }
 
@@ -7044,7 +7509,7 @@ inline std::ostream &operator<<(std::ostream &out, const ada::url &u) {
 }
 
 [[nodiscard]] ada_really_inline ada::url_components url::get_components()
-    const noexcept {
+    const {
   url_components out{};
 
   // protocol ends with ':'. for example: "https:"
@@ -7067,15 +7532,18 @@ inline std::ostream &operator<<(std::ostream &out, const ada::url &u) {
         out.host_start += uint32_t(password.size() + 1);
       }
 
-      out.host_end = uint32_t(out.host_start + host.value().size());
+      // host_start is the '@' when there are credentials, exactly as
+      // url_aggregator reports it, so the host itself begins one byte later.
+      out.host_end = uint32_t(out.host_start + 1 + host->size());
     } else {
       out.username_end = out.host_start;
 
       // Host does not start with "@" if it does not include credentials.
-      out.host_end = uint32_t(out.host_start + host.value().size()) - 1;
+      out.host_end = uint32_t(out.host_start + host->size());
     }
 
-    running_index = out.host_end + 1;
+    // host_end is one past the host, so it is already the next index.
+    running_index = out.host_end;
   } else {
     // Update host start and end date to the same index, since it does not
     // exist.
@@ -7129,7 +7597,7 @@ inline void url::update_base_search(std::string_view input,
   query = ada::unicode::percent_encode(input, query_percent_encode_set);
 }
 
-inline void url::update_base_search(std::optional<std::string> &&input) {
+inline void url::update_base_search(std::optional<std::string>&& input) {
   query = std::move(input);
 }
 
@@ -7163,7 +7631,7 @@ constexpr void url::clear_search() { query = std::nullopt; }
 
 constexpr void url::set_protocol_as_file() { type = ada::scheme::type::FILE; }
 
-inline void url::set_scheme(std::string &&new_scheme) noexcept {
+inline void url::set_scheme(std::string&& new_scheme) noexcept {
   type = ada::scheme::get_scheme_type(new_scheme);
   // We only move the 'scheme' if it is non-special.
   if (!is_special()) {
@@ -7171,46 +7639,140 @@ inline void url::set_scheme(std::string &&new_scheme) noexcept {
   }
 }
 
-constexpr void url::copy_scheme(ada::url &&u) {
+constexpr void url::copy_scheme(ada::url&& u) {
   non_special_scheme = u.non_special_scheme;
   type = u.type;
 }
 
-constexpr void url::copy_scheme(const ada::url &u) {
+constexpr void url::copy_scheme(const ada::url& u) {
   non_special_scheme = u.non_special_scheme;
   type = u.type;
 }
 
 [[nodiscard]] ada_really_inline std::string url::get_href() const {
-  std::string output = get_protocol();
+  if (is_special() && host.has_value() && username.empty() &&
+      password.empty() && !port.has_value()) [[likely]] {
+    const std::string_view scheme = ada::scheme::details::is_special_list[type];
+    const size_t host_size = host->size();
+    const size_t path_size = path.size();
+    const size_t query_size = query.has_value() ? query->size() : 0;
+    const size_t hash_size = hash.has_value() ? hash->size() : 0;
+    const size_t total = scheme.size() + 3 + host_size + path_size +
+                         (query.has_value() ? query_size + 1 : 0) +
+                         (hash.has_value() ? hash_size + 1 : 0);
+    std::string output(total, '\0');
+    char* p = output.data();
+    std::memcpy(p, scheme.data(), scheme.size());
+    p += scheme.size();
+    p[0] = ':';
+    p[1] = '/';
+    p[2] = '/';
+    p += 3;
+    // NOLINTNEXTLINE(bugprone-not-null-terminated-result)
+    std::memcpy(p, host->data(), host_size);
+    p += host_size;
+    std::memcpy(p, path.data(), path_size);
+    p += path_size;
+    if (query.has_value()) {
+      *p++ = '?';
+      // NOLINTNEXTLINE(bugprone-not-null-terminated-result)
+      std::memcpy(p, query->data(), query_size);
+      p += query_size;
+    }
+    if (hash.has_value()) {
+      *p++ = '#';
+      // NOLINTNEXTLINE(bugprone-not-null-terminated-result)
+      std::memcpy(p, hash->data(), hash_size);
+    }
+    return output;
+  }
+
+  std::string output;
+  output.reserve(get_href_size());
+
+  if (is_special()) {
+    output.append(ada::scheme::details::is_special_list[type]);
+    output += ':';
+  } else {
+    output.append(non_special_scheme);
+    output += ':';
+  }
 
   if (host.has_value()) {
-    output += "//";
+    output += '/';
+    output += '/';
     if (has_credentials()) {
-      output += username;
+      output.append(username);
       if (!password.empty()) {
-        output += ":" + get_password();
+        output += ':';
+        output.append(password);
       }
-      output += "@";
+      output += '@';
     }
-    output += host.value();
+    output.append(*host);
     if (port.has_value()) {
-      output += ":" + get_port();
+      output += ':';
+      char port_buf[5];
+      auto [ptr, ec] = std::to_chars(port_buf, port_buf + 5, *port);
+      (void)ec;
+      output.append(port_buf, static_cast<size_t>(ptr - port_buf));
     }
   } else if (!has_opaque_path && path.starts_with("//")) {
     // If url's host is null, url does not have an opaque path, url's path's
     // size is greater than 1, and url's path[0] is the empty string, then
     // append U+002F (/) followed by U+002E (.) to output.
-    output += "/.";
+    output += '/';
+    output += '.';
   }
-  output += path;
+  output.append(path);
   if (query.has_value()) {
-    output += "?" + query.value();
+    output += '?';
+    output.append(*query);
   }
   if (hash.has_value()) {
-    output += "#" + hash.value();
+    output += '#';
+    output.append(*hash);
   }
   return output;
+}
+
+[[nodiscard]] inline size_t url::get_href_size() const noexcept {
+  size_t size = 0;
+  if (is_special()) {
+    size += ada::scheme::details::is_special_list[type].size() + 1;
+  } else {
+    size += non_special_scheme.size() + 1;
+  }
+  if (host.has_value()) {
+    size += host->size();
+    size += 2;
+    if (has_credentials()) {
+      size += username.size();
+      if (!password.empty()) {
+        size += 1 + password.size();
+      }
+      size += 1;
+    }
+    if (port.has_value()) {
+      size += 1;
+      uint16_t p = *port;
+      size += (p >= 10000)  ? 5
+              : (p >= 1000) ? 4
+              : (p >= 100)  ? 3
+              : (p >= 10)   ? 2
+                            : 1;
+    }
+  } else if (!has_opaque_path && path.starts_with("//")) {
+    size += 2;
+  }
+  size += path.size();
+  if (query.has_value()) {
+    size += 1 + query->size();
+  }
+  if (hash.has_value()) {
+    size += 1 + hash->size();
+  }
+  return size;
 }
 
 ada_really_inline size_t url::parse_port(std::string_view view,
@@ -7260,6 +7822,8 @@ ada_really_inline size_t url::parse_port(std::string_view view,
 #ifndef ADA_URL_COMPONENTS_INL_H
 #define ADA_URL_COMPONENTS_INL_H
 
+
+#include <cstdint>
 
 namespace ada {
 
@@ -7351,6 +7915,8 @@ namespace ada {
 #ifndef ADA_URL_AGGREGATOR_H
 #define ADA_URL_AGGREGATOR_H
 
+#include <cstddef>
+#include <cstdint>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -7382,10 +7948,10 @@ namespace parser {}
  */
 struct url_aggregator : url_base {
   url_aggregator() = default;
-  url_aggregator(const url_aggregator &u) = default;
-  url_aggregator(url_aggregator &&u) noexcept = default;
-  url_aggregator &operator=(url_aggregator &&u) noexcept = default;
-  url_aggregator &operator=(const url_aggregator &u) = default;
+  url_aggregator(const url_aggregator& u) = default;
+  url_aggregator(url_aggregator&& u) noexcept = default;
+  url_aggregator& operator=(url_aggregator&& u) noexcept = default;
+  url_aggregator& operator=(const url_aggregator& u) = default;
   ~url_aggregator() override = default;
 
   /**
@@ -7440,6 +8006,12 @@ struct url_aggregator : url_base {
    */
   [[nodiscard]] constexpr std::string_view get_href() const noexcept
       ada_lifetime_bound;
+
+  /**
+   * Returns the byte length of the serialized URL without allocating a string.
+   * @return Size of the href in bytes.
+   */
+  [[nodiscard]] constexpr size_t get_href_size() const noexcept;
 
   /**
    * Returns the URL's username component.
@@ -7556,7 +8128,7 @@ struct url_aggregator : url_base {
    * @return A constant reference to the url_components struct.
    * @see https://github.com/servo/rust-url
    */
-  [[nodiscard]] ada_really_inline const url_components &get_components()
+  [[nodiscard]] ada_really_inline const url_components& get_components()
       const noexcept;
 
   /**
@@ -7644,27 +8216,42 @@ struct url_aggregator : url_base {
  private:
   // helper methods
   friend void helpers::strip_trailing_spaces_from_opaque_path<url_aggregator>(
-      url_aggregator &url);
+      url_aggregator& url);
   // parse_url methods
   friend url_aggregator parser::parse_url<url_aggregator>(
-      std::string_view, const url_aggregator *);
+      std::string_view, const url_aggregator*);
 
   friend url_aggregator parser::parse_url_impl<url_aggregator, true>(
-      std::string_view, const url_aggregator *);
+      std::string_view, const url_aggregator*);
   friend url_aggregator parser::parse_url_impl<url_aggregator, false>(
-      std::string_view, const url_aggregator *);
+      std::string_view, const url_aggregator*);
+  template <class result_type>
+  friend bool parser::try_parse_simple_absolute(std::string_view, result_type&);
+  template <class result_type>
+  friend bool parser::finish_simple_absolute_with_port(std::string_view,
+                                                       result_type&,
+                                                       ada::scheme::type,
+                                                       uint32_t, size_t, size_t,
+                                                       size_t, bool);
+  template <class result_type>
+  friend bool parser::try_parse_simple_relative(std::string_view,
+                                                const result_type&,
+                                                result_type&);
 
 #if ADA_INCLUDE_URL_PATTERN
   // url_pattern methods
   template <url_pattern_regex::regex_concept regex_provider>
   friend tl::expected<url_pattern<regex_provider>, errors>
   parse_url_pattern_impl(
-      std::variant<std::string_view, url_pattern_init> &&input,
-      const std::string_view *base_url, const url_pattern_options *options);
+      std::variant<std::string_view, url_pattern_init>&& input,
+      const std::string_view* base_url, const url_pattern_options* options);
 #endif  // ADA_INCLUDE_URL_PATTERN
 
-  std::string buffer{};
+  // components is declared before buffer so that the offset fields land
+  // close to url_base in memory, improving cache locality for getter calls.
+  // Note: exact cache-line placement is implementation- and platform-dependent.
   url_components components{};
+  std::string buffer{};
 
   /**
    * Returns true if neither the search, nor the hash nor the pathname
@@ -7716,18 +8303,29 @@ struct url_aggregator : url_base {
    */
   [[nodiscard]] constexpr bool cannot_have_credentials_or_port() const;
 
+  /**
+   * @private
+   * Several setters restore a saved copy of the URL when the mutation pushes
+   * the buffer past get_max_input_length(). A setter grows the buffer by at
+   * most input_len * 3 (worst-case percent-encoding) plus a small constant for
+   * delimiters, so this returns false when that upper bound stays within the
+   * limit. It does not account for parse-failure rollbacks, which are
+   * unrelated to the length limit.
+   */
+  [[nodiscard]] bool needs_rollback_snapshot(size_t input_len) const noexcept;
+
   template <bool override_hostname = false>
   bool set_host_or_hostname(std::string_view input);
 
   ada_really_inline bool parse_host(std::string_view input);
 
   inline void update_base_authority(std::string_view base_buffer,
-                                    const url_components &base);
+                                    const url_components& base);
   inline void update_unencoded_base_hash(std::string_view input);
   inline void update_base_hostname(std::string_view input);
   inline void update_base_search(std::string_view input);
   inline void update_base_search(std::string_view input,
-                                 const uint8_t *query_percent_encode_set);
+                                 const uint8_t* query_percent_encode_set);
   inline void update_base_pathname(std::string_view input);
   inline void update_base_username(std::string_view input);
   inline void append_base_username(std::string_view input);
@@ -7756,13 +8354,13 @@ struct url_aggregator : url_base {
    */
   inline void set_scheme_from_view_with_colon(
       std::string_view new_scheme_with_colon);
-  inline void copy_scheme(const url_aggregator &u);
+  inline void copy_scheme(const url_aggregator& u);
 
   inline void update_host_to_base_host(const std::string_view input);
 
 };  // url_aggregator
 
-inline std::ostream &operator<<(std::ostream &out, const url &u);
+inline std::ostream& operator<<(std::ostream& out, const url& u);
 }  // namespace ada
 
 #endif
@@ -7782,6 +8380,11 @@ inline std::ostream &operator<<(std::ostream &out, const url &u);
  */
 #ifndef ADA_UNICODE_INL_H
 #define ADA_UNICODE_INL_H
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string_view>
 
 /**
  * Unicode operations. These functions are not part of our public API and may
@@ -7827,13 +8430,17 @@ ada_really_inline size_t percent_encode_index(const std::string_view input,
 /* end file include/ada/unicode-inl.h */
 
 #include <charconv>
+#include <cstdint>
+#include <cstring>
 #include <ostream>
+#include <string>
 #include <string_view>
+#include <system_error>
 
 namespace ada {
 
 inline void url_aggregator::update_base_authority(
-    std::string_view base_buffer, const ada::url_components &base) {
+    std::string_view base_buffer, const ada::url_components& base) {
   std::string_view input = base_buffer.substr(
       base.protocol_end, base.host_start - base.protocol_end);
   ada_log("url_aggregator::update_base_authority ", input);
@@ -7923,7 +8530,9 @@ ada_really_inline uint32_t url_aggregator::replace_and_resize(
   if (current_length == 0) {
     buffer.insert(start, input);
   } else if (input_size == current_length) {
-    buffer.replace(start, input_size, input);
+    if (input_size != 0) {
+      std::memmove(buffer.data() + start, input.data(), input_size);
+    }
   } else if (input_size < current_length) {
     buffer.erase(start, current_length - input_size);
     buffer.replace(start, input_size, input);
@@ -8002,17 +8611,17 @@ inline void url_aggregator::update_base_search(std::string_view input) {
     }
 
     buffer.append(input);
+  } else if (components.search_start != url_components::omitted) {
+    const uint32_t difference = replace_and_resize(
+        components.search_start + 1, components.hash_start, input);
+    components.hash_start += difference;
   } else {
-    if (components.search_start == url_components::omitted) {
-      components.search_start = components.hash_start;
-    } else {
-      buffer.erase(components.search_start,
-                   components.hash_start - components.search_start);
-      components.hash_start = components.search_start;
+    components.search_start = components.hash_start;
+    buffer.insert(components.search_start, input.size() + 1, '?');
+    if (!input.empty()) {
+      std::memmove(buffer.data() + components.search_start + 1, input.data(),
+                   input.size());
     }
-
-    buffer.insert(components.search_start, "?");
-    buffer.insert(components.search_start + 1, input);
     components.hash_start += uint32_t(input.size() + 1);  // Do not forget `?`
   }
 
@@ -8042,30 +8651,29 @@ inline void url_aggregator::update_base_search(
       buffer.append(input);
     }
   } else {
-    if (components.search_start == url_components::omitted) {
-      components.search_start = components.hash_start;
-    } else {
-      buffer.erase(components.search_start,
-                   components.hash_start - components.search_start);
-      components.hash_start = components.search_start;
+    const size_t idx =
+        ada::unicode::percent_encode_index(input, query_percent_encode_set);
+    std::string encoded;
+    std::string_view replacement = input;
+    if (idx != input.size()) {
+      encoded =
+          ada::unicode::percent_encode(input, query_percent_encode_set, idx);
+      replacement = encoded;
     }
 
-    buffer.insert(components.search_start, "?");
-    size_t idx =
-        ada::unicode::percent_encode_index(input, query_percent_encode_set);
-    if (idx == input.size()) {
-      buffer.insert(components.search_start + 1, input);
-      components.hash_start += uint32_t(input.size() + 1);  // Do not forget `?`
+    if (components.search_start != url_components::omitted) {
+      const uint32_t difference = replace_and_resize(
+          components.search_start + 1, components.hash_start, replacement);
+      components.hash_start += difference;
     } else {
-      buffer.insert(components.search_start + 1, input, 0, idx);
-      input.remove_prefix(idx);
-      // We only create a temporary string if we need percent encoding and
-      // we attempt to create as small a temporary string as we can.
-      std::string encoded =
-          ada::unicode::percent_encode(input, query_percent_encode_set);
-      buffer.insert(components.search_start + idx + 1, encoded);
+      components.search_start = components.hash_start;
+      buffer.insert(components.search_start, replacement.size() + 1, '?');
+      if (!replacement.empty()) {
+        std::memmove(buffer.data() + components.search_start + 1,
+                     replacement.data(), replacement.size());
+      }
       components.hash_start +=
-          uint32_t(encoded.size() + idx + 1);  // Do not forget `?`
+          uint32_t(replacement.size() + 1);  // Do not forget `?`
     }
   }
 
@@ -8269,16 +8877,14 @@ inline void url_aggregator::update_base_password(const std::string_view input) {
   uint32_t difference = uint32_t(input.size());
 
   if (password_exists) {
-    uint32_t current_length =
-        components.host_start - components.username_end - 1;
-    buffer.erase(components.username_end + 1, current_length);
-    difference -= current_length;
+    difference = replace_and_resize(components.username_end + 1,
+                                    components.host_start, input);
   } else {
-    buffer.insert(components.username_end, ":");
+    buffer.insert(components.username_end, input.size() + 1, ':');
+    std::memmove(buffer.data() + components.username_end + 1, input.data(),
+                 input.size());
     difference++;
   }
-
-  buffer.insert(components.username_end + 1, input);
   components.host_start += difference;
 
   // The following line is required to add "@" to hostname. When updating
@@ -8541,7 +9147,7 @@ constexpr bool url_aggregator::cannot_have_credentials_or_port() const {
          components.host_start == components.host_end;
 }
 
-[[nodiscard]] ada_really_inline const ada::url_components &
+[[nodiscard]] ada_really_inline const ada::url_components&
 url_aggregator::get_components() const noexcept {
   return components;
 }
@@ -8552,8 +9158,8 @@ url_aggregator::get_components() const noexcept {
   // Performance: instead of doing this potentially expensive check, we could
   // have a boolean in the struct.
   return components.protocol_end + 2 <= components.host_start &&
-         helpers::substring(buffer, components.protocol_end,
-                            components.protocol_end + 2) == "//";
+         buffer[components.protocol_end] == '/' &&
+         buffer[components.protocol_end + 1] == '/';
 }
 
 inline void ada::url_aggregator::add_authority_slashes_if_needed() {
@@ -8663,6 +9269,10 @@ constexpr bool url_aggregator::has_port() const noexcept {
     const noexcept ada_lifetime_bound {
   ada_log("url_aggregator::get_href");
   return buffer;
+}
+
+[[nodiscard]] constexpr size_t url_aggregator::get_href_size() const noexcept {
+  return buffer.size();
 }
 
 ada_really_inline size_t
@@ -8919,8 +9529,8 @@ constexpr void url_aggregator::set_protocol_as_file() {
   return helpers::substring(buffer, components.pathname_start, ending_index);
 }
 
-inline std::ostream &operator<<(std::ostream &out,
-                                const ada::url_aggregator &u) {
+inline std::ostream& operator<<(std::ostream& out,
+                                const ada::url_aggregator& u) {
   return out << u.to_string();
 }
 
@@ -8962,9 +9572,11 @@ void url_aggregator::update_host_to_base_host(const std::string_view input) {
 #ifndef ADA_URL_SEARCH_PARAMS_H
 #define ADA_URL_SEARCH_PARAMS_H
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ada {
@@ -9006,6 +9618,10 @@ using url_search_params_entries_iter =
  * All string inputs must be valid UTF-8. The caller is responsible for
  * ensuring UTF-8 validity.
  *
+ * Construction and `reset` refuse query strings longer than
+ * `get_max_input_length()` (the object is left empty). Individual `append` /
+ * `set` calls are not length-capped.
+ *
  * @see https://url.spec.whatwg.org/#interface-urlsearchparams
  */
 struct url_search_params {
@@ -9014,15 +9630,16 @@ struct url_search_params {
   /**
    * Constructs url_search_params by parsing a query string.
    * @param input A query string (with or without leading '?'). Must be UTF-8.
+   *        If longer than `get_max_input_length()`, the object stays empty.
    */
   explicit url_search_params(const std::string_view input) {
     initialize(input);
   }
 
-  url_search_params(const url_search_params &u) = default;
-  url_search_params(url_search_params &&u) noexcept = default;
-  url_search_params &operator=(url_search_params &&u) noexcept = default;
-  url_search_params &operator=(const url_search_params &u) = default;
+  url_search_params(const url_search_params& u) = default;
+  url_search_params(url_search_params&& u) noexcept = default;
+  url_search_params& operator=(url_search_params&& u) noexcept = default;
+  url_search_params& operator=(const url_search_params& u) = default;
   ~url_search_params() = default;
 
   /**
@@ -9174,11 +9791,11 @@ struct url_search_params {
 template <typename T, url_search_params_iter_type Type>
 struct url_search_params_iter {
   inline url_search_params_iter() : params(EMPTY) {}
-  url_search_params_iter(const url_search_params_iter &u) = default;
-  url_search_params_iter(url_search_params_iter &&u) noexcept = default;
-  url_search_params_iter &operator=(url_search_params_iter &&u) noexcept =
+  url_search_params_iter(const url_search_params_iter& u) = default;
+  url_search_params_iter(url_search_params_iter&& u) noexcept = default;
+  url_search_params_iter& operator=(url_search_params_iter&& u) noexcept =
       default;
-  url_search_params_iter &operator=(const url_search_params_iter &u) = default;
+  url_search_params_iter& operator=(const url_search_params_iter& u) = default;
   ~url_search_params_iter() = default;
 
   /**
@@ -9195,9 +9812,9 @@ struct url_search_params_iter {
 
  private:
   static url_search_params EMPTY;
-  inline url_search_params_iter(url_search_params &params_) : params(params_) {}
+  inline url_search_params_iter(url_search_params& params_) : params(params_) {}
 
-  url_search_params &params;
+  url_search_params& params;
   size_t pos = 0;
 
   friend struct url_search_params;
@@ -9216,6 +9833,9 @@ struct url_search_params_iter {
 
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -9224,41 +9844,56 @@ struct url_search_params_iter {
 
 namespace ada {
 
+// Declared in implementation.h; used here as a DoS bound on untrusted query
+// strings (ada.h includes both headers).
+uint32_t get_max_input_length();
+
 // A default, empty url_search_params for use with empty iterators.
 template <typename T, ada::url_search_params_iter_type Type>
 url_search_params url_search_params_iter<T, Type>::EMPTY;
 
 inline void url_search_params::reset(std::string_view input) {
+  // input may point into params.
+  const std::string copy(input);
   params.clear();
-  initialize(input);
+  initialize(copy);
 }
 
 inline void url_search_params::initialize(std::string_view input) {
   if (!input.empty() && input.front() == '?') {
     input.remove_prefix(1);
   }
+  if (input.empty()) {
+    return;
+  }
+  // Refuse overlong query strings (same process-wide cap as URL parsing).
+  if (input.size() > get_max_input_length()) {
+    return;
+  }
+
+  // count('&')+1 is an upper bound on the pairs the loop below keeps
+  // (empty segments are skipped). It is one character count, which is
+  // the reserve the parse path already paid for. An input of only '&'
+  // would reserve N+1 pairs and store nothing; skip that.
+  const size_t ampersands = size_t(std::count(input.begin(), input.end(), '&'));
+  if (ampersands == input.size()) {
+    return;
+  }
+  params.reserve(ampersands + 1);
 
   auto process_key_value = [&](const std::string_view current) {
-    auto equal = current.find('=');
-
+    const auto equal = current.find('=');
     if (equal == std::string_view::npos) {
-      std::string name(current);
-      std::ranges::replace(name, '+', ' ');
-      params.emplace_back(unicode::percent_decode(name, name.find('%')), "");
+      params.emplace_back(unicode::form_urlencoded_decode(current), "");
     } else {
-      std::string name(current.substr(0, equal));
-      std::string value(current.substr(equal + 1));
-
-      std::ranges::replace(name, '+', ' ');
-      std::ranges::replace(value, '+', ' ');
-
-      params.emplace_back(unicode::percent_decode(name, name.find('%')),
-                          unicode::percent_decode(value, value.find('%')));
+      params.emplace_back(
+          unicode::form_urlencoded_decode(current.substr(0, equal)),
+          unicode::form_urlencoded_decode(current.substr(equal + 1)));
     }
   };
 
   while (!input.empty()) {
-    auto ampersand_index = input.find('&');
+    const auto ampersand_index = input.find('&');
 
     if (ampersand_index == std::string_view::npos) {
       if (!input.empty()) {
@@ -9283,7 +9918,7 @@ inline size_t url_search_params::size() const noexcept { return params.size(); }
 inline std::optional<std::string_view> url_search_params::get(
     const std::string_view key) {
   auto entry = std::ranges::find_if(
-      params, [&key](const auto &param) { return param.first == key; });
+      params, [&key](const auto& param) { return param.first == key; });
 
   if (entry == params.end()) {
     return std::nullopt;
@@ -9296,7 +9931,7 @@ inline std::vector<std::string> url_search_params::get_all(
     const std::string_view key) {
   std::vector<std::string> out{};
 
-  for (auto &param : params) {
+  for (auto& param : params) {
     if (param.first == key) {
       out.emplace_back(param.second);
     }
@@ -9307,13 +9942,13 @@ inline std::vector<std::string> url_search_params::get_all(
 
 inline bool url_search_params::has(const std::string_view key) noexcept {
   auto entry = std::ranges::find_if(
-      params, [&key](const auto &param) { return param.first == key; });
+      params, [&key](const auto& param) { return param.first == key; });
   return entry != params.end();
 }
 
 inline bool url_search_params::has(std::string_view key,
                                    std::string_view value) noexcept {
-  auto entry = std::ranges::find_if(params, [&key, &value](const auto &param) {
+  auto entry = std::ranges::find_if(params, [&key, &value](const auto& param) {
     return param.first == key && param.second == value;
   });
   return entry != params.end();
@@ -9342,7 +9977,7 @@ inline std::string url_search_params::to_string() const {
 
 inline void url_search_params::set(const std::string_view key,
                                    const std::string_view value) {
-  const auto find = [&key](const auto &param) { return param.first == key; };
+  const auto find = [&key](const auto& param) { return param.first == key; };
 
   auto it = std::ranges::find_if(params, find);
 
@@ -9357,20 +9992,21 @@ inline void url_search_params::set(const std::string_view key,
 
 inline void url_search_params::remove(const std::string_view key) {
   std::erase_if(params,
-                [&key](const auto &param) { return param.first == key; });
+                [&key](const auto& param) { return param.first == key; });
 }
 
 inline void url_search_params::remove(const std::string_view key,
                                       const std::string_view value) {
-  std::erase_if(params, [&key, &value](const auto &param) {
+  std::erase_if(params, [&key, &value](const auto& param) {
     return param.first == key && param.second == value;
   });
 }
 
 inline void url_search_params::sort() {
-  // We rely on the fact that the content is valid UTF-8.
-  std::ranges::stable_sort(params, [](const key_value_pair &lhs,
-                                      const key_value_pair &rhs) {
+  // Keys are expected to be valid UTF-8, but percent_decode can produce
+  // arbitrary byte sequences. Handle truncated/invalid sequences gracefully.
+  std::ranges::stable_sort(params, [](const key_value_pair& lhs,
+                                      const key_value_pair& rhs) {
     size_t i = 0, j = 0;
     uint32_t low_surrogate1 = 0, low_surrogate2 = 0;
     while ((i < lhs.first.size() || low_surrogate1 != 0) &&
@@ -9382,18 +10018,15 @@ inline void url_search_params::sort() {
         low_surrogate1 = 0;
       } else {
         uint8_t c1 = uint8_t(lhs.first[i]);
-        if (c1 <= 0x7F) {
-          codePoint1 = c1;
-          i++;
-        } else if (c1 <= 0xDF) {
+        if (c1 > 0x7F && c1 <= 0xDF && i + 1 < lhs.first.size()) {
           codePoint1 = ((c1 & 0x1F) << 6) | (uint8_t(lhs.first[i + 1]) & 0x3F);
           i += 2;
-        } else if (c1 <= 0xEF) {
+        } else if (c1 > 0xDF && c1 <= 0xEF && i + 2 < lhs.first.size()) {
           codePoint1 = ((c1 & 0x0F) << 12) |
                        ((uint8_t(lhs.first[i + 1]) & 0x3F) << 6) |
                        (uint8_t(lhs.first[i + 2]) & 0x3F);
           i += 3;
-        } else {
+        } else if (c1 > 0xEF && c1 <= 0xF7 && i + 3 < lhs.first.size()) {
           codePoint1 = ((c1 & 0x07) << 18) |
                        ((uint8_t(lhs.first[i + 1]) & 0x3F) << 12) |
                        ((uint8_t(lhs.first[i + 2]) & 0x3F) << 6) |
@@ -9404,6 +10037,10 @@ inline void url_search_params::sort() {
           uint16_t high_surrogate = uint16_t(0xD800 + (codePoint1 >> 10));
           low_surrogate1 = uint16_t(0xDC00 + (codePoint1 & 0x3FF));
           codePoint1 = high_surrogate;
+        } else {
+          // ASCII (c1 <= 0x7F) or truncated/invalid UTF-8: treat as raw byte
+          codePoint1 = c1;
+          i++;
         }
       }
 
@@ -9412,18 +10049,15 @@ inline void url_search_params::sort() {
         low_surrogate2 = 0;
       } else {
         uint8_t c2 = uint8_t(rhs.first[j]);
-        if (c2 <= 0x7F) {
-          codePoint2 = c2;
-          j++;
-        } else if (c2 <= 0xDF) {
+        if (c2 > 0x7F && c2 <= 0xDF && j + 1 < rhs.first.size()) {
           codePoint2 = ((c2 & 0x1F) << 6) | (uint8_t(rhs.first[j + 1]) & 0x3F);
           j += 2;
-        } else if (c2 <= 0xEF) {
+        } else if (c2 > 0xDF && c2 <= 0xEF && j + 2 < rhs.first.size()) {
           codePoint2 = ((c2 & 0x0F) << 12) |
                        ((uint8_t(rhs.first[j + 1]) & 0x3F) << 6) |
                        (uint8_t(rhs.first[j + 2]) & 0x3F);
           j += 3;
-        } else {
+        } else if (c2 > 0xEF && c2 <= 0xF7 && j + 3 < rhs.first.size()) {
           codePoint2 = ((c2 & 0x07) << 18) |
                        ((uint8_t(rhs.first[j + 1]) & 0x3F) << 12) |
                        ((uint8_t(rhs.first[j + 2]) & 0x3F) << 6) |
@@ -9433,6 +10067,10 @@ inline void url_search_params::sort() {
           uint16_t high_surrogate = uint16_t(0xD800 + (codePoint2 >> 10));
           low_surrogate2 = uint16_t(0xDC00 + (codePoint2 & 0x3FF));
           codePoint2 = high_surrogate;
+        } else {
+          // ASCII (c2 <= 0x7F) or truncated/invalid UTF-8: treat as raw byte
+          codePoint2 = c2;
+          j++;
         }
       }
 
@@ -9507,8 +10145,13 @@ url_search_params_entries_iter::next() {
 
 
 #include <algorithm>
+#include <cstddef>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #if ADA_INCLUDE_URL_PATTERN
 namespace ada {
@@ -9523,6 +10166,127 @@ inline bool url_pattern_init::operator==(const url_pattern_init& other) const {
 inline bool url_pattern_component_result::operator==(
     const url_pattern_component_result& other) const {
   return input == other.input && groups == other.groups;
+}
+
+inline void url_pattern_result::rebind_owned_input_views(
+    const std::pair<const char*, size_t>* from, size_t from_size) {
+  // A view the caller pushed into `inputs` does not alias `from` and
+  // is left unchanged.
+  for (auto& value : inputs) {
+    auto* sv = std::get_if<std::string_view>(&value);
+    if (sv == nullptr) {
+      continue;
+    }
+    for (size_t i = 0; i < from_size && i < owned_strings_.size(); ++i) {
+      const char* const begin = from[i].first;
+      const char* const end = begin + from[i].second;
+      if (sv->data() >= begin && sv->data() <= end &&
+          static_cast<size_t>(end - sv->data()) >= sv->size()) {
+        const size_t off = static_cast<size_t>(sv->data() - begin);
+        value = std::string_view(owned_strings_[i].data() + off, sv->size());
+        break;
+      }
+    }
+  }
+}
+
+inline void url_pattern_result::take_inputs(
+    url_pattern_result& other) noexcept {
+  // SSO buffers change address when a std::string is moved, so the
+  // source addresses have to be captured first. store_inputs never
+  // owns more than two strings, which keeps this noexcept.
+  std::pair<const char*, size_t> from[2];
+  const size_t n =
+      other.owned_strings_.size() < 2 ? other.owned_strings_.size() : 2;
+  for (size_t i = 0; i < n; ++i) {
+    from[i] = {other.owned_strings_[i].data(), other.owned_strings_[i].size()};
+  }
+  inputs = std::move(other.inputs);
+  owned_strings_ = std::move(other.owned_strings_);
+  rebind_owned_input_views(from, n);
+  other.inputs.clear();
+  other.owned_strings_.clear();
+}
+
+inline void url_pattern_result::store_inputs(const url_pattern_input& input,
+                                             const std::string_view* base_url) {
+  owned_strings_.clear();
+  inputs.clear();
+  // inputs[] holds views into owned_strings_, so it must not reallocate
+  // (and move SSO buffers) after the first view is taken.
+  owned_strings_.reserve(2);
+  if (std::holds_alternative<std::string_view>(input)) {
+    owned_strings_.emplace_back(std::get<std::string_view>(input));
+    inputs.emplace_back(std::string_view(owned_strings_.back()));
+  } else {
+    inputs.emplace_back(std::get<url_pattern_init>(input));
+  }
+  if (base_url != nullptr) {
+    owned_strings_.emplace_back(*base_url);
+    inputs.emplace_back(std::string_view(owned_strings_.back()));
+  }
+}
+
+inline url_pattern_result::url_pattern_result(const url_pattern_result& other)
+    : inputs(other.inputs),
+      protocol(other.protocol),
+      username(other.username),
+      password(other.password),
+      hostname(other.hostname),
+      port(other.port),
+      pathname(other.pathname),
+      search(other.search),
+      hash(other.hash),
+      owned_strings_(other.owned_strings_) {
+  // `other` is unchanged, so its buffers are still the ones inputs
+  // may point at.
+  std::pair<const char*, size_t> from[2];
+  const size_t n =
+      other.owned_strings_.size() < 2 ? other.owned_strings_.size() : 2;
+  for (size_t i = 0; i < n; ++i) {
+    from[i] = {other.owned_strings_[i].data(), other.owned_strings_[i].size()};
+  }
+  rebind_owned_input_views(from, n);
+}
+
+inline url_pattern_result::url_pattern_result(
+    url_pattern_result&& other) noexcept
+    : inputs(),
+      protocol(std::move(other.protocol)),
+      username(std::move(other.username)),
+      password(std::move(other.password)),
+      hostname(std::move(other.hostname)),
+      port(std::move(other.port)),
+      pathname(std::move(other.pathname)),
+      search(std::move(other.search)),
+      hash(std::move(other.hash)),
+      owned_strings_() {
+  take_inputs(other);
+}
+
+inline url_pattern_result& url_pattern_result::operator=(
+    const url_pattern_result& other) {
+  if (this != &other) {
+    url_pattern_result tmp(other);
+    *this = std::move(tmp);
+  }
+  return *this;
+}
+
+inline url_pattern_result& url_pattern_result::operator=(
+    url_pattern_result&& other) noexcept {
+  if (this != &other) {
+    protocol = std::move(other.protocol);
+    username = std::move(other.username);
+    password = std::move(other.password);
+    hostname = std::move(other.hostname);
+    port = std::move(other.port);
+    pathname = std::move(other.pathname);
+    search = std::move(other.search);
+    hash = std::move(other.hash);
+    take_inputs(other);
+  }
+  return *this;
 }
 
 template <url_pattern_regex::regex_concept regex_provider>
@@ -9714,7 +10478,7 @@ url_pattern_component<regex_provider>::compile(
 
 template <url_pattern_regex::regex_concept regex_provider>
 bool url_pattern_component<regex_provider>::fast_test(
-    std::string_view input) const noexcept {
+    std::string_view input) const {
   // Fast path for simple patterns - avoid regex evaluation
   // Using if-else for better branch prediction on common cases
   if (type == url_pattern_component_type::FULL_WILDCARD) {
@@ -9814,8 +10578,11 @@ result<bool> url_pattern<regex_provider>::test(
                            search_view, *apply_result->hash);
   }
 
-  // URL string input path
-  result<url_aggregator> base_url;
+  // URL string input path.
+  // Let baseURL be null. A default-constructed result holds a value (an
+  // empty URL), and a relative input would then resolve against it. Start
+  // from an error so "no base given" means no value.
+  result<url_aggregator> base_url = tl::unexpected(errors::type_error);
   if (base_url_string) {
     base_url = ada::parse<url_aggregator>(*base_url_string, nullptr);
     if (!base_url) {
@@ -9863,10 +10630,6 @@ result<std::optional<url_pattern_result>> url_pattern<regex_provider>::match(
   std::string pathname{};
   std::string search{};
   std::string hash{};
-
-  // Let inputs be an empty list.
-  // Append input to inputs.
-  std::vector inputs{input};
 
   // If input is a URLPatternInit then:
   if (std::holds_alternative<url_pattern_init>(input)) {
@@ -9931,8 +10694,10 @@ result<std::optional<url_pattern_result>> url_pattern<regex_provider>::match(
   } else {
     ADA_ASSERT_TRUE(std::holds_alternative<std::string_view>(input));
 
-    // Let baseURL be null.
-    result<url_aggregator> base_url;
+    // Let baseURL be null. A default-constructed result holds a value (an
+    // empty URL), and a relative input would then resolve against it. Start
+    // from an error so "no base given" means no value.
+    result<url_aggregator> base_url = tl::unexpected(errors::type_error);
 
     // If baseURLString was given, then:
     if (base_url_string) {
@@ -9945,9 +10710,6 @@ result<std::optional<url_pattern_result>> url_pattern<regex_provider>::match(
                 *base_url_string);
         return std::nullopt;
       }
-
-      // Append baseURLString to inputs.
-      inputs.emplace_back(*base_url_string);
     }
 
     url_aggregator* base_url_value =
@@ -10059,8 +10821,9 @@ result<std::optional<url_pattern_result>> url_pattern<regex_provider>::match(
 
   // Let result be a new URLPatternResult.
   auto result = url_pattern_result{};
-  // Set result["inputs"] to inputs.
-  result.inputs = std::move(inputs);
+  // Set result["inputs"] to inputs. Copy URL / base URL text into the
+  // result so inputs[] string_views outlive the caller's arguments.
+  result.store_inputs(input, base_url_string);
   // Set result["protocol"] to the result of creating a component match result
   // given urlPattern's protocol component, protocol, and protocolExecResult.
   result.protocol = protocol_component.create_component_match_result(
@@ -10116,8 +10879,13 @@ result<std::optional<url_pattern_result>> url_pattern<regex_provider>::match(
 #ifndef ADA_URL_PATTERN_HELPERS_INL_H
 #define ADA_URL_PATTERN_HELPERS_INL_H
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 
 #if ADA_INCLUDE_URL_PATTERN
@@ -10456,9 +11224,13 @@ constexpr bool constructor_string_parser<regex_provider>::is_port_prefix()
 constexpr void Tokenizer::get_next_code_point() {
   ada_log("Tokenizer::get_next_code_point called with index=", next_index);
   ADA_ASSERT_TRUE(next_index < input.size());
-  // this assumes that we have a valid, non-truncated UTF-8 stream.
+  // Decode the next UTF-8 code point. If malformed or truncated, mark it as
+  // invalid, return the offending byte as the code point, and advance by one
+  // to guarantee forward progress.
+  invalid_code_point = false;
   code_point = 0;
   size_t number_bytes = 0;
+  const size_t initial_index = next_index;
   unsigned char first_byte = input[next_index];
 
   if ((first_byte & 0x80) == 0) {
@@ -10486,10 +11258,40 @@ constexpr void Tokenizer::get_next_code_point() {
     number_bytes = 4;
     ada_log("Tokenizer::get_next_code_point four bytes");
   }
-  ADA_ASSERT_TRUE(number_bytes + next_index <= input.size());
+
+  // Invalid leading bytes that still match a multi-byte prefix.
+  if ((number_bytes == 2 && first_byte < 0xC2) ||
+      (number_bytes == 4 && first_byte > 0xF4)) {
+    invalid_code_point = true;
+    code_point = first_byte;
+    next_index = initial_index + 1;
+    return;
+  }
+
+  // Invalid leading byte (e.g., continuation byte outside a sequence).
+  if (number_bytes == 0) {
+    invalid_code_point = true;
+    code_point = first_byte;
+    next_index = initial_index + 1;
+    return;
+  }
+
+  // Truncated UTF-8 sequence.
+  if (number_bytes + next_index > input.size()) {
+    invalid_code_point = true;
+    code_point = first_byte;
+    next_index = initial_index + 1;
+    return;
+  }
 
   for (size_t i = 1 + next_index; i < number_bytes + next_index; ++i) {
     unsigned char byte = input[i];
+    if ((byte & 0xC0) != 0x80) {
+      invalid_code_point = true;
+      code_point = first_byte;
+      next_index = initial_index + 1;
+      return;
+    }
     ada_log("Tokenizer::get_next_code_point read byte=", uint32_t(byte));
     code_point = (code_point << 6) | (byte & 0x3F);
   }
@@ -10757,9 +11559,10 @@ std::optional<errors> url_pattern_parser<F>::add_part(
     next_numeric_name++;
   }
   // If the result of running is a duplicate name given parser and name is
-  // true, then throw a TypeError.
-  if (std::ranges::any_of(
-          parts, [&name](const auto& part) { return part.name == name; })) {
+  // true, then throw a TypeError. Tracked in a set so this stays O(1): a
+  // linear scan of the part list here is O(n^2) over a pattern string with n
+  // named parts (e.g. "/*" repeated), an algorithmic-complexity DoS.
+  if (!name.empty() && !seen_names.insert(name).second) {
     return errors::type_error;
   }
   // Let encoded prefix be the result of running parser's encoding callback
@@ -10919,7 +11722,8 @@ bool protocol_component_matches_special_scheme(
              component.exact_match_value == "https" ||
              component.exact_match_value == "ws" ||
              component.exact_match_value == "wss" ||
-             component.exact_match_value == "ftp";
+             component.exact_match_value == "ftp" ||
+             component.exact_match_value == "file";
     case url_pattern_component_type::FULL_WILDCARD:
       // Full wildcard matches everything including special schemes
       return true;
@@ -10930,7 +11734,8 @@ bool protocol_component_matches_special_scheme(
              regex_provider::regex_match("https", regex) ||
              regex_provider::regex_match("ws", regex) ||
              regex_provider::regex_match("wss", regex) ||
-             regex_provider::regex_match("ftp", regex);
+             regex_provider::regex_match("ftp", regex) ||
+             regex_provider::regex_match("file", regex);
   }
   ada::unreachable();
 }
@@ -11027,6 +11832,8 @@ constructor_string_parser<regex_provider>::parse(std::string_view input) {
       parser.group_depth += 1;
       // Increment parser's token index by parser's token increment.
       parser.token_index += parser.token_increment;
+      // Continue.
+      continue;
     }
 
     // If parser's group depth is greater than 0:
@@ -11218,6 +12025,1151 @@ constructor_string_parser<regex_provider>::parse(std::string_view input) {
 #endif  // ADA_INCLUDE_URL_PATTERN
 #endif
 /* end file include/ada/url_pattern_helpers-inl.h */
+/* begin file include/ada/url_pattern_list.h */
+/**
+ * @file url_pattern_list.h
+ * @brief Compiled set-level matching over URLPattern pathname patterns.
+ *
+ * `ada::url_pattern_list` answers the question "which of my N routes matches
+ * this pathname, and what are the parameter values?" in a single walk
+ * instead of a loop of N `url_pattern::exec` calls. The whole route set is
+ * compiled once, by ada::parse_url_pattern_list, into a segment trie with
+ * per-node dispatch (direct compares for small fanouts, a first-byte index
+ * at the root, perfect-hash projection for wide nodes). Matching a pathname
+ * against the compiled set is allocation-free and does not execute any
+ * regular expression for routes written in the common static / ":param" /
+ * "*" subset; other routes are matched through the regex provider, exactly
+ * as ada::url_pattern does.
+ *
+ * This implements the route-set ("URLPatternList") use case discussed in
+ * https://github.com/whatwg/urlpattern/issues/166 for the pathname component.
+ *
+ * Correctness does not depend on the fast path: inputs or routes that exceed
+ * the fast-path limits (documented on the constants in
+ * `ada::url_pattern_list_limits`) are matched by a sequential fallback with
+ * identical priority semantics, never rejected and never answered wrongly.
+ *
+ * @see https://urlpattern.spec.whatwg.org/
+ */
+#ifndef ADA_URL_PATTERN_LIST_H
+#define ADA_URL_PATTERN_LIST_H
+
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#if ADA_INCLUDE_URL_PATTERN
+namespace ada {
+
+/**
+ * The limits of the url_pattern_list fast path. None of them changes what a
+ * list matches: routes and inputs beyond a limit are matched by a sequential
+ * fallback with identical semantics.
+ * @namespace ada::url_pattern_list_limits
+ */
+namespace url_pattern_list_limits {
+
+/**
+ * Maximum number of captures (":param" groups plus one trailing "*" group)
+ * a route may declare and still be compiled into the fast path. Routes with
+ * more groups are matched by the sequential fallback; their match is still
+ * correct, but only the first `max_captures_per_route` captures are reported
+ * (see url_pattern_list_match_result::captures_truncated).
+ */
+inline constexpr uint32_t max_captures_per_route = 8;
+
+/**
+ * Maximum number of '/'-separated segments an input pathname may have and
+ * still be matched by the fast path. Longer inputs fall back to the
+ * sequential matcher and are still matched correctly.
+ */
+inline constexpr uint32_t max_fast_path_segments = 24;
+
+/**
+ * Maximum input pathname length (bytes) accepted by the fast path; segment
+ * offsets are tracked in 16-bit integers internally. Longer inputs fall back
+ * to the sequential matcher and are still matched correctly.
+ */
+inline constexpr uint32_t max_fast_path_pathname_length = 4096;
+
+/**
+ * Maximum number of pattern segments a route may have and still be compiled
+ * into the trie fast path. Deeper routes are matched by the sequential
+ * fallback with identical semantics.
+ */
+inline constexpr uint32_t max_trie_pattern_segments = 16;
+
+/**
+ * Maximum number of routes in a url_pattern_list (a node's static child
+ * count is a uint16_t).
+ */
+inline constexpr size_t max_routes = 65535;
+
+/**
+ * Maximum number of challenger table entries. The table grows with the
+ * product of overlapping auxiliary and trie routes.
+ */
+inline constexpr size_t max_aux_entries = 1u << 20;
+
+}  // namespace url_pattern_list_limits
+
+/**
+ * The result of url_pattern_list::match. A winning route reports its group
+ * values in one of two forms, mirroring url_pattern_list::group_names():
+ *
+ * - Routes in the static / ":param" / "*" subset report zero-allocation
+ *   captures: (offset, length) slices of the pathname passed to match, in
+ *   capture order (":param" groups left to right, then the "*" group).
+ *   `regexp_route` is false and `regexp_groups` is empty.
+ * - Routes matched through the regex provider (patterns with custom regexp
+ *   groups or "?" / "+" / "*" modifiers) report the group values the
+ *   provider's regex_search returned, exactly as url_pattern::exec would for
+ *   the pathname component: `regexp_route` is true, `regexp_groups[i]` is the
+ *   value of group_names(route_index)[i] (nullopt for a group that did not
+ *   participate), and capture_count is 0.
+ *
+ * Routes with more than url_pattern_list_limits::max_captures_per_route
+ * groups report only the first max_captures_per_route slices and set
+ * captures_truncated.
+ */
+struct url_pattern_list_match_result {
+  /** One capture: an (offset, length) slice of the matched pathname. */
+  struct capture {
+    uint32_t offset = 0;
+    uint32_t length = 0;
+  };
+  /** Index of the winning route in the creation order, or -1 for no match. */
+  int32_t route_index = -1;
+  /** Number of valid entries in captures. */
+  uint32_t capture_count = 0;
+  /** True when the route has more groups than could be reported as slices. */
+  bool captures_truncated = false;
+  /** True when the winning route was matched through the regex provider; its
+   * group values are in regexp_groups. */
+  bool regexp_route = false;
+  std::array<capture, url_pattern_list_limits::max_captures_per_route>
+      captures{};
+  /** Group values of a regexp route, as returned by the provider. */
+  std::vector<std::optional<std::string>> regexp_groups{};
+
+  [[nodiscard]] bool has_match() const noexcept { return route_index >= 0; }
+};
+
+/**
+ * @private
+ * The compiled tables url_pattern_list::match walks, and the inline matcher
+ * over them (url_pattern_list-inl.h). Nothing here is part of the supported
+ * API. The route-set compiler that produces these tables is not part of the
+ * public headers at all (src/url_pattern_list_compiler.h).
+ * @namespace ada::url_pattern_list_detail
+ */
+namespace url_pattern_list_detail {
+
+/** @private One trie node. Nodes with a projection dispatch keep their hash
+ * payload in a separate hash_record, so the common 0/1/direct nodes stay at
+ * 24 bytes. */
+struct node_record {
+  // First static edge (edges are laid out per node, contiguously).
+  int32_t first_child = 0;
+  // Child node index, -2 - route (pure-leaf shortcut), or -1.
+  int32_t param_child = -1;
+  // Route index of a "*" ending at this prefix, or -1.
+  int32_t wild_route = -1;
+  // Route ending exactly here, or -1.
+  int32_t terminal_route = -1;
+  uint16_t n_static = 0;
+  // 0 none, 1 direct compares, 2 projection, 3 linear scan, 4 first-byte
+  // index (root only).
+  uint8_t dispatch = 0;
+  // 1 if the node still has a param/wildcard alternative to backtrack to.
+  uint8_t has_alternative = 0;
+  // Index of the node's hash_record (dispatch == 2 only).
+  uint32_t hash_index = 0;
+};
+
+/** @private Projection-dispatch payload of a hashed node. */
+struct hash_record {
+  uint64_t multiplier = 0;
+  uint32_t slot_base = 0;
+  // Witness plan: 3 nibble ids | count << 12 | use_len << 14.
+  uint16_t witness_plan = 0;
+  // Slot table size == 1 << slot_bits.
+  uint8_t slot_bits = 0;
+  uint8_t reserved = 0;
+};
+
+/** @private One static edge; keys <= 16 bytes verify from the packed
+ * windows alone. */
+struct edge_record {
+  // Key bytes [0, min(8, len)), little-endian, zero-padded.
+  uint64_t prefix = 0;
+  // Key bytes [max(0, len - 8), len), little-endian, zero-padded.
+  uint64_t suffix = 0;
+  // Child node index; negative values encode -2 - route pure-leaf shortcuts.
+  int32_t node = -1;
+  // Full key in the blob (read only when key_length > 16).
+  uint32_t key_offset = 0;
+  uint16_t key_length = 0;
+};
+
+/** @private How one route of the set is matched. */
+enum class route_mode : uint8_t {
+  // Compiled into the trie fast path.
+  trie = 0,
+  // Safe static/":param"/"*" syntax beyond a fast-path build limit: matched
+  // by the sequential segment matcher.
+  sequential = 1,
+  // Needs URLPattern regexp semantics: matched through the regex provider.
+  regexp = 2,
+};
+
+/** @private Everything the matcher knows about one route after a hit. */
+struct route_record {
+  // Packed per-segment kinds, two bits per segment, most significant first;
+  // (kind_sequence, kind_length, route index) compared as a tuple is the
+  // specificity order.
+  uint64_t kind_sequence = 0;
+  // Sequential-mode routes: their segments in the segment table.
+  uint32_t segment_first = 0;
+  uint32_t segment_count = 0;
+  // Auxiliary routes that can outrank this route when it wins the fast
+  // path: a range of the aux table (usually empty).
+  uint32_t challenger_first = 0;
+  uint32_t challenger_count = 0;
+  // Ordinal among the regexp-mode routes, or -1.
+  int32_t regexp_component = -1;
+  uint8_t kind_length = 0;
+  route_mode mode = route_mode::sequential;
+  // Trie-mode routes: capture positions.
+  uint8_t n_params = 0;
+  uint8_t wild = 0;
+  std::array<uint8_t, url_pattern_list_limits::max_captures_per_route>
+      param_positions{};
+};
+
+/** @private One pattern segment of a sequential-mode route. */
+struct segment_record {
+  uint32_t text_offset = 0;
+  uint32_t text_length = 0;
+  // 0 literal, 1 ":param", 2 "*".
+  uint8_t kind = 0;
+};
+
+/**
+ * @private
+ * The compiled route set: one arena holding every table, addressed by
+ * section offsets, plus the per-route group names. Sections are 8-byte
+ * aligned; the blob is zero-padded by 8 bytes so short key windows can be
+ * loaded whole.
+ */
+struct compiled_routes {
+  std::vector<uint8_t> arena{};
+  std::vector<std::vector<std::string>> group_names{};
+  uint32_t nodes_offset = 0;
+  uint32_t hashes_offset = 0;
+  uint32_t edges_offset = 0;
+  uint32_t slots_offset = 0;
+  uint32_t blob_offset = 0;
+  uint32_t routes_offset = 0;
+  uint32_t segments_offset = 0;
+  uint32_t aux_offset = 0;
+  uint32_t root_index_offset = 0;
+  uint32_t n_routes = 0;
+  // All auxiliary routes (regexp mode and sequential mode) in insertion
+  // order: the aux table's first n_aux_all entries; challenger ranges
+  // follow.
+  uint32_t n_aux_all = 0;
+  uint8_t ignore_case = 0;
+
+  template <typename T>
+  [[nodiscard]] const T* section(uint32_t offset) const noexcept {
+    return reinterpret_cast<const T*>(arena.data() + offset);
+  }
+};
+
+/** @private Result of the fast-path engine or of the sequential matcher. */
+struct engine_result {
+  using capture = url_pattern_list_match_result::capture;
+  int32_t route = -1;
+  uint32_t capture_count = 0;
+  // False when the input exceeded a fast-path limit and the caller must run
+  // the sequential fallback over the whole route set.
+  bool within_fast_path = true;
+  bool captures_truncated = false;
+  std::array<capture, url_pattern_list_limits::max_captures_per_route>
+      captures{};
+};
+
+/**
+ * @private
+ * Parses and compiles a set of pathname patterns (already base-URL
+ * processed). Routes that need the regex provider come back with
+ * route_record::regexp_component set to their ordinal in insertion order;
+ * the caller compiles those components and fills their group names.
+ */
+tl::expected<compiled_routes, errors> compile_pathname_patterns(
+    std::span<const std::string> patterns, bool ignore_case);
+
+/**
+ * @private
+ * Sequential reference matcher for one non-regexp route of the compiled set;
+ * matches any input (no fast-path limits) with the same semantics as the
+ * compiled engine. With `fold_input`, input bytes are ASCII case-folded on
+ * the fly (the compiled literals are already folded). On a match, fills
+ * `result` (route index is NOT set) and returns true.
+ */
+bool match_route_sequential(const compiled_routes& tables, uint32_t route,
+                            std::string_view pathname, bool fold_input,
+                            engine_result& result) noexcept;
+
+/**
+ * @private
+ * True when the bytes [p, p + n) hold no line terminator. A "*" segment
+ * compiles to "(.*)" in the URLPattern regexp, and "." in an ECMAScript
+ * regular expression does not match LF or CR, so a wildcard may not capture
+ * past one. Deliberately not inlined into the walk (it costs the static and
+ * ":param" paths, which never run it), and deliberately defined in
+ * url_pattern_list.cpp rather than here: MSVC's ada_never_inline carries no
+ * inline linkage, so a definition in this header is emitted in every
+ * translation unit.
+ */
+bool wildcard_tail_ok(const char* p, uint32_t n) noexcept;
+
+/**
+ * @private
+ * Cheap pre-check for a regexp-mode route before running the provider: the
+ * part of the route's segment shape that is certain (see the compiler's
+ * approximate_kind_sequence) must fit the pathname -- its anchored literal
+ * segments, and its exact segment count when every group is a ":name"
+ * segment wildcard. False proves the regular expression cannot match.
+ */
+bool match_regexp_shape(const compiled_routes& tables, uint32_t route,
+                        std::string_view pathname, bool fold_input) noexcept;
+
+/**
+ * @private
+ * True when route `a` (at insertion index `a_index`) outranks route `b` (at
+ * `b_index`): lexicographically smaller kind sequence, insertion order as the
+ * tiebreak.
+ */
+constexpr bool outranks(uint64_t a_sequence, uint32_t a_length, size_t a_index,
+                        uint64_t b_sequence, uint32_t b_length,
+                        size_t b_index) noexcept {
+  if (a_sequence != b_sequence) {
+    return a_sequence < b_sequence;
+  }
+  if (a_length != b_length) {
+    return a_length < b_length;
+  }
+  return a_index < b_index;
+}
+
+}  // namespace url_pattern_list_detail
+
+template <url_pattern_regex::regex_concept regex_provider>
+class url_pattern_list;
+
+/**
+ * @private
+ * url_pattern_list befriends these two specializations, so they have to be
+ * declared before it: a friend declaration that redeclares the function
+ * template instead is not matched by every compiler we support (Apple clang
+ * 15 rejects the resulting member access). The documented declarations are
+ * in implementation.h, next to parse_url_pattern, and carry the default
+ * arguments: this header includes url_pattern.h, which includes
+ * implementation.h, so those declarations are always seen first, and a
+ * function template may not gain default arguments in a later declaration.
+ */
+template <url_pattern_regex::regex_concept regex_provider>
+ada_warn_unused tl::expected<url_pattern_list<regex_provider>, errors>
+parse_url_pattern_list(std::span<const std::string_view> pathname_patterns,
+                       const std::string_view* base_url,
+                       const url_pattern_options* options);
+
+/** @private See above. */
+template <url_pattern_regex::regex_concept regex_provider>
+ada_warn_unused tl::expected<url_pattern_list<regex_provider>, errors>
+parse_url_pattern_list(std::span<const url_pattern<regex_provider>> patterns);
+
+/**
+ * @brief A compiled set of URLPattern pathname patterns with one-shot
+ * matching.
+ *
+ * Build once with ada::parse_url_pattern_list, then call match() per
+ * request. Matching within the fast-path limits is allocation-free and
+ * regex-free for routes written in the static / ":param" / "*" subset; other
+ * routes are matched through the regex provider (the same regex_search call
+ * url_pattern::exec makes) and still participate in the priority order.
+ *
+ * Match priority is specificity order, not registration order: routes are
+ * compared by their per-segment kind sequence (literal < ":param" < "*",
+ * lexicographically from the first segment), with insertion order breaking
+ * ties. This is the priority scheme of find-my-way (Fastify) and Express-
+ * style routers. Whether a standardized URLPatternList should instead use
+ * pure first-match-in-insertion-order semantics is an open question; the
+ * compiled representation supports either, and the priority rule is
+ * deliberately centralized in url_pattern_list_detail::outranks.
+ *
+ * Scope (v1): the pathname component only. Other URL components are treated
+ * as fully wildcarded; match() takes an already-extracted pathname (for
+ * example ada::url_aggregator::get_pathname()). Inputs are matched as given
+ * and are expected to be in canonical (percent-encoded) form; the pattern
+ * side is canonicalized by the URLPattern pattern parser at creation. The
+ * subset follows the URLPattern regexp it stands for: a ":param" segment
+ * ("[^/]+?") is one non-empty segment, and a "*" tail ("(.*)") matches any
+ * bytes except the line terminators LF and CR, which "." never matches.
+ *
+ * With url_pattern_options::ignore_case, regexp routes are compiled through
+ * the provider with the flag set (as url_pattern does), and the static /
+ * ":param" / "*" subset compares literal segments with ASCII case folding,
+ * which is what a case-insensitive regular expression does over the ASCII
+ * text of a canonical pathname.
+ *
+ * @tparam regex_provider The regex implementation used only for routes that
+ *         need URLPattern regexp semantics. Must satisfy
+ *         url_pattern_regex::regex_concept.
+ */
+template <url_pattern_regex::regex_concept regex_provider>
+class url_pattern_list {
+ public:
+  url_pattern_list() = default;
+
+  /**
+   * Matches a pathname against the set and returns the winning route with
+   * its captures (see url_pattern_list_match_result). The fast path is
+   * allocation-free; inputs beyond the fast-path limits are matched by the
+   * sequential fallback with identical semantics.
+   */
+  [[nodiscard]] url_pattern_list_match_result match(
+      std::string_view pathname) const;
+
+  /** Number of routes in the set. */
+  [[nodiscard]] size_t size() const noexcept { return patterns_.size(); }
+
+  /** The pathname pattern string the route at `route_index` was created
+   * from (after base URL processing, if a base URL was given). */
+  [[nodiscard]] std::string_view pattern(size_t route_index) const
+      ada_lifetime_bound {
+    return patterns_[route_index];
+  }
+
+  /**
+   * Capture group names of the route at `route_index`, in the order of
+   * url_pattern_list_match_result::captures / regexp_groups ("*" groups have
+   * numeric names, per URLPattern).
+   */
+  [[nodiscard]] const std::vector<std::string>& group_names(
+      size_t route_index) const ada_lifetime_bound {
+    return compiled_.group_names[route_index];
+  }
+
+  /** The ignore_case option the set was created with. */
+  [[nodiscard]] bool ignore_case() const noexcept {
+    return compiled_.ignore_case != 0;
+  }
+
+  friend tl::expected<url_pattern_list, errors>
+  parse_url_pattern_list<regex_provider>(
+      std::span<const std::string_view> pathname_patterns,
+      const std::string_view* base_url, const url_pattern_options* options);
+
+  friend tl::expected<url_pattern_list, errors> parse_url_pattern_list<
+      regex_provider>(std::span<const url_pattern<regex_provider>> patterns);
+
+ private:
+  /** @private Compiles the (already processed) pattern strings; the regexp
+   * components are then supplied by the caller in insertion order. */
+  static tl::expected<url_pattern_list, errors> create(
+      std::vector<std::string>&& pathname_patterns, bool ignore_case);
+
+  /** @private Tests one auxiliary route (sequential or regexp mode) and,
+   * when it matches and outranks `best`, replaces `best` with it. `probe`
+   * is the (possibly case-folded) pathname for the sequential matcher,
+   * `pathname` the original for the provider. */
+  void consider_route(
+      uint32_t route_index, std::string_view pathname, std::string_view probe,
+      bool fold_input, url_pattern_list_detail::engine_result& best,
+      std::vector<std::optional<std::string>>& best_groups) const;
+
+  /** @private The pattern strings, by route index. */
+  std::vector<std::string> patterns_{};
+  /** @private The compiled tables. */
+  url_pattern_list_detail::compiled_routes compiled_{};
+  /** @private Compiled pathname components of the regexp-mode routes, in
+   * insertion order. */
+  std::vector<url_pattern_component<regex_provider>> regexp_components_{};
+};
+
+}  // namespace ada
+#endif  // ADA_INCLUDE_URL_PATTERN
+#endif  // ADA_URL_PATTERN_LIST_H
+/* end file include/ada/url_pattern_list.h */
+/* begin file include/ada/url_pattern_list-inl.h */
+/**
+ * @file url_pattern_list-inl.h
+ * @brief The url_pattern_list matcher (inline) and the class template's
+ * member definitions.
+ *
+ * The walk over the compiled tables lives here, as ada_really_inline
+ * functions, so that it inlines into url_pattern_list::match; the route-set
+ * compiler that builds the tables is in its own translation unit
+ * (src/url_pattern_list.cpp) and is not part of the public headers.
+ */
+#ifndef ADA_URL_PATTERN_LIST_INL_H
+#define ADA_URL_PATTERN_LIST_INL_H
+
+
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#if ADA_NEON
+#include <arm_neon.h>
+#endif
+
+#if ADA_INCLUDE_URL_PATTERN
+namespace ada::url_pattern_list_detail {
+
+// ---- byte helpers ----------------------------------------------------------
+
+// Unaligned 8-byte little-endian load; all 8 bytes must be readable. The
+// byte-assembly fallback keeps big-endian targets correct (the compiler
+// lowers it to a single load plus byte swap).
+ada_really_inline uint64_t load8_le(const char* p) noexcept {
+  if constexpr (std::endian::native == std::endian::little) {
+    uint64_t x;
+    std::memcpy(&x, p, 8);
+    return x;
+  } else {
+    uint64_t x = 0;
+    for (uint32_t j = 0; j < 8; j++) {
+      x |= static_cast<uint64_t>(static_cast<uint8_t>(p[j])) << (8 * j);
+    }
+    return x;
+  }
+}
+
+// Bytes [0, n) of p packed little-endian, zero-padded; reads exactly n
+// bytes (n < 8). This is the byte-compare path for short tails.
+ada_really_inline uint64_t gather_le(const char* p, uint32_t n) noexcept {
+  uint64_t x = 0;
+  for (uint32_t j = 0; j < n; j++) {
+    x |= static_cast<uint64_t>(static_cast<uint8_t>(p[j])) << (8 * j);
+  }
+  return x;
+}
+
+// Mask selecting the low n bytes, 1 <= n <= 7.
+constexpr uint64_t low_bytes_mask(uint32_t n) noexcept {
+  return ~0ull >> (64 - 8 * n);
+}
+
+// ASCII case folding of n bytes from src into dst (the compiler vectorizes
+// this loop). Only ASCII letters change: canonical pathnames are ASCII, and
+// this is what a case-insensitive regular expression does over them.
+inline void ascii_fold(const char* src, uint32_t n, char* dst) noexcept {
+  for (uint32_t i = 0; i < n; i++) {
+    const uint8_t c = static_cast<uint8_t>(src[i]);
+    dst[i] = static_cast<char>(c | ((c >= 'A' && c <= 'Z') ? 0x20u : 0u));
+  }
+}
+
+// ---- witness machinery -----------------------------------------------------
+// Projection dispatch for wide trie nodes. A witness id names a feature of a
+// byte string:
+//   0..7   the byte at absolute offset id           (0 when out of range)
+//   8..15  the byte at offset id-8 counted from the end
+// A projection is three witness bytes plus the length packed into one
+// uint64; a perfect multiplier turns it into a slot index. Builder and
+// matcher call the same accessors and the same packing, so a slot table
+// cannot disagree with the gather that reads it.
+
+constexpr uint8_t length_byte(uint32_t len) noexcept {
+  return len < 255u ? static_cast<uint8_t>(len) : static_cast<uint8_t>(255);
+}
+
+constexpr uint8_t witness_byte(const char* p, uint32_t len,
+                               uint8_t id) noexcept {  // ids 0..15
+  uint32_t o = id & 7u;
+  bool in = o < len;
+  uint32_t pos = (id & 8u) ? len - 1u - o : o;  // wraps when !in; masked then
+  pos = in ? pos : 0u;
+  uint8_t v = len ? static_cast<uint8_t>(p[pos]) : static_cast<uint8_t>(0);
+  return in ? v : static_cast<uint8_t>(0);
+}
+
+constexpr uint64_t pack_projection(uint8_t f0, uint8_t f1, uint8_t f2,
+                                   uint8_t f3) noexcept {
+  return (static_cast<uint64_t>(f0) << 24) | (static_cast<uint64_t>(f1) << 16) |
+         (static_cast<uint64_t>(f2) << 8) | static_cast<uint64_t>(f3);
+}
+
+// Perfect-multiplier slot index; b <= 12 everywhere, so the shift is in
+// range and the product needs no modulus.
+constexpr uint64_t slot_of(uint64_t proj, uint64_t multiplier,
+                           uint8_t b) noexcept {
+  return (proj * multiplier) >> (64 - b);
+}
+
+// Fixed-shape projection of one string: always 3 witness bytes plus the
+// length. Duplicated ids add no information but keep the gather uniform.
+constexpr uint64_t project(const char* p, uint32_t len,
+                           uint16_t plan) noexcept {
+  return pack_projection(
+      witness_byte(p, len, static_cast<uint8_t>(plan & 15u)),
+      witness_byte(p, len, static_cast<uint8_t>((plan >> 4) & 15u)),
+      witness_byte(p, len, static_cast<uint8_t>((plan >> 8) & 15u)),
+      length_byte(len));
+}
+
+// ---- segment scan ----------------------------------------------------------
+
+// Splits the pathname into segments in one pass, in place: only segment
+// starts are recorded, with a sentinel soff[nseg] = ulen + 1 so that
+// seg_len(i) == soff[i + 1] - soff[i] - 1. Returns the segment count, or 0
+// when the input has more than max_fast_path_segments segments (the caller
+// falls back to the sequential matcher). Requires ulen >= 1 and
+// url[0] == '/'.
+//
+// Two implementations with the same contract: the portable SWAR scan (8
+// bytes per step, an exact zero-byte test on x ^ '/'-fill with no false
+// positives, bytes >= 0x80 included, and a byte-exact partial load for the
+// tail, so the input is never over-read), and on AArch64 a NEON scan for
+// inputs of 16 bytes or more (16 bytes per step, the '/' compare narrowed
+// to one nibble per byte, the last block overlapping the previous one so
+// the input is never over-read). The 1k+ pathname benchmark in the PR
+// discussion is what keeps the NEON scan: it is faster at every length and
+// 3-4x faster past 1 KB.
+struct segment_emitter {
+  uint16_t* soff;
+  uint32_t nseg = 0;
+  uint32_t start = 1;
+  // One segment start per set bit of `lanes`; a lane is 1 << shift bits
+  // wide (8 for the SWAR masks, 4 for the NEON nibble masks).
+  ada_really_inline bool emit(uint64_t lanes, uint32_t base,
+                              unsigned shift) noexcept {
+    using url_pattern_list_limits::max_fast_path_segments;
+    while (lanes) {
+      const uint32_t pos =
+          base + (static_cast<uint32_t>(std::countr_zero(lanes)) >> shift);
+      if (nseg >= max_fast_path_segments) {
+        return false;
+      }
+      soff[nseg++] = static_cast<uint16_t>(start);
+      start = pos + 1;
+      lanes &= lanes - 1;
+    }
+    return true;
+  }
+  ada_really_inline uint32_t finish(uint32_t ulen) noexcept {
+    using url_pattern_list_limits::max_fast_path_segments;
+    if (nseg >= max_fast_path_segments) {
+      return 0;
+    }
+    soff[nseg++] = static_cast<uint16_t>(start);
+    soff[nseg] = static_cast<uint16_t>(ulen + 1);  // sentinel
+    return nseg;
+  }
+};
+
+ada_really_inline uint32_t scan_segments_swar(const char* url, uint32_t ulen,
+                                              uint16_t* soff) noexcept {
+  constexpr uint64_t slashes = 0x2F2F2F2F2F2F2F2Full;
+  constexpr uint64_t low7 = 0x7F7F7F7F7F7F7F7Full;
+  // Bit 7 of every byte of x that is zero, exactly: (b & 0x7F) + 0x7F has
+  // bit 7 set iff the low bits are non-zero, b itself has it set iff b is
+  // >= 0x80, and no lane can carry into its neighbour.
+  const auto zero_lanes = [](uint64_t x) noexcept {
+    return ~(((x & low7) + low7) | x | low7);
+  };
+  segment_emitter out{soff};
+  uint32_t i = 1;
+  for (; i + 8 <= ulen; i += 8) {
+    const uint64_t lanes = zero_lanes(load8_le(url + i) ^ slashes);
+    if (lanes != 0 && !out.emit(lanes, i, 3)) {
+      return 0;
+    }
+  }
+  if (i < ulen) {  // tail of 1..7 bytes: zero padding is never a '/'
+    const uint64_t lanes = zero_lanes(gather_le(url + i, ulen - i) ^ slashes);
+    if (lanes != 0 && !out.emit(lanes, i, 3)) {
+      return 0;
+    }
+  }
+  return out.finish(ulen);
+}
+
+#if ADA_NEON
+ada_really_inline uint32_t scan_segments_neon(const char* url, uint32_t ulen,
+                                              uint16_t* soff) noexcept {
+  // Requires ulen >= 16.
+  const uint8x16_t slash = vdupq_n_u8('/');
+  // One bit per byte lane that holds a '/': compare, narrow each 16-bit
+  // pair to its high nibble, keep bit 0 of every nibble.
+  const auto slash_lanes = [&](const char* p) noexcept {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p));
+    const uint64_t nibbles =
+        vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(
+                          vreinterpretq_u16_u8(vceqq_u8(v, slash)), 4)),
+                      0);
+    return nibbles & 0x1111111111111111ull;
+  };
+  segment_emitter out{soff};
+  uint32_t i = 0;
+  for (; i + 16 <= ulen; i += 16) {
+    uint64_t lanes = slash_lanes(url + i);
+    if (i == 0) {
+      lanes &= ~0xFull;  // the leading '/' is not a separator
+    }
+    if (lanes != 0 && !out.emit(lanes, i, 2)) {
+      return 0;
+    }
+  }
+  if (i < ulen) {  // overlapped last block: drop the lanes already scanned
+    const uint32_t off = ulen - 16;
+    const uint64_t lanes = slash_lanes(url + off) & (~0ull << ((i - off) * 4));
+    if (lanes != 0 && !out.emit(lanes, off, 2)) {
+      return 0;
+    }
+  }
+  return out.finish(ulen);
+}
+#endif  // ADA_NEON
+
+ada_really_inline uint32_t scan_segments(const char* url, uint32_t ulen,
+                                         uint16_t* soff) noexcept {
+#if ADA_NEON
+  if (ulen >= 16) {
+    return scan_segments_neon(url, ulen, soff);
+  }
+#endif
+  return scan_segments_swar(url, ulen, soff);
+}
+
+// ---- verify / dispatch -----------------------------------------------------
+
+// One input segment prepared for dispatch: its bytes, its length, and how
+// many bytes are readable from p (to the end of the pathname).
+struct segment_ref {
+  const char* p;
+  uint32_t len;
+  uint32_t avail;
+};
+
+// Segment-vs-edge compare. Keys of 8..16 bytes verify from two whole-word
+// loads inside the segment; shorter keys from one masked load when the
+// input has 8 readable bytes, else from a byte gather (short tails such as
+// "42" or "me"); longer keys through memcmp against the blob. An empty key
+// (a pattern such as "/users/") matches exactly the empty segment.
+ada_really_inline bool verify_edge(const edge_record& e, const segment_ref& s,
+                                   const char* blob) noexcept {
+  const uint32_t len = s.len;
+  if (len != e.key_length) {
+    return false;
+  }
+  if (len == 0) {
+    return true;
+  }
+  if (len > 16) {
+    return std::memcmp(s.p, blob + e.key_offset, len) == 0;
+  }
+  if (len >= 8) {
+    return ((load8_le(s.p) ^ e.prefix) |
+            (load8_le(s.p + len - 8) ^ e.suffix)) == 0;
+  }
+  const uint64_t x = s.avail >= 8 ? (load8_le(s.p) & low_bytes_mask(len))
+                                  : gather_le(s.p, len);
+  return x == e.prefix;
+}
+
+// The typed view of the arena the walk reads; derived once per match.
+struct table_view {
+  const node_record* nodes;
+  const hash_record* hashes;
+  const edge_record* edges;
+  const uint8_t* slots;
+  const char* blob;
+  const uint16_t* root_index;
+};
+
+ada_really_inline table_view view_of(const compiled_routes& r) noexcept {
+  return table_view{r.section<node_record>(r.nodes_offset),
+                    r.section<hash_record>(r.hashes_offset),
+                    r.section<edge_record>(r.edges_offset),
+                    r.section<uint8_t>(r.slots_offset),
+                    r.section<char>(r.blob_offset),
+                    r.section<uint16_t>(r.root_index_offset)};
+}
+
+// Static-child dispatch: returns the child ordinal within the node or -1.
+// Correctness never depends on the projection or the index: the candidate
+// is always confirmed by a full segment compare, so a bad table can only
+// cost time, never change an answer.
+ada_really_inline int32_t dispatch_static(const table_view& t,
+                                          const node_record& nd,
+                                          const segment_ref& s) noexcept {
+  const edge_record* e = t.edges + nd.first_child;
+  switch (nd.dispatch) {
+    case 0:
+      return -1;
+    case 1: {  // direct: up to 8 compares, each gated by the key length
+      for (uint32_t j = 0; j < nd.n_static; j++) {
+        if (verify_edge(e[j], s, t.blob)) {
+          return static_cast<int32_t>(j);
+        }
+      }
+      return -1;
+    }
+    case 2: {  // projection: gather -> multiply -> slot -> verify
+      const hash_record& h = t.hashes[nd.hash_index];
+      const uint64_t proj = project(s.p, s.len, h.witness_plan);
+      const uint8_t ord =
+          t.slots[h.slot_base + slot_of(proj, h.multiplier, h.slot_bits)];
+      if (ord == 0xFF) {
+        return -1;
+      }
+      return verify_edge(e[ord], s, t.blob) ? static_cast<int32_t>(ord) : -1;
+    }
+    case 4: {  // root first-byte index: jump to the run of children that
+               // share the segment's first byte (children are sorted by it)
+      if (s.len == 0) {
+        return -1;  // no first byte; an indexed root has no empty key
+      }
+      const uint8_t b = static_cast<uint8_t>(s.p[0]);
+      uint32_t j = t.root_index[b];
+      if (j == 0xFFFF) {
+        return -1;
+      }
+      for (; j < nd.n_static && static_cast<uint8_t>(e[j].prefix & 0xFFu) == b;
+           j++) {
+        if (verify_edge(e[j], s, t.blob)) {
+          return static_cast<int32_t>(j);
+        }
+      }
+      return -1;
+    }
+    default: {  // linear demotion rung (also carries fanout > 254)
+      for (uint32_t j = 0; j < nd.n_static; j++) {
+        if (verify_edge(e[j], s, t.blob)) {
+          return static_cast<int32_t>(j);
+        }
+      }
+      return -1;
+    }
+  }
+}
+
+// ---- the match residual ----------------------------------------------------
+
+// Matches `pathname` against the compiled tables. When the input is out of
+// the fast-path contract, returns with within_fast_path == false and no
+// answer; the caller falls back to the sequential matcher.
+ada_really_inline void match_compiled(const compiled_routes& r, const char* url,
+                                      uint32_t ulen,
+                                      engine_result& out) noexcept {
+  using url_pattern_list_limits::max_fast_path_pathname_length;
+  using url_pattern_list_limits::max_fast_path_segments;
+  out = engine_result{};
+  if (ulen == 0 || url[0] != '/' || ulen > max_fast_path_pathname_length) {
+    out.within_fast_path = false;  // the sequential fallback decides
+    return;
+  }
+  const table_view t = view_of(r);
+  const route_record* routes = r.section<route_record>(r.routes_offset);
+
+  // Segment scan; overflow means the input is beyond the fast path.
+  uint16_t soff[max_fast_path_segments + 1];
+  const uint32_t nseg = scan_segments(url, ulen, soff);
+  if (nseg == 0) {
+    out.within_fast_path = false;
+    return;
+  }
+  const auto seg_len = [&](uint32_t i) {
+    return static_cast<uint32_t>(soff[i + 1]) - soff[i] - 1u;
+  };
+  const auto seg_ref = [&](uint32_t i) {
+    const uint32_t off = soff[i];
+    return segment_ref{url + off, seg_len(i), ulen - off};
+  };
+
+  // Trie walk with an explicit bounded backtrack stack. Every node offers
+  // the same three alternatives in the compiled priority order (static
+  // child, param child, wildcard); a backtrack record stores the resume
+  // point, and a record is pushed only when the node still has an untried
+  // alternative, so the stack never exceeds the walk depth. Edges encoded
+  // as -2 - route are pure-leaf shortcuts.
+  enum alternative : uint16_t {
+    alt_static = 0,
+    alt_param = 1,
+    alt_wild = 2,
+    alt_none = 3
+  };
+  struct backtrack {
+    int32_t node;
+    uint16_t i;
+    uint16_t resume;
+  };
+  backtrack stack[max_fast_path_segments + 1];
+  uint32_t sp = 0;
+  int32_t node = 0;
+  uint32_t i = 0;
+  uint32_t alt = alt_static;
+  int32_t route = -1;
+  uint32_t wild_from = 0;
+  bool wild = false;
+  for (;;) {
+    const node_record& nd = t.nodes[static_cast<size_t>(node)];
+    if (alt == alt_static) {
+      if (i == nseg) {
+        if (nd.terminal_route >= 0) {
+          route = nd.terminal_route;
+          break;
+        }
+        alt = alt_none;
+      } else {
+        const int32_t ord = dispatch_static(t, nd, seg_ref(i));
+        if (ord >= 0) {
+          const int32_t nxt = t.edges[static_cast<size_t>(nd.first_child) +
+                                      static_cast<size_t>(ord)]
+                                  .node;
+          if (nxt >= 0) {
+            if (nd.has_alternative) {
+              stack[sp++] = {node, static_cast<uint16_t>(i), alt_param};
+            }
+            node = nxt;
+            i++;
+            continue;
+          }
+          // Pure-leaf shortcut.
+          if (i + 1 == nseg) {
+            route = -2 - nxt;
+            break;
+          }
+          alt = alt_param;  // dead end: fall through to this node's fallbacks
+        } else {
+          alt = alt_param;
+        }
+      }
+    }
+    if (alt == alt_param) {
+      const int32_t pc = nd.param_child;
+      if (pc != -1 && seg_len(i) > 0) {
+        if (pc >= 0) {
+          if (nd.wild_route >= 0) {
+            stack[sp++] = {node, static_cast<uint16_t>(i), alt_wild};
+          }
+          node = pc;
+          i++;
+          alt = alt_static;
+          continue;
+        }
+        // Pure-leaf param shortcut.
+        if (i + 1 == nseg) {
+          route = -2 - pc;
+          break;
+        }
+        alt = alt_wild;  // only the wildcard remains here
+      } else {
+        alt = alt_wild;
+      }
+    }
+    if (alt == alt_wild) {
+      if (nd.wild_route >= 0 &&
+          wildcard_tail_ok(url + soff[i], ulen - soff[i])) {
+        route = nd.wild_route;
+        wild_from = i;
+        wild = true;
+        break;
+      }
+      // No alternative left at this node: resume from the backtrack stack
+      // (alt is overwritten by the popped record).
+    }
+    if (sp == 0) {
+      break;  // nothing to resume: miss
+    }
+    --sp;
+    node = stack[sp].node;
+    i = stack[sp].i;
+    alt = stack[sp].resume;
+  }
+
+  out.route = route;
+  if (route >= 0) {  // capture extraction: params first, wildcard tail last
+    const route_record& rm = routes[static_cast<size_t>(route)];
+    uint32_t nc = 0;
+    for (uint32_t k = 0; k < rm.n_params; k++) {
+      const uint32_t p = rm.param_positions[k];
+      out.captures[nc++] = {soff[p], seg_len(p)};
+    }
+    if (wild) {
+      out.captures[nc++] = {soff[wild_from], ulen - soff[wild_from]};
+    }
+    out.capture_count = nc;
+  }
+}
+
+}  // namespace ada::url_pattern_list_detail
+
+namespace ada {
+
+template <url_pattern_regex::regex_concept regex_provider>
+tl::expected<url_pattern_list<regex_provider>, errors>
+url_pattern_list<regex_provider>::create(
+    std::vector<std::string>&& pathname_patterns, bool ignore_case) {
+  url_pattern_list list{};
+  list.patterns_ = std::move(pathname_patterns);
+  auto compiled = url_pattern_list_detail::compile_pathname_patterns(
+      list.patterns_, ignore_case);
+  if (!compiled) {
+    return tl::unexpected(compiled.error());
+  }
+  list.compiled_ = std::move(*compiled);
+  return list;
+}
+
+template <url_pattern_regex::regex_concept regex_provider>
+void url_pattern_list<regex_provider>::consider_route(
+    uint32_t route_index, std::string_view pathname, std::string_view probe,
+    bool fold_input, url_pattern_list_detail::engine_result& best,
+    std::vector<std::optional<std::string>>& best_groups) const {
+  namespace detail = url_pattern_list_detail;
+  const detail::route_record* routes =
+      compiled_.section<detail::route_record>(compiled_.routes_offset);
+  const detail::route_record& candidate = routes[route_index];
+  // Only test candidates that would outrank the current best.
+  if (best.route >= 0) {
+    const detail::route_record& current =
+        routes[static_cast<size_t>(best.route)];
+    if (!detail::outranks(candidate.kind_sequence, candidate.kind_length,
+                          route_index, current.kind_sequence,
+                          current.kind_length,
+                          static_cast<size_t>(best.route))) {
+      return;
+    }
+  }
+  if (candidate.mode == detail::route_mode::regexp) {
+    // A route whose certain segment shape does not fit the input cannot
+    // match at all: skip the provider.
+    if (!detail::match_regexp_shape(compiled_, route_index, probe,
+                                    fold_input)) {
+      return;
+    }
+    // URLPattern's own test/exec split: regex_match answers yes/no (this is
+    // what rejects a non-matching route cheaply; a regex_search miss can
+    // cost a scan over every start position), and regex_search then
+    // produces the group values exactly as url_pattern::exec does.
+    const url_pattern_component<regex_provider>& component =
+        regexp_components_[static_cast<size_t>(candidate.regexp_component)];
+    if (!component.fast_test(pathname)) {
+      return;
+    }
+    auto groups = component.fast_match(pathname);
+    if (groups) {
+      best = detail::engine_result{};
+      best.route = static_cast<int32_t>(route_index);
+      best_groups = std::move(*groups);
+    }
+  } else {
+    detail::engine_result scratch{};
+    if (detail::match_route_sequential(compiled_, route_index, probe,
+                                       fold_input, scratch)) {
+      scratch.route = static_cast<int32_t>(route_index);
+      best = scratch;
+      best_groups.clear();
+    }
+  }
+}
+
+template <url_pattern_regex::regex_concept regex_provider>
+url_pattern_list_match_result url_pattern_list<regex_provider>::match(
+    std::string_view pathname) const {
+  namespace detail = url_pattern_list_detail;
+  using url_pattern_list_limits::max_fast_path_pathname_length;
+  // A default-constructed list (or one compiled from no routes) has no
+  // tables. Walking them would dereference section pointers into an empty
+  // arena.
+  if (patterns_.empty() || compiled_.arena.empty()) {
+    return {};
+  }
+  // With ignore_case the compiled literals are ASCII-folded, so the fast
+  // path probes a folded copy of the input (offsets are unchanged, so the
+  // captures still slice the original). Inputs beyond the fast-path length
+  // are folded on the fly by the sequential matcher instead.
+  char folded[max_fast_path_pathname_length];
+  std::string_view probe = pathname;
+  bool fold_input = false;
+  if (compiled_.ignore_case) {
+    if (pathname.size() <= max_fast_path_pathname_length) {
+      detail::ascii_fold(pathname.data(),
+                         static_cast<uint32_t>(pathname.size()), folded);
+      probe = std::string_view(folded, pathname.size());
+    } else {
+      fold_input = true;
+    }
+  }
+  detail::engine_result best{};
+  std::vector<std::optional<std::string>> best_groups{};
+  detail::match_compiled(compiled_, probe.data(),
+                         static_cast<uint32_t>(probe.size()), best);
+  const uint32_t* aux = compiled_.section<uint32_t>(compiled_.aux_offset);
+  if (!best.within_fast_path) {
+    // The input exceeds a fast-path limit (length, segment count, or no
+    // leading '/'): the sequential fallback matches every route with
+    // identical priority semantics.
+    best = detail::engine_result{};
+    for (size_t i = 0; i < patterns_.size(); i++) {
+      consider_route(static_cast<uint32_t>(i), pathname, probe, fold_input,
+                     best, best_groups);
+    }
+  } else if (best.route >= 0) {
+    // A fast-path winner is final except for the auxiliary routes recorded
+    // at creation as able to outrank it (usually none).
+    const detail::route_record& winner =
+        compiled_.section<detail::route_record>(
+            compiled_.routes_offset)[static_cast<size_t>(best.route)];
+    for (uint32_t k = 0; k < winner.challenger_count; k++) {
+      consider_route(aux[winner.challenger_first + k], pathname, probe,
+                     fold_input, best, best_groups);
+    }
+  } else {
+    // A fast-path miss: any auxiliary route may still match.
+    for (uint32_t k = 0; k < compiled_.n_aux_all; k++) {
+      consider_route(aux[k], pathname, probe, fold_input, best, best_groups);
+    }
+  }
+  url_pattern_list_match_result result{};
+  result.route_index = best.route;
+  if (best.route >= 0) {
+    const detail::route_record& winner =
+        compiled_.section<detail::route_record>(
+            compiled_.routes_offset)[static_cast<size_t>(best.route)];
+    if (winner.mode == detail::route_mode::regexp) {
+      result.regexp_route = true;
+      result.regexp_groups = std::move(best_groups);
+    } else {
+      result.capture_count = best.capture_count;
+      result.captures_truncated = best.captures_truncated;
+      result.captures = best.captures;
+    }
+  }
+  return result;
+}
+
+}  // namespace ada
+#endif  // ADA_INCLUDE_URL_PATTERN
+#endif  // ADA_URL_PATTERN_LIST_INL_H
+/* end file include/ada/url_pattern_list-inl.h */
 
 // Public API
 /* begin file include/ada/ada_version.h */
@@ -11228,14 +13180,14 @@ constructor_string_parser<regex_provider>::parse(std::string_view input) {
 #ifndef ADA_ADA_VERSION_H
 #define ADA_ADA_VERSION_H
 
-#define ADA_VERSION "3.4.3"
+#define ADA_VERSION "4.1.1"
 
 namespace ada {
 
 enum {
-  ADA_VERSION_MAJOR = 3,
-  ADA_VERSION_MINOR = 4,
-  ADA_VERSION_REVISION = 3,
+  ADA_VERSION_MAJOR = 4,
+  ADA_VERSION_MINOR = 1,
+  ADA_VERSION_REVISION = 1,
 };
 
 }  // namespace ada
@@ -11251,8 +13203,13 @@ enum {
 
 
 
-#include <variant>
+#include <cstddef>
+#include <span>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace ada {
 
@@ -11264,6 +13221,94 @@ parse_url_pattern(std::variant<std::string_view, url_pattern_init>&& input,
                   const url_pattern_options* options) {
   return parser::parse_url_pattern_impl<regex_provider>(std::move(input),
                                                         base_url, options);
+}
+
+template <url_pattern_regex::regex_concept regex_provider>
+ada_warn_unused tl::expected<url_pattern_list<regex_provider>, errors>
+parse_url_pattern_list(std::span<const std::string_view> pathname_patterns,
+                       const std::string_view* base_url,
+                       const url_pattern_options* options) {
+  std::vector<std::string> processed;
+  processed.reserve(pathname_patterns.size());
+  for (const std::string_view pattern : pathname_patterns) {
+    if (base_url == nullptr) {
+      processed.emplace_back(pattern);
+      continue;
+    }
+    // With a base URL, each pattern is processed exactly as the pathname of
+    // a URLPatternInit would be: a relative pattern is resolved against the
+    // base URL's path (and an unparsable base URL is a type error).
+    url_pattern_init init{};
+    init.pathname = std::string(pattern);
+    init.base_url = std::string(*base_url);
+    auto result = url_pattern_init::process(
+        init, url_pattern_init::process_type::pattern);
+    if (!result) {
+      return tl::unexpected(result.error());
+    }
+    processed.push_back(std::move(result->pathname).value_or(std::string{}));
+  }
+  const bool ignore_case = options != nullptr && options->ignore_case;
+  auto list = url_pattern_list<regex_provider>::create(std::move(processed),
+                                                       ignore_case);
+  if (!list) {
+    return list;
+  }
+  // Routes outside the static/":param"/"*" subset are compiled as a
+  // URLPattern pathname component through the provider, with the same
+  // options parse_url_pattern would use (ignore_case included).
+  auto compile_options = url_pattern_compile_component_options::PATHNAME;
+  compile_options.ignore_case = ignore_case;
+  const url_pattern_list_detail::route_record* routes =
+      list->compiled_.template section<url_pattern_list_detail::route_record>(
+          list->compiled_.routes_offset);
+  for (size_t i = 0; i < list->patterns_.size(); i++) {
+    if (routes[i].regexp_component < 0) {
+      continue;
+    }
+    auto component = url_pattern_component<regex_provider>::compile(
+        list->patterns_[i], url_pattern_helpers::canonicalize_pathname,
+        compile_options);
+    if (!component) {
+      return tl::unexpected(component.error());
+    }
+    list->compiled_.group_names[i] = component->group_name_list;
+    list->regexp_components_.push_back(std::move(*component));
+  }
+  return list;
+}
+
+template <url_pattern_regex::regex_concept regex_provider>
+ada_warn_unused tl::expected<url_pattern_list<regex_provider>, errors>
+parse_url_pattern_list(std::span<const url_pattern<regex_provider>> patterns) {
+  std::vector<std::string> texts;
+  texts.reserve(patterns.size());
+  const bool ignore_case = !patterns.empty() && patterns[0].ignore_case();
+  for (const url_pattern<regex_provider>& pattern : patterns) {
+    if (pattern.ignore_case() != ignore_case) {
+      return tl::unexpected(errors::type_error);  // one flag per list
+    }
+    texts.emplace_back(pattern.get_pathname());
+  }
+  auto list =
+      url_pattern_list<regex_provider>::create(std::move(texts), ignore_case);
+  if (!list) {
+    return list;
+  }
+  // Routes outside the subset reuse the pattern's already compiled pathname
+  // component: no second create_instance through the provider.
+  const url_pattern_list_detail::route_record* routes =
+      list->compiled_.template section<url_pattern_list_detail::route_record>(
+          list->compiled_.routes_offset);
+  for (size_t i = 0; i < patterns.size(); i++) {
+    if (routes[i].regexp_component < 0) {
+      continue;
+    }
+    list->compiled_.group_names[i] =
+        patterns[i].pathname_component.group_name_list;
+    list->regexp_components_.push_back(patterns[i].pathname_component);
+  }
+  return list;
 }
 #endif  // ADA_INCLUDE_URL_PATTERN
 

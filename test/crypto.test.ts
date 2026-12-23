@@ -1036,7 +1036,7 @@ describe('SubtleCrypto.wrapKey() / unwrapKey()', () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Specification details. `pnpm test:webcrypto:wpt` runs the full official suite.
+// Specification details. `pnpm test:wpt crypto` runs the full official suite.
 // Section numbers refer to https://w3c.github.io/webcrypto/
 // ═══════════════════════════════════════════════════════════════════════════════
 

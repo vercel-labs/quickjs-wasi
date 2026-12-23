@@ -35,10 +35,17 @@ const vm = await QuickJS.create({
 - Replacement mode (default): invalid sequences produce U+FFFD
 - All UTF-8 label aliases: `utf-8`, `utf8`, `unicode-1-1-utf-8`, etc.
 - All UTF-16 label aliases: `utf-16le`, `utf-16`, `utf-16be`, `ucs-2`, etc.
-- Unsupported encoding labels throw `RangeError`
+- Other labels throw `RangeError`, including the legacy encodings in the standard such as `windows-1252` and `shift_jis`
 
 ## Building
 
 ```bash
 make  # builds quickjs.wasm and extensions/encoding/encoding.so
+```
+
+## Testing
+
+```bash
+pnpm run build
+pnpm test:wpt encoding  # official web-platform-tests, fetched on first use
 ```

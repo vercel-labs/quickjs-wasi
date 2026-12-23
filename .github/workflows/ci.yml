@@ -103,6 +103,5 @@ jobs:
       - name: Run WASM tests
         run: pnpm test --project ${{ matrix.extension }}
 
-      - name: Run the official Web Crypto tests
-        if: matrix.extension == 'crypto'
-        run: pnpm test:webcrypto:wpt
+      - name: Run the official web-platform-tests
+        run: pnpm test:wpt ${{ matrix.extension }}

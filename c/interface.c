@@ -635,6 +635,7 @@ void qjs_set_max_stack_size(size_t size) {
 /* Defined in quickjs-checkpoint.c */
 int JS_UnwindStack(JSRuntime *rt, void *frame);
 bool JS_IsStackOverflow(JSRuntime *rt);
+bool JS_IsLengthTracking(JSValueConst view);
 
 /* When a host exception passes through WebAssembly, for example because the
  * host ran out of stack, no native cleanup runs. The host remembers the frame
@@ -652,6 +653,11 @@ int qjs_unwind(void *frame) {
 __attribute__((export_name("qjs_is_stack_overflow")))
 int qjs_is_stack_overflow(void) {
     return rt && JS_IsStackOverflow(rt);
+}
+
+__attribute__((export_name("qjs_is_length_tracking")))
+int qjs_is_length_tracking(JSValue *view) {
+    return JS_IsLengthTracking(*view);
 }
 
 __attribute__((export_name("qjs_run_gc")))

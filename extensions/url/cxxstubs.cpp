@@ -31,6 +31,10 @@ void* operator new[](size_t size) {
     return p;
 }
 
+void* operator new[](size_t size, const std::nothrow_t&) noexcept {
+    return malloc(size);
+}
+
 void operator delete(void* p) noexcept {
     free(p);
 }
@@ -46,6 +50,11 @@ void operator delete[](void* p) noexcept {
 /* ---- __cxa_atexit ---- */
 extern "C" int __cxa_atexit(void (*)(void*), void*, void*) {
     return 0;
+}
+
+/* ---- __cxa_pure_virtual ---- */
+extern "C" void __cxa_pure_virtual() {
+    __builtin_trap();
 }
 
 /* ---- __assert_fail ---- */

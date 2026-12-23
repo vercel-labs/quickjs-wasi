@@ -216,6 +216,30 @@ describe('checkpoint parity with uninterrupted execution and full snapshots', ()
       expected: { calls: ['?page=2'], result: ['€', 3] },
     },
     {
+      name: 'a URL linked to its search params, and live iterators',
+      script: `
+        (async () => {
+          const url = new URL('https://example.org/?page=1&sort=up');
+          const { searchParams } = url;
+          const params = searchParams.entries();
+          const headers = new Headers({ a: '1', c: '3' });
+          const names = headers.keys();
+          record([params.next().value, names.next().value]);
+          searchParams.set('page', String(await gate.promise));
+          searchParams.append('new', 'yes');
+          headers.append('b', '2');
+          record([url.searchParams === searchParams, url.search]);
+          url.search = '?replaced=1&also=2';
+          state.result = [[...params], [...names], String(searchParams),
+            String(params), Object.getPrototypeOf(params) === Object.getPrototypeOf(searchParams.keys())];
+        })();
+      `,
+      expected: {
+        calls: [[['page', '1'], 'a'], [true, '?page=2&sort=up&new=yes']],
+        result: [[['also', '2']], ['b', 'c'], 'replaced=1&also=2', '[object URLSearchParams Iterator]', true],
+      },
+    },
+    {
       name: 'UTF-8 decoders after a truncated sequence is flushed',
       script: `
         (async () => {

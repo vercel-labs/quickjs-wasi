@@ -572,3 +572,27 @@ describe('TextEncoder + TextDecoder round-trip', () => {
     expect(result).toBe('');
   });
 });
+
+// The official tests cover the specification: `pnpm test:wpt encoding`.
+describe('buffers detached during a conversion', () => {
+  it('encodeInto() does not write to the freed buffer', async () => {
+    expect(await evalJSON(`(() => {
+      const destination = new Uint8Array(4096);
+      let reused;
+      const source = { toString() {
+        destination.buffer.transfer(0);
+        reused = new Uint8Array(4096);
+        return 'overwritten';
+      } };
+      const result = new TextEncoder().encodeInto(source, destination);
+      return [result, reused.every((byte) => byte === 0)];
+    })()`)).toEqual([{ read: 0, written: 0 }, true]);
+  });
+
+  it('decode() reads nothing', async () => {
+    expect(await evalStr(`
+      const input = new Uint8Array(4096).fill(97);
+      new TextDecoder().decode(input, { get stream() { input.buffer.transfer(0); return false; } })
+    `)).toBe('');
+  });
+});
