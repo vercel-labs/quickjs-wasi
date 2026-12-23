@@ -433,3 +433,15 @@ describe('structuredClone shared references', () => {
     expect(r.differentFromOriginal).toBe(true);
   });
 });
+
+describe('structuredClone recursion', () => {
+  it('throws a catchable RangeError for deeply nested values', async () => {
+    expect(await evalStr(`
+      let nested = [];
+      for (let i = 0; i < 100000; i++) nested = [nested];
+      let name;
+      try { structuredClone(nested); } catch (error) { name = error.name; }
+      name;
+    `)).toBe('RangeError');
+  });
+});
