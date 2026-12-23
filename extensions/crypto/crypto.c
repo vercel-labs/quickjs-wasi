@@ -15,7 +15,7 @@
 
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 
-#include "../intrinsics.h"
+#include "../webidl.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -284,7 +284,6 @@ static JSValue bytes_to_array_buffer(JSContext *ctx, Bytes *bytes) {
  * ================================================================ */
 
 static JSValue dataview_buffer = JS_UNDEFINED;
-static JSAtom iterator_atom;
 
 /* BufferSource without [AllowShared] */
 static int is_buffer_source(JSContext *ctx, JSValueConst value) {
@@ -362,68 +361,21 @@ static JSValue to_algorithm_identifier(JSContext *ctx, JSValueConst value) {
     return JS_IsObject(value) ? JS_DupValue(ctx, value) : JS_ToString(ctx, value);
 }
 
-typedef int ItemCallback(JSContext *ctx, JSValueConst item, void *opaque);
-
 /* sequence<T>. A native array was built by JSON parsing, so the guest's
  * iteration protocol must not run on it. */
 static int convert_sequence(JSContext *ctx, JSValueConst value, int native,
-                            ItemCallback *callback, void *opaque) {
-    if (!JS_IsObject(value)) return type_error(ctx, "Value is not a sequence");
-    if (native) {
-        int64_t length;
-        if (!JS_IsArray(value)) return type_error(ctx, "Value is not a sequence");
-        if (JS_GetLength(ctx, value, &length) < 0) return -1;
-        for (int64_t i = 0; i < length; i++) {
-            JSValue item = JS_GetPropertyUint32(ctx, value, (uint32_t)i);
-            int status = JS_IsException(item) ? -1 : callback(ctx, item, opaque);
-            JS_FreeValue(ctx, item);
-            if (status < 0) return -1;
-        }
-        return 0;
-    }
-
-    JSValue method = JS_GetProperty(ctx, value, iterator_atom);
-    if (JS_IsException(method)) return -1;
-    if (!JS_IsFunction(ctx, method)) {
-        JS_FreeValue(ctx, method);
-        return type_error(ctx, "Value is not a sequence");
-    }
-    JSValue iterator = JS_Call(ctx, method, value, 0, NULL);
-    JS_FreeValue(ctx, method);
-    if (JS_IsException(iterator)) return -1;
-    int status = -1;
-    JSValue next = JS_UNDEFINED;
-    if (!JS_IsObject(iterator)) {
-        type_error(ctx, "Iterator is not an object");
-        goto done;
-    }
-    next = JS_GetPropertyStr(ctx, iterator, "next");
-    if (JS_IsException(next)) goto done;
-    for (;;) {
-        JSValue result = JS_Call(ctx, next, iterator, 0, NULL);
-        if (JS_IsException(result)) goto done;
-        if (!JS_IsObject(result)) {
-            JS_FreeValue(ctx, result);
-            type_error(ctx, "Iterator result is not an object");
-            goto done;
-        }
-        JSValue is_done = JS_GetPropertyStr(ctx, result, "done");
-        int finished = JS_IsException(is_done) ? -1 : JS_ToBool(ctx, is_done);
-        JS_FreeValue(ctx, is_done);
-        JSValue item = finished == 0 ? JS_GetPropertyStr(ctx, result, "value") : JS_UNDEFINED;
-        JS_FreeValue(ctx, result);
-        if (finished != 0) {
-            status = finished < 0 ? -1 : 0;
-            goto done;
-        }
-        int item_status = JS_IsException(item) ? -1 : callback(ctx, item, opaque);
+                            WebIDLItemCallback *callback, void *opaque) {
+    if (!native) return webidl_convert_sequence(ctx, value, callback, opaque);
+    int64_t length;
+    if (!JS_IsArray(value)) return type_error(ctx, "Value is not a sequence");
+    if (JS_GetLength(ctx, value, &length) < 0) return -1;
+    for (int64_t i = 0; i < length; i++) {
+        JSValue item = JS_GetPropertyUint32(ctx, value, (uint32_t)i);
+        int status = JS_IsException(item) ? -1 : callback(ctx, item, opaque);
         JS_FreeValue(ctx, item);
-        if (item_status < 0) goto done;
+        if (status < 0) return -1;
     }
-done:
-    JS_FreeValue(ctx, next);
-    JS_FreeValue(ctx, iterator);
-    return status;
+    return 0;
 }
 
 static int add_usage(JSContext *ctx, JSValueConst item, void *opaque) {
@@ -436,7 +388,7 @@ static int add_usage(JSContext *ctx, JSValueConst item, void *opaque) {
 /* sequence<KeyUsage>. The bit set is the normalized value of the list. */
 static int to_usages(JSContext *ctx, JSValueConst value, uint32_t *out) {
     *out = 0;
-    return convert_sequence(ctx, value, 0, add_usage, out);
+    return webidl_convert_sequence(ctx, value, add_usage, out);
 }
 
 /* ================================================================
@@ -2823,17 +2775,13 @@ static JSValue js_crypto_randomUUID(JSContext *ctx, JSValueConst this_val, int a
  * Classes and extension entry point
  * ================================================================ */
 
-#define METHOD(name, length, method) \
-    { name, JS_PROP_C_W_E, JS_DEF_CFUNC, method, \
-      { .func = { length, JS_CFUNC_generic_magic, { .generic_magic = js_subtle_method } } } }
-#define ATTRIBUTE(name, getter) \
-    JS_CGETSET_DEF2(name, getter, NULL, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE)
+#define METHOD(name, length, method) WEBIDL_METHOD_MAGIC(name, length, js_subtle_method, method)
 
 static const JSCFunctionListEntry js_cryptokey_proto_funcs[] = {
-    ATTRIBUTE("type", js_cryptokey_get_type),
-    ATTRIBUTE("extractable", js_cryptokey_get_extractable),
-    ATTRIBUTE("algorithm", js_cryptokey_get_algorithm),
-    ATTRIBUTE("usages", js_cryptokey_get_usages),
+    WEBIDL_ATTRIBUTE("type", js_cryptokey_get_type, NULL),
+    WEBIDL_ATTRIBUTE("extractable", js_cryptokey_get_extractable, NULL),
+    WEBIDL_ATTRIBUTE("algorithm", js_cryptokey_get_algorithm, NULL),
+    WEBIDL_ATTRIBUTE("usages", js_cryptokey_get_usages, NULL),
 };
 
 static const JSCFunctionListEntry js_subtle_proto_funcs[] = {
@@ -2852,9 +2800,9 @@ static const JSCFunctionListEntry js_subtle_proto_funcs[] = {
 };
 
 static const JSCFunctionListEntry js_crypto_proto_funcs[] = {
-    ATTRIBUTE("subtle", js_crypto_get_subtle),
-    JS_CFUNC_DEF2("getRandomValues", 1, js_crypto_getRandomValues, JS_PROP_C_W_E),
-    JS_CFUNC_DEF2("randomUUID", 0, js_crypto_randomUUID, JS_PROP_C_W_E),
+    WEBIDL_ATTRIBUTE("subtle", js_crypto_get_subtle, NULL),
+    WEBIDL_METHOD("getRandomValues", 1, js_crypto_getRandomValues),
+    WEBIDL_METHOD("randomUUID", 0, js_crypto_randomUUID),
 };
 
 static JSClassDef js_subtle_class = { "SubtleCrypto" };
@@ -2865,61 +2813,32 @@ static JSValue js_illegal_constructor(JSContext *ctx, JSValueConst new_target, i
     return JS_ThrowTypeError(ctx, "Illegal constructor");
 }
 
-static int register_class(JSContext *ctx, JSRuntime *rt, JSValueConst global, JSClassID *id,
-                          const JSClassDef *def, const JSCFunctionListEntry *funcs, int count) {
+static int register_class(JSContext *ctx, JSRuntime *rt, JSClassID *id, const JSClassDef *def,
+                          const JSCFunctionListEntry *funcs, int count) {
     QJS_EXTENSION_NEW_CLASS_ID(rt, id);
     if (JS_NewClass(rt, *id, def) < 0) return -1;
-    JSValue proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, proto, funcs, count);
-
-    JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
-    JSValue tag = JS_GetPropertyStr(ctx, symbol, "toStringTag");
-    JSAtom atom = JS_ValueToAtom(ctx, tag);
-    JS_DefinePropertyValue(ctx, proto, atom, JS_NewString(ctx, def->class_name),
-                           JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom);
-    JS_FreeValue(ctx, tag);
-    JS_FreeValue(ctx, symbol);
-
-    JSValue ctor = JS_NewCFunction2(ctx, js_illegal_constructor, def->class_name, 0,
-                                    JS_CFUNC_constructor, 0);
-    JS_DefinePropertyValueStr(ctx, proto, "constructor", JS_DupValue(ctx, ctor),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    JS_DefinePropertyValueStr(ctx, ctor, "prototype", JS_DupValue(ctx, proto), 0);
-    JS_DefinePropertyValueStr(ctx, global, def->class_name, ctor,
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    JS_SetClassProto(ctx, *id, proto);
+    JS_FreeValue(ctx, webidl_define_interface(ctx, *id, def->class_name, js_illegal_constructor, 0,
+                                              funcs, count));
     return 0;
-}
-
-static JSValue new_instance(JSContext *ctx, JSClassID id) {
-    JSValue proto = JS_GetClassProto(ctx, id);
-    JSValue obj = JS_NewObjectProtoClass(ctx, proto, id);
-    JS_FreeValue(ctx, proto);
-    return obj;
 }
 
 __attribute__((visibility("default")))
 int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
     if (psa_crypto_init() != PSA_SUCCESS) return -1;
 
+    webidl_init(ctx);
     dataview_buffer = ext_capture_method(ctx, "DataView", "buffer");
     JSValue dom_exception = ext_capture_global(ctx, "DOMException");
     has_dom_exception = JS_IsFunction(ctx, dom_exception);
     JS_FreeValue(ctx, dom_exception);
-    JSValue symbol = ext_capture_global(ctx, "Symbol");
-    JSValue iterator = JS_GetPropertyStr(ctx, symbol, "iterator");
-    iterator_atom = JS_ValueToAtom(ctx, iterator);
-    JS_FreeValue(ctx, iterator);
-    JS_FreeValue(ctx, symbol);
 
     JSValue global = JS_GetGlobalObject(ctx);
     int status = -1;
-    if (register_class(ctx, rt, global, &js_cryptokey_class_id, &js_cryptokey_class,
+    if (register_class(ctx, rt, &js_cryptokey_class_id, &js_cryptokey_class,
                        js_cryptokey_proto_funcs, countof(js_cryptokey_proto_funcs)) < 0 ||
-        register_class(ctx, rt, global, &js_subtle_class_id, &js_subtle_class,
+        register_class(ctx, rt, &js_subtle_class_id, &js_subtle_class,
                        js_subtle_proto_funcs, countof(js_subtle_proto_funcs)) < 0 ||
-        register_class(ctx, rt, global, &js_crypto_class_id, &js_crypto_class,
+        register_class(ctx, rt, &js_crypto_class_id, &js_crypto_class,
                        js_crypto_proto_funcs, countof(js_crypto_proto_funcs)) < 0 ||
         JS_RegisterContinuationClass(ctx, "quickjs-wasi:subtle-crypto:v1", js_subtle_class_id,
                                      NULL, NULL) < 0 ||
@@ -2927,8 +2846,9 @@ int qjs_ext_crypto_init(JSContext *ctx, JSRuntime *rt) {
                                      NULL, NULL) < 0 ||
         qjs_register_clone(js_cryptokey_class_id, clone_key) < 0)
         goto done;
-    subtle_instance = new_instance(ctx, js_subtle_class_id);
-    JS_DefinePropertyValueStr(ctx, global, "crypto", new_instance(ctx, js_crypto_class_id),
+    subtle_instance = webidl_new_object(ctx, JS_UNDEFINED, js_subtle_class_id);
+    JS_DefinePropertyValueStr(ctx, global, "crypto",
+                              webidl_new_object(ctx, JS_UNDEFINED, js_crypto_class_id),
                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     status = 0;
 done:

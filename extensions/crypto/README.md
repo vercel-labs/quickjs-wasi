@@ -83,5 +83,5 @@ make  # builds quickjs.wasm and extensions/crypto/crypto.so
 
 ```bash
 pnpm run build
-pnpm test:webcrypto:wpt  # official web-platform-tests, fetched on first use
+pnpm test:wpt crypto  # official web-platform-tests, fetched on first use
 ```
