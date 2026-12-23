@@ -522,3 +522,28 @@ describe('snapshot/restore', () => {
     expect(parsed.accept).toBe('text/html');
   });
 });
+
+// The official tests cover the specification: `pnpm test:wpt headers`.
+describe('Headers iterators', () => {
+  it('survives a callback that empties the list', async () => {
+    expect(await evalJSON(`(() => {
+      const headers = new Headers({ a: '1', b: '2', c: '3' });
+      const seen = [];
+      headers.forEach((value, name) => {
+        seen.push(name);
+        for (const other of ['a', 'b', 'c']) headers.delete(other);
+      });
+      return seen;
+    })()`)).toEqual(['a']);
+  });
+
+  it('combines many values', async () => {
+    expect(await evalJSON(`(() => {
+      const headers = new Headers();
+      for (let i = 0; i < 1000; i++) headers.append(i % 2 ? 'X-Odd' : 'x-even', String(i));
+      headers.append('Set-Cookie', 'b'); headers.append('set-cookie', 'a');
+      const { length } = headers.get('x-odd').split(', ');
+      return [length, [...headers.keys()], headers.get('SET-COOKIE'), headers.getSetCookie()];
+    })()`)).toEqual([500, ['set-cookie', 'set-cookie', 'x-even', 'x-odd'], 'b, a', ['b', 'a']]);
+  });
+});

@@ -25,7 +25,7 @@ vm.evalCode(`
 ### `Headers`
 
 - Constructor: `new Headers()`, `new Headers(init)`
-  - `init` can be a `Headers` instance, an object of key/value pairs, or an array of `[name, value]` pairs
+  - `init` can be a `Headers` instance, an object of key/value pairs, or an iterable of `[name, value]` pairs
 - Methods:
   - `append(name, value)`: append a header value (does not replace existing values)
   - `delete(name)`: remove all values for a header name
@@ -37,12 +37,19 @@ vm.evalCode(`
   - `keys()`: returns an iterator of header names (sorted)
   - `values()`: returns an iterator of header values (sorted by name)
   - `forEach(callback [, thisArg])`: call a function for each header
-- `[Symbol.iterator]`: aliased to `entries()`, enabling `for...of` iteration
+- `[Symbol.iterator]`: aliased to `entries()`, enabling `for...of` iteration. Iterators are live
 - Header names are case-insensitive and normalized to lowercase
-- Header values are trimmed of leading/trailing whitespace
+- Header values are trimmed of leading/trailing whitespace, and cannot contain characters above U+00FF
 
 ## Building
 
 ```bash
 make  # builds quickjs.wasm and extensions/headers/headers.so
+```
+
+## Testing
+
+```bash
+pnpm run build
+pnpm test:wpt headers  # official web-platform-tests, fetched on first use
 ```
