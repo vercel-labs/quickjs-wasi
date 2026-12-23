@@ -470,7 +470,7 @@ interface QuickJSExports {
   qjs_define_prop_string(objPtr: number, namePtr: number, valPtr: number, flags: number): number;
   qjs_define_prop_value(objPtr: number, keyPtr: number, valPtr: number, flags: number): number;
   qjs_get_prop_uint32(objPtr: number, idx: number): number;
-  qjs_set_prop_uint32(objPtr: number, idx: number, valPtr: number): number;
+  qjs_define_prop_uint32(objPtr: number, idx: number, valPtr: number, flags: number): number;
   qjs_get_own_property_names(objPtr: number): number;
   qjs_get_own_property_names_all(objPtr: number): number;
   qjs_get_own_property_keys(objPtr: number): number;
@@ -573,6 +573,10 @@ const SNAPSHOT_VERSION = 2;
  * Version 1 (legacy): no extension metadata, memory starts at offset 24.
  */
 const SNAPSHOT_HEADER_SIZE = 24;
+
+// For filling containers the host just created. Assigning instead would run
+// guest setters installed on the built-in prototypes.
+const dataProperty: JSPropertyDescriptor = { writable: true, enumerable: true, configurable: true };
 
 // JSTypedArrayEnum order in quickjs-ng/quickjs.h. Preserve Float16 bits on
 // hosts that don't yet have a Float16Array constructor.
@@ -2324,15 +2328,15 @@ export class QuickJS {
 
     try {
       using msgHandle = this.newString(typeof messageOrError === 'string' ? messageOrError : messageOrError.message);
-      errHandle.setProp('message', msgHandle);
+      errHandle.defineProp('message', msgHandle, dataProperty);
       if (typeof messageOrError !== 'string' && messageOrError.name) {
         using nameHandle = this.newString(messageOrError.name);
-        errHandle.setProp('name', nameHandle);
+        errHandle.defineProp('name', nameHandle, dataProperty);
       }
 
       if (typeof messageOrError !== 'string' && messageOrError.stack) {
         using stackHandle = this.newString(messageOrError.stack);
-        errHandle.setProp('stack', stackHandle);
+        errHandle.defineProp('stack', stackHandle, dataProperty);
       }
       return errHandle;
     } catch (err) {
@@ -2485,7 +2489,13 @@ export class QuickJS {
         keyHandle.dispose();
 
         const valHandle = handle.getProp(key);
-        obj[key] = this._dump(valHandle, visited);
+        // Define rather than assign, so an own "__proto__" key stays a data property.
+        Object.defineProperty(obj, key, {
+          value: this._dump(valHandle, visited),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
         valHandle.dispose();
       }
       keysHandle.dispose();
@@ -2585,7 +2595,7 @@ export class QuickJS {
         for (let i = 0; i < value.length; i++) {
           const elemHandle = this.hostToHandle(value[i]);
           try {
-            if (this.exports.qjs_set_prop_uint32(arr.ptr, i, elemHandle.ptr) < 0) this.throwPendingException();
+            if (this.exports.qjs_define_prop_uint32(arr.ptr, i, elemHandle.ptr, 7 /* JS_PROP_C_W_E */) < 0) this.throwPendingException();
           } finally {
             elemHandle.dispose();
           }
@@ -2603,7 +2613,7 @@ export class QuickJS {
         for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
           const valHandle = this.hostToHandle(val);
           try {
-            obj.setProp(key, valHandle);
+            obj.defineProp(key, valHandle, dataProperty);
           } finally {
             valHandle.dispose();
           }

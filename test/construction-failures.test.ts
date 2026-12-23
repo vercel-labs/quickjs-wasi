@@ -188,16 +188,6 @@ describe('guest allocation failures during host construction', () => {
 });
 
 describe('property write failures', () => {
-  it('rejects array conversion when an inherited index setter throws', async () => {
-    using vm = await QuickJS.create(wasmBytes);
-    vm.evalCode(`Object.defineProperty(Array.prototype, '0', {
-      configurable: true, set() { throw new RangeError('array setter failed') }
-    })`).dispose();
-    expect(() => vm.hostToHandle([42])).toThrow('array setter failed');
-    vm.evalCode('delete Array.prototype[0]').dispose();
-    expect(vm.hostToHandle([42]).consume(h => vm.dump(h))).toEqual([42]);
-  });
-
   it.each(['vm string', 'vm symbol', 'handle string', 'handle symbol'] as const)(
     'propagates failed property writes through %s', async (path) => {
       using vm = await QuickJS.create(wasmBytes);

@@ -594,8 +594,8 @@ static JSValue js_text_encoder_encodeInto(JSContext *ctx, JSValueConst this_val,
 
     /* Return { read, written } */
     JSValue result = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, result, "read", JS_NewInt64(ctx, (int64_t)read_units));
-    JS_SetPropertyStr(ctx, result, "written", JS_NewInt64(ctx, (int64_t)written));
+    JS_DefinePropertyValueStr(ctx, result, "read", JS_NewInt64(ctx, (int64_t)read_units), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(ctx, result, "written", JS_NewInt64(ctx, (int64_t)written), JS_PROP_C_W_E);
     return result;
 }
 
