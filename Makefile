@@ -208,6 +208,8 @@ EXT_CXXFLAGS = \
 	-D_LIBCPP_HAS_NO_THREADS \
 	-D_LIBCPP_DISABLE_EXTERN_TEMPLATE
 
+EXT_HEADERS = extensions/engine-compat.h extensions/intrinsics.h
+
 # Extensions: URL (backed by ada-url)
 # The libc++ string.cpp.o is extracted from the archive and linked directly
 # to provide std::basic_string<char> method implementations that ada uses.
@@ -424,7 +426,7 @@ test-checkpoint-native: $(QJS_PATCHED_DIR)/quickjs.c $(QJS_PATCHED_DIR)/quickjs.
 	$(BUILD_DIR)/test_checkpoint_ng test/native/test_checkpoint.js
 
 # URL extension: compile C source
-$(EXT_URL_DIR)/url.o: $(EXT_URL_DIR)/url.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
+$(EXT_URL_DIR)/url.o: $(EXT_URL_DIR)/url.c $(EXT_HEADERS) $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -I$(EXT_URL_DIR) -c -o $@ $<
 
 # URL extension: compile ada C++ source
@@ -450,7 +452,7 @@ $(EXT_URL_SO): $(EXT_URL_OBJS)
 	$(call wasm_opt,$@)
 
 # Encoding extension: compile C source
-$(EXT_ENC_DIR)/encoding.o: $(EXT_ENC_DIR)/encoding.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
+$(EXT_ENC_DIR)/encoding.o: $(EXT_ENC_DIR)/encoding.c $(EXT_HEADERS) $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -c -o $@ $<
 
 # Encoding extension: link as shared library
@@ -461,7 +463,7 @@ $(EXT_ENC_SO): $(EXT_ENC_DIR)/encoding.o
 	$(call wasm_opt,$@)
 
 # Headers extension: compile and link
-$(EXT_HDR_DIR)/headers.o: $(EXT_HDR_DIR)/headers.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
+$(EXT_HDR_DIR)/headers.o: $(EXT_HDR_DIR)/headers.c $(EXT_HEADERS) $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -c -o $@ $<
 
 $(EXT_HDR_SO): $(EXT_HDR_DIR)/headers.o
@@ -471,7 +473,7 @@ $(EXT_HDR_SO): $(EXT_HDR_DIR)/headers.o
 	$(call wasm_opt,$@)
 
 # structuredClone extension: compile and link
-$(EXT_SC_DIR)/structured-clone.o: $(EXT_SC_DIR)/structured-clone.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h
+$(EXT_SC_DIR)/structured-clone.o: $(EXT_SC_DIR)/structured-clone.c $(EXT_HEADERS) $(QJS_PATCHED_DIR)/quickjs.h
 	$(CC) $(EXT_CFLAGS) -c -o $@ $<
 
 $(EXT_SC_SO): $(EXT_SC_DIR)/structured-clone.o
@@ -489,7 +491,7 @@ $(EXT_CRYPTO_BUILD):
 	mkdir -p $(EXT_CRYPTO_BUILD)
 
 # Compile crypto.c (our extension code)
-$(EXT_CRYPTO_BUILD)/crypto.o: $(EXT_CRYPTO_DIR)/crypto.c extensions/engine-compat.h $(QJS_PATCHED_DIR)/quickjs.h | $(EXT_CRYPTO_BUILD)
+$(EXT_CRYPTO_BUILD)/crypto.o: $(EXT_CRYPTO_DIR)/crypto.c $(EXT_HEADERS) $(QJS_PATCHED_DIR)/quickjs.h | $(EXT_CRYPTO_BUILD)
 	$(CC) $(EXT_CRYPTO_CFLAGS) -c -o $@ $<
 
 # Compile mbedTLS sources. We use VPATH-like pattern rules via a define+eval loop

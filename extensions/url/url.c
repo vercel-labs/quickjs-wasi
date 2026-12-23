@@ -16,7 +16,7 @@
  * The ada C API accepts explicit length parameters for this reason.
  */
 
-#include "../engine-compat.h"
+#include "../intrinsics.h"
 #include "ada/ada_c.h"
 #include <stdlib.h>
 #include <string.h>
@@ -650,29 +650,12 @@ static JSValue js_search_params_forEach(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-/* Helper: call arr[Symbol.iterator]() and return the iterator */
+/* Array.prototype.values, captured at init */
+static JSValue array_values = JS_UNDEFINED;
+
+/* Helper: return an iterator over arr, consuming arr */
 static JSValue js_call_array_iterator(JSContext *ctx, JSValue arr) {
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
-    JS_FreeValue(ctx, global);
-    if (JS_IsException(symbol)) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    JSValue iter_sym = JS_GetPropertyStr(ctx, symbol, "iterator");
-    JS_FreeValue(ctx, symbol);
-    if (JS_IsException(iter_sym)) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    JSValue iter_fn = JS_GetProperty(ctx, arr, JS_ValueToAtom(ctx, iter_sym));
-    JS_FreeValue(ctx, iter_sym);
-    if (JS_IsException(iter_fn)) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    JSValue result = JS_Call(ctx, iter_fn, arr, 0, NULL);
-    JS_FreeValue(ctx, iter_fn);
+    JSValue result = JS_Call(ctx, array_values, arr, 0, NULL);
     JS_FreeValue(ctx, arr);
     return result;
 }
@@ -754,6 +737,8 @@ static const JSCFunctionListEntry js_search_params_proto_funcs[] = {
 
 __attribute__((visibility("default")))
 int qjs_ext_url_init(JSContext *ctx, JSRuntime *rt) {
+    array_values = ext_capture_method(ctx, "Array", "values");
+
     /* Register URL class */
     QJS_EXTENSION_NEW_CLASS_ID(rt, &js_url_class_id);
     if (JS_NewClass(rt, js_url_class_id, &js_url_class) < 0) {

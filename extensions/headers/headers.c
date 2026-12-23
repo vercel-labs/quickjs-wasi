@@ -25,7 +25,7 @@
  *   - https://developer.mozilla.org/en-US/docs/Web/API/Headers
  */
 
-#include "../engine-compat.h"
+#include "../intrinsics.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -845,35 +845,12 @@ cleanup_error:
     return NULL;
 }
 
-/* Helper: call arr[Symbol.iterator]() and return the iterator */
+/* Array.prototype.values, captured at init */
+static JSValue array_values = JS_UNDEFINED;
+
+/* Helper: return an iterator over arr, consuming arr */
 static JSValue js_call_array_iterator(JSContext *ctx, JSValue arr) {
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
-    JS_FreeValue(ctx, global);
-    if (JS_IsException(symbol)) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    JSValue iter_sym = JS_GetPropertyStr(ctx, symbol, "iterator");
-    JS_FreeValue(ctx, symbol);
-    if (JS_IsException(iter_sym)) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    JSAtom atom = JS_ValueToAtom(ctx, iter_sym);
-    JS_FreeValue(ctx, iter_sym);
-    if (atom == JS_ATOM_NULL) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    JSValue iter_fn = JS_GetProperty(ctx, arr, atom);
-    JS_FreeAtom(ctx, atom);
-    if (JS_IsException(iter_fn)) {
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
-    JSValue result = JS_Call(ctx, iter_fn, arr, 0, NULL);
-    JS_FreeValue(ctx, iter_fn);
+    JSValue result = JS_Call(ctx, array_values, arr, 0, NULL);
     JS_FreeValue(ctx, arr);
     return result;
 }
@@ -1075,6 +1052,8 @@ static int headers_checkpoint_read(JSContext *ctx, JSValueConst obj, JSValueCons
 
 __attribute__((visibility("default")))
 int qjs_ext_headers_init(JSContext *ctx, JSRuntime *rt) {
+    array_values = ext_capture_method(ctx, "Array", "values");
+
     JSValue global = JS_GetGlobalObject(ctx);
 
     /* Register Headers class */

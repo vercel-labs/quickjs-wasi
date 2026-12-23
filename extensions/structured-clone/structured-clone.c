@@ -26,7 +26,7 @@
  *   - https://html.spec.whatwg.org/multipage/structured-data.html#structured-cloning
  */
 
-#include "../engine-compat.h"
+#include "../intrinsics.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -90,36 +90,80 @@ static int memory_add(JSContext *ctx, CloneMemory *m, JSValue original, JSValue 
     return 0;
 }
 
+/* ---- Built-ins captured at init, before guest code can replace them ---- */
+
+enum { ERROR_CTOR_COUNT = 7, REGEXP_FLAG_COUNT = 8 };
+
+static const char *const error_names[ERROR_CTOR_COUNT] = {
+    "Error", "EvalError", "RangeError", "ReferenceError",
+    "SyntaxError", "TypeError", "URIError",
+};
+
+static const struct { const char *name; char flag; } regexp_flags[REGEXP_FLAG_COUNT] = {
+    { "hasIndices", 'd' }, { "global", 'g' }, { "ignoreCase", 'i' },
+    { "multiline", 'm' }, { "dotAll", 's' }, { "unicode", 'u' },
+    { "unicodeSets", 'v' }, { "sticky", 'y' },
+};
+
+static struct {
+    JSValue map, map_set, map_entries, map_next;
+    JSValue set, set_add, set_values, set_next;
+    JSValue regexp, regexp_source, regexp_flags[REGEXP_FLAG_COUNT];
+    JSValue data_view, dv_buffer, dv_offset, dv_length;
+    JSValue date_get_time;
+    JSValue errors[ERROR_CTOR_COUNT];
+    int has_dom_exception;
+} intrinsics;
+
+/* The `next` method shared by every iterator that `method` returns. */
+static JSValue capture_next(JSContext *ctx, JSValue ctor, JSValue method) {
+    if (!JS_IsFunction(ctx, ctor)) return JS_UNDEFINED;
+    JSValue collection = JS_CallConstructor(ctx, ctor, 0, NULL);
+    JSValue iter = JS_Call(ctx, method, collection, 0, NULL);
+    JSValue next = JS_GetPropertyStr(ctx, iter, "next");
+    JS_FreeValue(ctx, iter);
+    JS_FreeValue(ctx, collection);
+    return next;
+}
+
+static void capture_intrinsics(JSContext *ctx) {
+    intrinsics.map = ext_capture_global(ctx, "Map");
+    intrinsics.map_set = ext_capture_method(ctx, "Map", "set");
+    intrinsics.map_entries = ext_capture_method(ctx, "Map", "entries");
+    intrinsics.map_next = capture_next(ctx, intrinsics.map, intrinsics.map_entries);
+
+    intrinsics.set = ext_capture_global(ctx, "Set");
+    intrinsics.set_add = ext_capture_method(ctx, "Set", "add");
+    intrinsics.set_values = ext_capture_method(ctx, "Set", "values");
+    intrinsics.set_next = capture_next(ctx, intrinsics.set, intrinsics.set_values);
+
+    intrinsics.regexp = ext_capture_global(ctx, "RegExp");
+    intrinsics.regexp_source = ext_capture_method(ctx, "RegExp", "source");
+    for (int i = 0; i < REGEXP_FLAG_COUNT; i++)
+        intrinsics.regexp_flags[i] = ext_capture_method(ctx, "RegExp", regexp_flags[i].name);
+
+    intrinsics.data_view = ext_capture_global(ctx, "DataView");
+    intrinsics.dv_buffer = ext_capture_method(ctx, "DataView", "buffer");
+    intrinsics.dv_offset = ext_capture_method(ctx, "DataView", "byteOffset");
+    intrinsics.dv_length = ext_capture_method(ctx, "DataView", "byteLength");
+
+    intrinsics.date_get_time = ext_capture_method(ctx, "Date", "getTime");
+
+    for (int i = 0; i < ERROR_CTOR_COUNT; i++)
+        intrinsics.errors[i] = ext_capture_global(ctx, error_names[i]);
+
+    JSValue dom_exception = ext_capture_global(ctx, "DOMException");
+    intrinsics.has_dom_exception = JS_IsFunction(ctx, dom_exception);
+    JS_FreeValue(ctx, dom_exception);
+}
+
 /* ---- Helper: throw DataCloneError ---- */
 
 static JSValue throw_data_clone_error(JSContext *ctx, const char *detail) {
-    /* Try to throw a DOMException if available */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue dom_exc_ctor = JS_GetPropertyStr(ctx, global, "DOMException");
-    JS_FreeValue(ctx, global);
-
-    if (JS_IsFunction(ctx, dom_exc_ctor)) {
-        char msg_buf[256];
-        snprintf(msg_buf, sizeof(msg_buf),
-                 "Failed to execute 'structuredClone': %s could not be cloned.",
-                 detail);
-        JSValue msg = JS_NewString(ctx, msg_buf);
-        JSValue name = JS_NewString(ctx, "DataCloneError");
-        JSValue args[2] = { msg, name };
-        JSValue exc = JS_CallConstructor(ctx, dom_exc_ctor, 2, args);
-        JS_FreeValue(ctx, msg);
-        JS_FreeValue(ctx, name);
-        JS_FreeValue(ctx, dom_exc_ctor);
-        if (!JS_IsException(exc)) {
-            JS_Throw(ctx, exc);
-            return JS_EXCEPTION;
-        }
-        JS_FreeValue(ctx, exc);
-    } else {
-        JS_FreeValue(ctx, dom_exc_ctor);
+    if (intrinsics.has_dom_exception) {
+        return JS_ThrowDOMException(ctx, "DataCloneError",
+            "Failed to execute 'structuredClone': %s could not be cloned.", detail);
     }
-
-    /* Fallback */
     return JS_ThrowTypeError(ctx, "The object could not be cloned: %s", detail);
 }
 
@@ -130,10 +174,7 @@ static JSValue structured_clone_internal(JSContext *ctx, JSValue value, CloneMem
 /* ---- Clone helpers for specific types ---- */
 
 static JSValue clone_date(JSContext *ctx, JSValue value) {
-    /* Get the time value via getTime() */
-    JSValue get_time = JS_GetPropertyStr(ctx, value, "getTime");
-    JSValue time_val = JS_Call(ctx, get_time, value, 0, NULL);
-    JS_FreeValue(ctx, get_time);
+    JSValue time_val = JS_Call(ctx, intrinsics.date_get_time, value, 0, NULL);
 
     if (JS_IsException(time_val)) return JS_EXCEPTION;
 
@@ -145,26 +186,24 @@ static JSValue clone_date(JSContext *ctx, JSValue value) {
 }
 
 static JSValue clone_regexp(JSContext *ctx, JSValue value) {
-    JSValue source = JS_GetPropertyStr(ctx, value, "source");
-    JSValue flags = JS_GetPropertyStr(ctx, value, "flags");
-
-    if (JS_IsException(source) || JS_IsException(flags)) {
-        JS_FreeValue(ctx, source);
-        JS_FreeValue(ctx, flags);
-        return JS_EXCEPTION;
+    char flags[REGEXP_FLAG_COUNT + 1];
+    int count = 0;
+    for (int i = 0; i < REGEXP_FLAG_COUNT; i++) {
+        if (JS_IsUndefined(intrinsics.regexp_flags[i])) continue;
+        JSValue set = JS_Call(ctx, intrinsics.regexp_flags[i], value, 0, NULL);
+        if (JS_IsException(set)) return JS_EXCEPTION;
+        if (JS_ToBool(ctx, set)) flags[count++] = regexp_flags[i].flag;
+        JS_FreeValue(ctx, set);
     }
 
+    JSValue source = JS_Call(ctx, intrinsics.regexp_source, value, 0, NULL);
+    if (JS_IsException(source)) return JS_EXCEPTION;
+
     /* Construct new RegExp(source, flags) */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue regexp_ctor = JS_GetPropertyStr(ctx, global, "RegExp");
-    JS_FreeValue(ctx, global);
-
-    JSValue args[2] = { source, flags };
-    JSValue result = JS_CallConstructor(ctx, regexp_ctor, 2, args);
-
-    JS_FreeValue(ctx, regexp_ctor);
-    JS_FreeValue(ctx, source);
-    JS_FreeValue(ctx, flags);
+    JSValue args[2] = { source, JS_NewStringLen(ctx, flags, count) };
+    JSValue result = JS_CallConstructor(ctx, intrinsics.regexp, 2, args);
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
     return result;
 }
 
@@ -180,52 +219,41 @@ static JSValue clone_arraybuffer(JSContext *ctx, JSValue value) {
 }
 
 static JSValue clone_typed_array(JSContext *ctx, JSValue value, CloneMemory *mem) {
-    /* Get the constructor name to reconstruct the same type */
-    JSValue ctor = JS_GetPropertyStr(ctx, value, "constructor");
-    JSValue ctor_name_val = JS_GetPropertyStr(ctx, ctor, "name");
-    const char *ctor_name = JS_ToCString(ctx, ctor_name_val);
-    JS_FreeValue(ctx, ctor_name_val);
-
     /* Get the underlying buffer */
     size_t byte_offset, byte_length, bpe;
     JSValue ab = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length, &bpe);
-    if (JS_IsException(ab)) {
-        JS_FreeCString(ctx, ctor_name);
-        JS_FreeValue(ctx, ctor);
-        return JS_EXCEPTION;
-    }
+    if (JS_IsException(ab)) return JS_EXCEPTION;
 
     /* Clone the buffer */
     JSValue cloned_ab = clone_arraybuffer(ctx, ab);
     JS_FreeValue(ctx, ab);
-    if (JS_IsException(cloned_ab)) {
-        JS_FreeCString(ctx, ctor_name);
-        JS_FreeValue(ctx, ctor);
-        return JS_EXCEPTION;
-    }
+    if (JS_IsException(cloned_ab)) return JS_EXCEPTION;
 
-    /* Construct new TypedArray from the cloned buffer.
-       We use: new TypedArrayCtor(buffer, byteOffset, length) */
+    /* Construct a typed array of the same type over the cloned buffer */
     size_t length = bpe > 0 ? byte_length / bpe : 0;
     JSValue args[3] = {
         cloned_ab,
         JS_NewInt64(ctx, (int64_t)byte_offset),
         JS_NewInt64(ctx, (int64_t)length),
     };
-    JSValue result = JS_CallConstructor(ctx, ctor, 3, args);
+    JSValue result = JS_NewTypedArray(ctx, 3, args, JS_GetTypedArrayType(value));
 
     JS_FreeValue(ctx, args[1]);
     JS_FreeValue(ctx, args[2]);
     JS_FreeValue(ctx, cloned_ab);
-    JS_FreeValue(ctx, ctor);
-    JS_FreeCString(ctx, ctor_name);
     return result;
 }
 
 static JSValue clone_dataview(JSContext *ctx, JSValue value) {
-    JSValue buf_val = JS_GetPropertyStr(ctx, value, "buffer");
-    JSValue off_val = JS_GetPropertyStr(ctx, value, "byteOffset");
-    JSValue len_val = JS_GetPropertyStr(ctx, value, "byteLength");
+    JSValue buf_val = JS_Call(ctx, intrinsics.dv_buffer, value, 0, NULL);
+    JSValue off_val = JS_Call(ctx, intrinsics.dv_offset, value, 0, NULL);
+    JSValue len_val = JS_Call(ctx, intrinsics.dv_length, value, 0, NULL);
+    if (JS_IsException(buf_val) || JS_IsException(off_val) || JS_IsException(len_val)) {
+        JS_FreeValue(ctx, buf_val);
+        JS_FreeValue(ctx, off_val);
+        JS_FreeValue(ctx, len_val);
+        return JS_EXCEPTION;
+    }
 
     JSValue cloned_buf = clone_arraybuffer(ctx, buf_val);
     JS_FreeValue(ctx, buf_val);
@@ -236,14 +264,9 @@ static JSValue clone_dataview(JSContext *ctx, JSValue value) {
     }
 
     /* new DataView(buffer, byteOffset, byteLength) */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue dv_ctor = JS_GetPropertyStr(ctx, global, "DataView");
-    JS_FreeValue(ctx, global);
-
     JSValue args[3] = { cloned_buf, off_val, len_val };
-    JSValue result = JS_CallConstructor(ctx, dv_ctor, 3, args);
+    JSValue result = JS_CallConstructor(ctx, intrinsics.data_view, 3, args);
 
-    JS_FreeValue(ctx, dv_ctor);
     JS_FreeValue(ctx, cloned_buf);
     JS_FreeValue(ctx, off_val);
     JS_FreeValue(ctx, len_val);
@@ -258,15 +281,11 @@ static JSValue clone_error(JSContext *ctx, JSValue value) {
     JS_FreeValue(ctx, name_val);
 
     /* Determine which error constructor to use */
-    const char *error_names[] = {
-        "Error", "EvalError", "RangeError", "ReferenceError",
-        "SyntaxError", "TypeError", "URIError", NULL
-    };
-    const char *use_name = "Error";
+    JSValue err_ctor = intrinsics.errors[0];
     if (name) {
-        for (const char **p = error_names; *p; p++) {
-            if (strcmp(name, *p) == 0) {
-                use_name = *p;
+        for (int i = 0; i < ERROR_CTOR_COUNT; i++) {
+            if (strcmp(name, error_names[i]) == 0) {
+                err_ctor = intrinsics.errors[i];
                 break;
             }
         }
@@ -277,13 +296,8 @@ static JSValue clone_error(JSContext *ctx, JSValue value) {
     JSValue msg_val = JS_GetPropertyStr(ctx, value, "message");
 
     /* Construct new Error(message) using the correct constructor */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue err_ctor = JS_GetPropertyStr(ctx, global, use_name);
-    JS_FreeValue(ctx, global);
-
     JSValue args[1] = { msg_val };
     JSValue result = JS_CallConstructor(ctx, err_ctor, 1, args);
-    JS_FreeValue(ctx, err_ctor);
     JS_FreeValue(ctx, msg_val);
     JS_FreeValue(ctx, ctor);
 
@@ -302,12 +316,7 @@ static JSValue clone_error(JSContext *ctx, JSValue value) {
 
 static JSValue clone_map(JSContext *ctx, JSValue value, CloneMemory *mem) {
     /* Create new Map */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue map_ctor = JS_GetPropertyStr(ctx, global, "Map");
-    JS_FreeValue(ctx, global);
-
-    JSValue result = JS_CallConstructor(ctx, map_ctor, 0, NULL);
-    JS_FreeValue(ctx, map_ctor);
+    JSValue result = JS_CallConstructor(ctx, intrinsics.map, 0, NULL);
     if (JS_IsException(result)) return JS_EXCEPTION;
 
     /* Register in memory BEFORE recursing (for circular refs) */
@@ -316,27 +325,13 @@ static JSValue clone_map(JSContext *ctx, JSValue value, CloneMemory *mem) {
         return JS_EXCEPTION;
     }
 
-    /* Iterate using forEach */
-    JSValue set_method = JS_GetPropertyStr(ctx, result, "set");
-
-    /* We need to iterate the original map. Use entries() and a loop. */
-    JSValue entries_fn = JS_GetPropertyStr(ctx, value, "entries");
-    JSValue iter = JS_Call(ctx, entries_fn, value, 0, NULL);
-    JS_FreeValue(ctx, entries_fn);
-
-    if (JS_IsException(iter)) {
-        JS_FreeValue(ctx, set_method);
-        return JS_EXCEPTION;
-    }
-
-    JSValue next_fn = JS_GetPropertyStr(ctx, iter, "next");
+    JSValue iter = JS_Call(ctx, intrinsics.map_entries, value, 0, NULL);
+    if (JS_IsException(iter)) return JS_EXCEPTION;
 
     while (1) {
-        JSValue item = JS_Call(ctx, next_fn, iter, 0, NULL);
+        JSValue item = JS_Call(ctx, intrinsics.map_next, iter, 0, NULL);
         if (JS_IsException(item)) {
-            JS_FreeValue(ctx, next_fn);
             JS_FreeValue(ctx, iter);
-            JS_FreeValue(ctx, set_method);
             return JS_EXCEPTION;
         }
 
@@ -360,9 +355,7 @@ static JSValue clone_map(JSContext *ctx, JSValue value, CloneMemory *mem) {
         JS_FreeValue(ctx, key);
         if (JS_IsException(cloned_key)) {
             JS_FreeValue(ctx, val);
-            JS_FreeValue(ctx, next_fn);
             JS_FreeValue(ctx, iter);
-            JS_FreeValue(ctx, set_method);
             return JS_EXCEPTION;
         }
 
@@ -370,32 +363,23 @@ static JSValue clone_map(JSContext *ctx, JSValue value, CloneMemory *mem) {
         JS_FreeValue(ctx, val);
         if (JS_IsException(cloned_val)) {
             JS_FreeValue(ctx, cloned_key);
-            JS_FreeValue(ctx, next_fn);
             JS_FreeValue(ctx, iter);
-            JS_FreeValue(ctx, set_method);
             return JS_EXCEPTION;
         }
 
         JSValue set_args[2] = { cloned_key, cloned_val };
-        JSValue r = JS_Call(ctx, set_method, result, 2, set_args);
+        JSValue r = JS_Call(ctx, intrinsics.map_set, result, 2, set_args);
         JS_FreeValue(ctx, cloned_key);
         JS_FreeValue(ctx, cloned_val);
         JS_FreeValue(ctx, r);
     }
 
-    JS_FreeValue(ctx, next_fn);
     JS_FreeValue(ctx, iter);
-    JS_FreeValue(ctx, set_method);
     return result;
 }
 
 static JSValue clone_set(JSContext *ctx, JSValue value, CloneMemory *mem) {
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue set_ctor = JS_GetPropertyStr(ctx, global, "Set");
-    JS_FreeValue(ctx, global);
-
-    JSValue result = JS_CallConstructor(ctx, set_ctor, 0, NULL);
-    JS_FreeValue(ctx, set_ctor);
+    JSValue result = JS_CallConstructor(ctx, intrinsics.set, 0, NULL);
     if (JS_IsException(result)) return JS_EXCEPTION;
 
     /* Register in memory BEFORE recursing */
@@ -404,26 +388,13 @@ static JSValue clone_set(JSContext *ctx, JSValue value, CloneMemory *mem) {
         return JS_EXCEPTION;
     }
 
-    JSValue add_method = JS_GetPropertyStr(ctx, result, "add");
-
-    /* Iterate the original Set using values() */
-    JSValue values_fn = JS_GetPropertyStr(ctx, value, "values");
-    JSValue iter = JS_Call(ctx, values_fn, value, 0, NULL);
-    JS_FreeValue(ctx, values_fn);
-
-    if (JS_IsException(iter)) {
-        JS_FreeValue(ctx, add_method);
-        return JS_EXCEPTION;
-    }
-
-    JSValue next_fn = JS_GetPropertyStr(ctx, iter, "next");
+    JSValue iter = JS_Call(ctx, intrinsics.set_values, value, 0, NULL);
+    if (JS_IsException(iter)) return JS_EXCEPTION;
 
     while (1) {
-        JSValue item = JS_Call(ctx, next_fn, iter, 0, NULL);
+        JSValue item = JS_Call(ctx, intrinsics.set_next, iter, 0, NULL);
         if (JS_IsException(item)) {
-            JS_FreeValue(ctx, next_fn);
             JS_FreeValue(ctx, iter);
-            JS_FreeValue(ctx, add_method);
             return JS_EXCEPTION;
         }
 
@@ -442,20 +413,16 @@ static JSValue clone_set(JSContext *ctx, JSValue value, CloneMemory *mem) {
         JSValue cloned_val = structured_clone_internal(ctx, val, mem);
         JS_FreeValue(ctx, val);
         if (JS_IsException(cloned_val)) {
-            JS_FreeValue(ctx, next_fn);
             JS_FreeValue(ctx, iter);
-            JS_FreeValue(ctx, add_method);
             return JS_EXCEPTION;
         }
 
-        JSValue r = JS_Call(ctx, add_method, result, 1, &cloned_val);
+        JSValue r = JS_Call(ctx, intrinsics.set_add, result, 1, &cloned_val);
         JS_FreeValue(ctx, cloned_val);
         JS_FreeValue(ctx, r);
     }
 
-    JS_FreeValue(ctx, next_fn);
     JS_FreeValue(ctx, iter);
-    JS_FreeValue(ctx, add_method);
     return result;
 }
 
@@ -706,6 +673,8 @@ static JSValue js_structured_clone(JSContext *ctx, JSValueConst this_val,
 
 __attribute__((visibility("default")))
 int qjs_ext_structured_clone_init(JSContext *ctx, JSRuntime *rt) {
+    capture_intrinsics(ctx);
+
     JSValue global = JS_GetGlobalObject(ctx);
 
     JS_SetPropertyStr(ctx, global, "structuredClone",

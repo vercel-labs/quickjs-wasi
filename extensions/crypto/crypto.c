@@ -26,7 +26,7 @@
  *   - https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API
  */
 
-#include "../engine-compat.h"
+#include "../intrinsics.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -278,14 +278,10 @@ static JSValue usages_from_flags(JSContext *ctx, uint32_t flags) {
         JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveKey"), JS_PROP_C_W_E);
         JS_DefinePropertyValueUint32(ctx, arr, idx++, JS_NewString(ctx, "deriveBits"), JS_PROP_C_W_E);
     }
-    /* Freeze it */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue obj_ctor = JS_GetPropertyStr(ctx, global, "Object");
-    JSValue freeze = JS_GetPropertyStr(ctx, obj_ctor, "freeze");
-    JS_Call(ctx, freeze, obj_ctor, 1, &arr);
-    JS_FreeValue(ctx, freeze);
-    JS_FreeValue(ctx, obj_ctor);
-    JS_FreeValue(ctx, global);
+    if (JS_FreezeObject(ctx, arr) < 0) {
+        JS_FreeValue(ctx, arr);
+        return JS_EXCEPTION;
+    }
     return arr;
 }
 
@@ -296,75 +292,17 @@ static JSValue usages_from_flags(JSContext *ctx, uint32_t flags) {
 
 static uint8_t *get_buffer_data(JSContext *ctx, JSValueConst val,
                                 size_t *plen, JSValue *pfree) {
-    size_t len, offset, bpe;
-    *pfree = JS_UNDEFINED;
-
-    /* Try TypedArray first */
-    JSValue buf = JS_GetTypedArrayBuffer(ctx, val, &offset, &len, &bpe);
-    if (!JS_IsException(buf)) {
-        size_t ab_len;
-        uint8_t *ptr = JS_GetArrayBuffer(ctx, &ab_len, buf);
-        *pfree = buf;
-        if (ptr) {
-            *plen = len;
-            return ptr + offset;
-        }
-        JS_FreeValue(ctx, buf);
+    static uint8_t empty[1];
+    int err;
+    uint8_t *data = qjs_get_bytes(&val, plen, &err);
+    if (err) {
+        *plen = 0;
         *pfree = JS_UNDEFINED;
-    } else {
-        JS_FreeValue(ctx, JS_GetException(ctx)); /* clear exception */
+        JS_ThrowTypeError(ctx, "Expected BufferSource (ArrayBuffer, TypedArray, or DataView)");
+        return NULL;
     }
-
-    /* Try ArrayBuffer directly */
-    size_t ab_len;
-    uint8_t *ptr = JS_GetArrayBuffer(ctx, &ab_len, val);
-    if (ptr) {
-        *plen = ab_len;
-        return ptr;
-    }
-
-    /* Try DataView */
-    JSValue dv_buf = JS_GetPropertyStr(ctx, val, "buffer");
-    if (!JS_IsUndefined(dv_buf) && !JS_IsException(dv_buf)) {
-        JSValue dv_offset = JS_GetPropertyStr(ctx, val, "byteOffset");
-        JSValue dv_len = JS_GetPropertyStr(ctx, val, "byteLength");
-        uint32_t off32 = 0, len32 = 0;
-        JS_ToUint32(ctx, &off32, dv_offset);
-        JS_ToUint32(ctx, &len32, dv_len);
-        JS_FreeValue(ctx, dv_offset);
-        JS_FreeValue(ctx, dv_len);
-
-        size_t buf_len;
-        uint8_t *buf_ptr = JS_GetArrayBuffer(ctx, &buf_len, dv_buf);
-        *pfree = dv_buf;
-        if (buf_ptr) {
-            *plen = len32;
-            return buf_ptr + off32;
-        }
-        JS_FreeValue(ctx, dv_buf);
-        *pfree = JS_UNDEFINED;
-    } else {
-        JS_FreeValue(ctx, dv_buf);
-    }
-
-    JS_ThrowTypeError(ctx, "Expected BufferSource (ArrayBuffer, TypedArray, or DataView)");
-    *plen = 0;
-    return NULL;
-}
-
-/* ================================================================
- * Helper: create a resolved Promise wrapping a value
- * ================================================================ */
-
-static JSValue new_resolved_promise(JSContext *ctx, JSValue val) {
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
-    JSValue resolve_fn = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-    JSValue result = JS_Call(ctx, resolve_fn, promise_ctor, 1, &val);
-    JS_FreeValue(ctx, resolve_fn);
-    JS_FreeValue(ctx, promise_ctor);
-    JS_FreeValue(ctx, global);
-    return result;
+    *pfree = JS_DupValue(ctx, val);
+    return data ? data : empty;
 }
 
 /* ================================================================
@@ -374,13 +312,7 @@ static JSValue new_resolved_promise(JSContext *ctx, JSValue val) {
 static JSValue new_rejected_promise(JSContext *ctx, const char *msg) {
     JSValue err = JS_NewError(ctx);
     JS_DefinePropertyValueStr(ctx, err, "message", JS_NewString(ctx, msg), JS_PROP_C_W_E);
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
-    JSValue reject_fn = JS_GetPropertyStr(ctx, promise_ctor, "reject");
-    JSValue result = JS_Call(ctx, reject_fn, promise_ctor, 1, &err);
-    JS_FreeValue(ctx, reject_fn);
-    JS_FreeValue(ctx, promise_ctor);
-    JS_FreeValue(ctx, global);
+    JSValue result = JS_NewSettledPromise(ctx, true, err);
     JS_FreeValue(ctx, err);
     return result;
 }
@@ -457,13 +389,7 @@ static JSValue js_cryptokey_get_algorithm(JSContext *ctx, JSValueConst this_val)
         /* publicExponent: typically 65537 */
         {
             uint8_t exp_bytes[] = {0x01, 0x00, 0x01}; /* 65537 */
-            JSValue ab = JS_NewArrayBufferCopy(ctx, exp_bytes, 3);
-            JSValue global = JS_GetGlobalObject(ctx);
-            JSValue u8_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
-            JSValue u8 = JS_CallConstructor(ctx, u8_ctor, 1, &ab);
-            JS_FreeValue(ctx, ab);
-            JS_FreeValue(ctx, u8_ctor);
-            JS_FreeValue(ctx, global);
+            JSValue u8 = JS_NewUint8ArrayCopy(ctx, exp_bytes, sizeof(exp_bytes));
             JS_DefinePropertyValueStr(ctx, obj, "publicExponent", u8, JS_PROP_C_W_E);
         }
         if (kd->hash_alg) {
@@ -494,15 +420,10 @@ static JSValue js_cryptokey_get_algorithm(JSContext *ctx, JSValueConst this_val)
         break;
     }
 
-    /* Freeze the algorithm object */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue obj_ctor = JS_GetPropertyStr(ctx, global, "Object");
-    JSValue freeze = JS_GetPropertyStr(ctx, obj_ctor, "freeze");
-    JS_Call(ctx, freeze, obj_ctor, 1, &obj);
-    JS_FreeValue(ctx, freeze);
-    JS_FreeValue(ctx, obj_ctor);
-    JS_FreeValue(ctx, global);
-
+    if (JS_FreezeObject(ctx, obj) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -542,28 +463,23 @@ static JSValue js_crypto_getRandomValues(JSContext *ctx, JSValueConst this_val,
     JSValue arg = argv[0];
 
     /* Must be an integer typed array */
-    size_t offset, len, bpe;
-    JSValue buf = JS_GetTypedArrayBuffer(ctx, arg, &offset, &len, &bpe);
-    if (JS_IsException(buf))
+    size_t len;
+    int err;
+    if (JS_GetTypedArrayType(arg) < 0)
         return JS_ThrowTypeError(ctx, "Argument must be an integer typed array");
+    uint8_t *ptr = qjs_get_bytes(&arg, &len, &err);
+    if (err)
+        return JS_ThrowTypeError(ctx, "Could not access ArrayBuffer data");
 
     /* Check byteLength <= 65536 */
     if (len > 65536) {
-        JS_FreeValue(ctx, buf);
         return JS_ThrowRangeError(ctx,
             "The ArrayBufferView's byte length (%zu) exceeds the number of bytes "
             "of entropy available via this API (65536)", len);
     }
 
-    size_t ab_len;
-    uint8_t *ptr = JS_GetArrayBuffer(ctx, &ab_len, buf);
-    JS_FreeValue(ctx, buf);
-    if (!ptr)
-        return JS_ThrowTypeError(ctx, "Could not access ArrayBuffer data");
-
     /* Fill with random bytes via WASI */
-    int rc = __wasi_random_get(ptr + offset, len);
-    if (rc != 0)
+    if (len > 0 && __wasi_random_get(ptr, len) != 0)
         return JS_ThrowInternalError(ctx, "random_get failed");
 
     return JS_DupValue(ctx, arg);
@@ -651,7 +567,7 @@ static JSValue js_subtle_digest(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, hash_buf, actual_len);
     js_free(ctx, hash_buf);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -979,7 +895,7 @@ static JSValue js_subtle_generateKey(JSContext *ctx, JSValueConst this_val,
         JS_DefinePropertyValueStr(ctx, pair, "privateKey", priv_obj, JS_PROP_C_W_E);
         JS_DefinePropertyValueStr(ctx, pair, "publicKey", pub_obj, JS_PROP_C_W_E);
 
-        JSValue result = new_resolved_promise(ctx, pair);
+        JSValue result = JS_NewSettledPromise(ctx, false, pair);
         JS_FreeValue(ctx, pair);
         return result;
     }
@@ -1003,7 +919,7 @@ static JSValue js_subtle_generateKey(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
 
     JSValue key_obj = make_cryptokey(ctx, kd);
-    JSValue result = new_resolved_promise(ctx, key_obj);
+    JSValue result = JS_NewSettledPromise(ctx, false, key_obj);
     JS_FreeValue(ctx, key_obj);
     return result;
 }
@@ -1233,7 +1149,7 @@ static JSValue js_subtle_importKey(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsUndefined(free_val)) JS_FreeValue(ctx, free_val);
 
     JSValue key_obj = make_cryptokey(ctx, kd);
-    JSValue result = new_resolved_promise(ctx, key_obj);
+    JSValue result = JS_NewSettledPromise(ctx, false, key_obj);
     JS_FreeValue(ctx, key_obj);
     return result;
 }
@@ -1286,7 +1202,7 @@ static JSValue js_subtle_exportKey(JSContext *ctx, JSValueConst this_val,
     }
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, buf, out_len);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1363,7 +1279,7 @@ static JSValue js_subtle_sign(JSContext *ctx, JSValueConst this_val,
     }
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, sig_buf, sig_len);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1432,7 +1348,7 @@ static JSValue js_subtle_verify(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsUndefined(data_free)) JS_FreeValue(ctx, data_free);
 
     JSValue bool_val = JS_NewBool(ctx, status == PSA_SUCCESS);
-    JSValue result = new_resolved_promise(ctx, bool_val);
+    JSValue result = JS_NewSettledPromise(ctx, false, bool_val);
     JS_FreeValue(ctx, bool_val);
     return result;
 }
@@ -1666,7 +1582,7 @@ static JSValue js_subtle_encrypt(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, out_len);
     js_free(ctx, out_buf);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1848,7 +1764,7 @@ static JSValue js_subtle_decrypt(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, out_len);
     js_free(ctx, out_buf);
-    JSValue result = new_resolved_promise(ctx, ab);
+    JSValue result = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result;
 }
@@ -1989,7 +1905,7 @@ static JSValue js_subtle_deriveBits(JSContext *ctx, JSValueConst this_val,
 
     JSValue ab = JS_NewArrayBufferCopy(ctx, out_buf, length_bytes);
     js_free(ctx, out_buf);
-    JSValue result2 = new_resolved_promise(ctx, ab);
+    JSValue result2 = JS_NewSettledPromise(ctx, false, ab);
     JS_FreeValue(ctx, ab);
     return result2;
 }
