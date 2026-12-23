@@ -202,8 +202,8 @@ describe('maxStackSize', () => {
     expect(vm.evalCode('1 + 2').consume((handle) => handle.toNumber())).toBe(3);
   });
 
-  it('makes stack exhaustion catchable by default', async () => {
-    using vm = await QuickJS.create(wasmBytes);
+  it.each([{}, { maxStackSize: undefined }])('makes stack exhaustion catchable by default: %o', async (options) => {
+    using vm = await QuickJS.create({ wasm: wasmBytes, ...options });
     expect(vm.evalCode(recurseUntilOverflow).consume((handle) => vm.dump(handle))).toMatchObject({
       name: 'RangeError',
       message: 'Maximum call stack size exceeded',
@@ -247,6 +247,28 @@ describe('maxStackSize', () => {
     vm.global.setProp('overflow', fn);
     expect(vm.evalCode(`(function caller() { return overflow() + new Error('x').stack })()`)
       .consume((handle) => handle.toString())).toMatch(/recovered[^]*caller/);
+  });
+
+  it('recovers inside a WASI override and keeps its caller', async () => {
+    let reenter = false;
+    let stack: string | undefined;
+    using vm: QuickJS = await QuickJS.create({
+      wasm: wasmBytes,
+      maxStackSize: 0,
+      wasi: () => ({
+        clock_time_get() {
+          if (reenter) {
+            reenter = false;
+            expect(() => vm.evalCode('(function f() { f(); })()')).toThrow(RangeError);
+            stack = vm.evalCode(`new Error('x').stack`).consume((handle) => handle.toString());
+          }
+          return 0;
+        },
+      }),
+    });
+    reenter = true;
+    vm.evalCode('(function caller() { return Date.now(); })()').dispose();
+    expect(stack).toContain('caller');
   });
 
   it('re-applies the configured limit after snapshot restore', async () => {

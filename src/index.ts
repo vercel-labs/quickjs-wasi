@@ -818,7 +818,7 @@ export class QuickJS {
     }
 
     // Apply runtime limits
-    QuickJS.applyLimits(vm, { maxStackSize: DEFAULT_STACK_SIZE, ...opts });
+    QuickJS.applyLimits(vm, { ...opts, maxStackSize: opts.maxStackSize ?? DEFAULT_STACK_SIZE });
 
     return vm;
   }
@@ -1136,7 +1136,13 @@ export class QuickJS {
     const wasiBuiltins = createWasiShim(() => memory!);
 
     // Resolve user overrides via factory
-    const wasiUserOverrides = wasiOptions ? wasiOptions(memoryProxy) : undefined;
+    const wasiUserOverrides = wasiOptions ? { ...wasiOptions(memoryProxy) } : undefined;
+    for (const [name, override] of Object.entries(wasiUserOverrides ?? {})) {
+      if (typeof override !== 'function') continue;
+      // The exports are not set yet while the module initializes.
+      wasiUserOverrides![name] = (...args: any[]) =>
+        vm.exports ? vm.enterHost(() => (override as Function)(...args)) : (override as Function)(...args);
+    }
 
     // Final shim for the main module: builtins + user overrides
     const wasiShim = { ...wasiBuiltins, ...wasiUserOverrides };
