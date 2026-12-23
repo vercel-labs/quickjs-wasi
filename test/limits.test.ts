@@ -202,6 +202,75 @@ describe('maxStackSize', () => {
     expect(vm.evalCode('1 + 2').consume((handle) => handle.toNumber())).toBe(3);
   });
 
+  it.each([{}, { maxStackSize: undefined }])('makes stack exhaustion catchable by default: %o', async (options) => {
+    using vm = await QuickJS.create({ wasm: wasmBytes, ...options });
+    expect(vm.evalCode(recurseUntilOverflow).consume((handle) => vm.dump(handle))).toMatchObject({
+      name: 'RangeError',
+      message: 'Maximum call stack size exceeded',
+    });
+  });
+
+  it('keeps the original limit when restoring without one', async () => {
+    let snapshot;
+    {
+      using vm = await QuickJS.create({ wasm: wasmBytes, maxStackSize: 32 * 1024 });
+      snapshot = vm.snapshot();
+    }
+    using original = await QuickJS.restore(snapshot, wasmBytes);
+    using larger = await QuickJS.restore(snapshot, { wasm: wasmBytes, maxStackSize: 128 * 1024 });
+    const depth = (vm: QuickJS) => (vm.evalCode(recurseUntilOverflow)
+      .consume((handle) => vm.dump(handle)) as { depth: number }).depth;
+    expect(depth(original)).toBeLessThan(depth(larger) / 2);
+  });
+
+  // Without a limit, or in the parser, the host runs out of stack first.
+  it.each([
+    ['recursion without a limit', '(function f() { f(); })()', 0],
+    ['nested source', `eval('['.repeat(100000))`, undefined],
+    ['nested JSON', `JSON.parse('['.repeat(100000))`, undefined],
+  ])('recovers when the host runs out of stack: %s', async (_name, code, maxStackSize) => {
+    using vm = await QuickJS.create({ wasm: wasmBytes, ...(maxStackSize === undefined ? {} : { maxStackSize }) });
+    // Each failure used to lose native stack space, until the VM broke.
+    for (let i = 0; i < 20; i++) expect(() => vm.evalCode(code)).toThrow(RangeError);
+    // Creating an error walks the frames that were discarded.
+    expect(vm.evalCode(`(function named() { return new Error('x').stack })()`)
+      .consume((handle) => handle.toString())).toContain('named');
+    expect(vm.evalCode('1 + 2').consume((handle) => handle.toNumber())).toBe(3);
+  });
+
+  it('recovers inside a host function and returns to its caller', async () => {
+    using vm = await QuickJS.create({ wasm: wasmBytes, maxStackSize: 0 });
+    using fn = vm.newFunction('overflow', () => {
+      expect(() => vm.evalCode('(function f() { f(); })()')).toThrow(RangeError);
+      return vm.newString('recovered');
+    });
+    vm.global.setProp('overflow', fn);
+    expect(vm.evalCode(`(function caller() { return overflow() + new Error('x').stack })()`)
+      .consume((handle) => handle.toString())).toMatch(/recovered[^]*caller/);
+  });
+
+  it('recovers inside a WASI override and keeps its caller', async () => {
+    let reenter = false;
+    let stack: string | undefined;
+    using vm: QuickJS = await QuickJS.create({
+      wasm: wasmBytes,
+      maxStackSize: 0,
+      wasi: () => ({
+        clock_time_get() {
+          if (reenter) {
+            reenter = false;
+            expect(() => vm.evalCode('(function f() { f(); })()')).toThrow(RangeError);
+            stack = vm.evalCode(`new Error('x').stack`).consume((handle) => handle.toString());
+          }
+          return 0;
+        },
+      }),
+    });
+    reenter = true;
+    vm.evalCode('(function caller() { return Date.now(); })()').dispose();
+    expect(stack).toContain('caller');
+  });
+
   it('re-applies the configured limit after snapshot restore', async () => {
     const vm1 = await QuickJS.create(wasmBytes);
     vm1.evalCode('globalThis.beforeSnapshot = 42').dispose();

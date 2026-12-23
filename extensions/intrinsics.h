@@ -29,6 +29,9 @@ typedef JSValue QJSCloneFunc(JSContext *ctx, JSValueConst value);
 extern int qjs_register_clone(JSClassID class_id, QJSCloneFunc *clone);
 extern void qjs_clone_object(JSValue *result, JSValue *value);
 
+/* Exported by the main module. Recursive functions must check this and throw. */
+extern int qjs_is_stack_overflow(void);
+
 /* Init only: the global `name`, or undefined if that intrinsic is disabled. */
 static inline JSValue ext_capture_global(JSContext *ctx, const char *name) {
     JSValue global = JS_GetGlobalObject(ctx);

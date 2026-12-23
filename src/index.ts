@@ -34,6 +34,13 @@ import {
  */
 export const MAX_STACK_SIZE = 512 * 1024;
 
+/**
+ * Default for {@link QuickJSOptions.maxStackSize}. Low enough that recursive
+ * guest code gets a catchable `RangeError` before a typical host, such as
+ * Node.js with its default settings, runs out of stack itself.
+ */
+export const DEFAULT_STACK_SIZE = 256 * 1024;
+
 export type HostFunction = (this: JSValueHandle, ...args: JSValueHandle[]) => JSValueHandle;
 
 /**
@@ -252,7 +259,8 @@ export interface QuickJSOptions {
   /**
    * Maximum native stack space QuickJS may consume, in bytes.
    * Must be an integer between 0 and {@link MAX_STACK_SIZE}. Set to 0 to
-   * disable the QuickJS stack guard.
+   * disable the QuickJS stack guard. Defaults to {@link DEFAULT_STACK_SIZE},
+   * or to the limit of the original VM when restoring a snapshot.
    */
   maxStackSize?: number;
   /**
@@ -506,6 +514,8 @@ interface QuickJSExports {
   // Runtime limits
   qjs_set_memory_limit(limit: number): void;
   qjs_set_max_stack_size(size: number): void;
+  qjs_get_stack_frame(): number;
+  qjs_unwind(framePtr: number): number;
   qjs_set_interrupt_handler(enable: number): void;
   qjs_set_promise_rejection_handler(enable: number): void;
   qjs_set_module_loader(enable: number): void;
@@ -656,7 +666,65 @@ export class QuickJS {
 
   private setInstance(instance: WebAssembly.Instance) {
     this.instance = instance;
-    this.exports = instance.exports as unknown as QuickJSExports;
+    this.exports = this.guardExports(instance.exports);
+    this.hostStack = this.exports.__stack_pointer.value;
+  }
+
+  /**
+   * The QuickJS stack frame that called the running host function, if any, and
+   * the stack pointer. Every call that the host makes starts and ends with these.
+   */
+  private hostFrame = 0;
+  private hostStack = 0;
+
+  /**
+   * Wrap the WASM exports so that the VM survives an exception passing through
+   * them. The usual cause is the host running out of stack. WebAssembly frames
+   * are then discarded without running, so restore what they would have.
+   */
+  private guardExports(exports: WebAssembly.Exports): QuickJSExports {
+    const guarded: Record<string, unknown> = {};
+    const stackPointer = exports.__stack_pointer as WebAssembly.Global;
+    const unwind = exports.qjs_unwind as (framePtr: number) => number;
+    const recover = (error: unknown): never => {
+      stackPointer.value = this.hostStack;
+      if (unwind(this.hostFrame) < 0 && !this.disposed) {
+        this.asyncFailure = { error };
+        this.dispose();
+      }
+      throw error;
+    };
+    // Called often, never call back into the host or run guest code
+    const leaf = /^(wasm_(malloc|free)|qjs_is_\w+|qjs_get_(bool|float64|value_ptr|typed_array_type))$/;
+    for (const [name, value] of Object.entries(exports)) {
+      // Fixed parameters, because rest parameters are slow on this path.
+      // WebAssembly ignores extra arguments.
+      guarded[name] = typeof value !== 'function' || leaf.test(name) ? value
+        : (a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown) => {
+          try {
+            return value(a, b, c, d, e, f);
+          } catch (error) {
+            return recover(error);
+          }
+        };
+    }
+    // V8 looks up a property of an object with this many added keys in a hash
+    // table on every call. Using the object as a prototype makes it optimize that.
+    Object.create(guarded);
+    return guarded as unknown as QuickJSExports;
+  }
+
+  /** Run host code called from QuickJS, noting where it was called from. */
+  private enterHost<T>(fn: () => T): T {
+    const { hostFrame, hostStack } = this;
+    this.hostStack = this.exports.__stack_pointer.value;
+    this.hostFrame = this.exports.qjs_get_stack_frame();
+    try {
+      return fn();
+    } finally {
+      this.hostFrame = hostFrame;
+      this.hostStack = hostStack;
+    }
   }
 
   // ---- Cached property accessors ----
@@ -759,7 +827,7 @@ export class QuickJS {
     }
 
     // Apply runtime limits
-    QuickJS.applyLimits(vm, opts);
+    QuickJS.applyLimits(vm, { ...opts, maxStackSize: opts.maxStackSize ?? DEFAULT_STACK_SIZE });
 
     return vm;
   }
@@ -819,6 +887,7 @@ export class QuickJS {
 
     // Restore the stack pointer
     vm.exports.__stack_pointer.value = snapshot.stackPointer;
+    vm.hostStack = snapshot.stackPointer;
 
     // Apply runtime limits
     QuickJS.applyLimits(vm, opts);
@@ -1077,13 +1146,30 @@ export class QuickJS {
     const wasiBuiltins = createWasiShim(() => memory!);
 
     // Resolve user overrides via factory
-    const wasiUserOverrides = wasiOptions ? wasiOptions(memoryProxy) : undefined;
+    const wasiUserOverrides = wasiOptions ? { ...wasiOptions(memoryProxy) } : undefined;
+    for (const [name, override] of Object.entries(wasiUserOverrides ?? {})) {
+      if (typeof override !== 'function') continue;
+      // The exports are not set yet while the module initializes.
+      wasiUserOverrides![name] = (...args: any[]) =>
+        vm.exports ? vm.enterHost(() => (override as Function)(...args)) : (override as Function)(...args);
+    }
 
     // Final shim for the main module: builtins + user overrides
     const wasiShim = { ...wasiBuiltins, ...wasiUserOverrides };
 
-    const hostCall = (namePtr: number, nameLen: number, thisPtr: number, argc: number, argvPtr: number): number => {
-      return vm.handleHostCall(namePtr, nameLen, thisPtr, argc, argvPtr);
+    const hostCall = (
+      namePtr: number, nameLen: number, thisPtr: number, argc: number, argvPtr: number, frame: number, stack: number,
+    ): number => {
+      // enterHost(), without a closure
+      const { hostFrame, hostStack } = vm;
+      vm.hostFrame = frame;
+      vm.hostStack = stack;
+      try {
+        return vm.handleHostCall(namePtr, nameLen, thisPtr, argc, argvPtr);
+      } finally {
+        vm.hostFrame = hostFrame;
+        vm.hostStack = hostStack;
+      }
     };
 
     const hostInterrupt = (): number => {
@@ -1166,11 +1252,15 @@ export class QuickJS {
     const instance = await WebAssembly.instantiate(module, {
       env: {
         host_call: hostCall,
-        host_interrupt: hostInterrupt,
-        host_promise_rejection: hostPromiseRejection,
-        host_module_normalize: hostModuleNormalize,
-        host_module_load: hostModuleLoad,
-        host_get_timezone_offset: hostGetTimezoneOffset,
+        host_interrupt: () => vm.enterHost(hostInterrupt),
+        host_promise_rejection: (promisePtr: number, reasonPtr: number, isHandled: number) =>
+          vm.enterHost(() => hostPromiseRejection(promisePtr, reasonPtr, isHandled)),
+        host_module_normalize: (baseNamePtr: number, namePtr: number) =>
+          vm.enterHost(() => hostModuleNormalize(baseNamePtr, namePtr)),
+        host_module_load: (namePtr: number, outLenPtr: number) =>
+          vm.enterHost(() => hostModuleLoad(namePtr, outLenPtr)),
+        host_get_timezone_offset: (hi: number, lo: number) =>
+          vm.enterHost(() => hostGetTimezoneOffset(hi, lo)),
       },
       wasi_snapshot_preview1: wasiShim,
     });

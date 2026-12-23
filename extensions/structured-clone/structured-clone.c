@@ -464,6 +464,9 @@ static int clone_properties(JSContext *ctx, JSValue dst, JSValue src, CloneMemor
 /* ---- Core algorithm ---- */
 
 static JSValue structured_clone_internal(JSContext *ctx, JSValue value, CloneMemory *mem) {
+    if (qjs_is_stack_overflow())
+        return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+
     /* Primitives: return as-is (they're immutable) */
     if (JS_IsUndefined(value) || JS_IsNull(value))
         return JS_DupValue(ctx, value);
