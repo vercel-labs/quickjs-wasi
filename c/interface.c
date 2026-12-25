@@ -433,6 +433,7 @@ static JSRuntime *qjs_new_runtime(void) {
 /* Keep native accessors in snapshot memory, independent of guest mutations. */
 static JSValue dv_buffer = JS_UNDEFINED, dv_offset = JS_UNDEFINED, dv_length = JS_UNDEFINED;
 static JSValue ta_buffer = JS_UNDEFINED, ta_length = JS_UNDEFINED;
+static JSValue symbol_key_for = JS_UNDEFINED;
 /* Private to the embedding. A snapshot of a prepared VM carries the
  * helper and its pristine references along with the compiled script. */
 static JSValue checkpoint_helper = JS_UNDEFINED;
@@ -457,7 +458,13 @@ static JSValue get_native_getter(JSValue proto, const char *name) {
 void qjs_destroy(void);
 
 static int qjs_finish_init(void) {
-    if (JS_RegisterContinuationFunction(ctx, "quickjs-wasi:host-callback:v1",
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
+    symbol_key_for = JS_GetPropertyStr(ctx, symbol, "keyFor");
+    JS_FreeValue(ctx, symbol);
+    JS_FreeValue(ctx, global);
+    if (!JS_IsFunction(ctx, symbol_key_for) ||
+        JS_RegisterContinuationFunction(ctx, "quickjs-wasi:host-callback:v1",
                                         host_callback_trampoline) < 0) {
         qjs_destroy();
         return -1;
@@ -721,6 +728,8 @@ void qjs_destroy(void) {
         JS_FreeValue(ctx, dv_length);
         JS_FreeValue(ctx, ta_buffer);
         JS_FreeValue(ctx, ta_length);
+        JS_FreeValue(ctx, symbol_key_for);
+        symbol_key_for = JS_UNDEFINED;
         JS_FreeValue(ctx, checkpoint_helper);
         checkpoint_helper = JS_UNDEFINED;
         guest_started = false;
@@ -963,39 +972,12 @@ JSValue *qjs_new_symbol(const char *description, size_t len, int is_global) {
 }
 
 /*
- * Get the description of a symbol. For global symbols (Symbol.for()),
- * returns the key via Symbol.keyFor(). For local symbols, returns
- * the description property.
- *
- * Returns:
- *   0 = not a symbol
- *   1 = global symbol (description written to out)
- *   2 = local symbol (description written to out)
+ * Get the key of a symbol from Symbol.for(), which does not run guest code.
+ * Returns undefined for any other symbol, or JS_EXCEPTION.
  */
-__attribute__((export_name("qjs_get_symbol_description")))
-int qjs_get_symbol_description(JSValue *val, JSValue **desc_out) {
-    if (!JS_IsSymbol(*val)) return 0;
-
-    /* Try Symbol.keyFor(sym) to detect global symbols */
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue symbol_obj = JS_GetPropertyStr(ctx, global, "Symbol");
-    JSValue key_for_fn = JS_GetPropertyStr(ctx, symbol_obj, "keyFor");
-    JSValue key_for_result = JS_Call(ctx, key_for_fn, symbol_obj, 1, val);
-    JS_FreeValue(ctx, key_for_fn);
-    JS_FreeValue(ctx, symbol_obj);
-    JS_FreeValue(ctx, global);
-
-    if (!JS_IsUndefined(key_for_result)) {
-        /* Global symbol: keyFor returned the description string */
-        *desc_out = jsvalue_to_heap(key_for_result);
-        return 1;
-    }
-    JS_FreeValue(ctx, key_for_result);
-
-    /* Local symbol: get the .description property */
-    JSValue desc = JS_GetPropertyStr(ctx, *val, "description");
-    *desc_out = jsvalue_to_heap(desc);
-    return 2;
+__attribute__((export_name("qjs_get_symbol_key")))
+JSValue *qjs_get_symbol_key(JSValue *val) {
+    return jsvalue_to_heap(JS_Call(ctx, symbol_key_for, JS_UNDEFINED, 1, val));
 }
 
 /* ---- Value Extraction ---- */
@@ -1005,6 +987,12 @@ double qjs_get_float64(JSValue *val) {
     double d;
     JS_ToFloat64(ctx, &d, *val);
     return d;
+}
+
+/* JavaScript ToNumber. Returns a new value, or JS_EXCEPTION. */
+__attribute__((export_name("qjs_to_number")))
+JSValue *qjs_to_number(JSValue *val) {
+    return jsvalue_to_heap(JS_ToNumber(ctx, *val));
 }
 
 __attribute__((export_name("qjs_get_string")))

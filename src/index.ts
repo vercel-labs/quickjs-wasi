@@ -406,6 +406,7 @@ interface QuickJSExports {
 
   // Value extraction
   qjs_get_float64(valPtr: number): number;
+  qjs_to_number(valPtr: number): number;
   qjs_get_string(valPtr: number): number;
   qjs_free_cstring(strPtr: number): void;
   qjs_typeof(valPtr: number): number;
@@ -443,7 +444,7 @@ interface QuickJSExports {
 
   // Symbol
   qjs_new_symbol(descPtr: number, descLen: number, isGlobal: number): number;
-  qjs_get_symbol_description(valPtr: number, descOutPtr: number): number;
+  qjs_get_symbol_key(valPtr: number): number;
 
   // Property access by value (for symbol keys)
   qjs_get_prop_value(objPtr: number, keyPtr: number): number;
@@ -648,6 +649,11 @@ export class QuickJS {
 
   // Handles that must be freed on dispose (e.g. unresolved promise resolve/reject functions)
   private _ownedHandles = new Set<JSValueHandle>();
+
+  /** The host function call in progress, or 0, and which one created each exception */
+  private hostCall = 0;
+  private hostCallCount = 0;
+  private exceptionCalls = new WeakMap<JSException, number>();
 
   /**
    * The innermost active `withScope()` batch, if any. New non-singleton
@@ -1344,11 +1350,21 @@ export class QuickJS {
       }
     }
 
+    const outerCall = this.hostCall;
+    const hostCall = (this.hostCall = ++this.hostCallCount);
     try {
       const result = callback.call(thisHandle, ...args);
       return this.exports.qjs_dup_value(result.ptr);
     } catch (err) {
-      return this.throwHostException(err);
+      try {
+        return this.throwHostException(err);
+      } finally {
+        // The guest now owns an exception that was created during this call.
+        // Keeping our handle would leak one each time the guest catches it.
+        if (err instanceof JSException && this.exceptionCalls.get(err) === hostCall) err.dispose();
+      }
+    } finally {
+      this.hostCall = outerCall;
     }
   }
 
@@ -1423,7 +1439,9 @@ export class QuickJS {
     this._activeScope?.delete(exc);
     this._ownedHandles.add(exc);
     exc._onDispose = () => this._ownedHandles.delete(exc);
-    throw new JSException(exc);
+    const exception = new JSException(exc);
+    if (this.hostCall) this.exceptionCalls.set(exception, this.hostCall);
+    throw exception;
   }
 
   /**
@@ -2424,10 +2442,21 @@ export class QuickJS {
   /**
    * Get a property from an object using a JSValueHandle key.
    * Supports symbol keys (including `Symbol.for()`).
+   * Throws a {@link JSException} if a getter or proxy trap throws.
    */
   getProp(obj: JSValueHandle, key: JSValueHandle): JSValueHandle {
     this.assertNotDisposed();
-    return new JSValueHandle(this, this.exports.qjs_get_prop_value(obj.ptr, key.ptr));
+    return this._checked(new JSValueHandle(this, this.exports.qjs_get_prop_value(obj.ptr, key.ptr)));
+  }
+
+  /** @internal Throw the pending exception if `handle` holds its marker. */
+  _checked(handle: JSValueHandle): JSValueHandle {
+    return this.throwIfException(handle);
+  }
+
+  /** @internal */
+  _throwPendingException(): never {
+    return this.throwPendingException();
   }
 
   /**
@@ -2487,8 +2516,8 @@ export class QuickJS {
   /**
    * Convert a QuickJS handle to a host JavaScript value.
    * Handles strings, numbers, booleans, null, undefined, bigint, arrays,
-   * errors, functions, and plain objects. Circular references in objects
-   * are returned as `undefined`.
+   * errors, functions, and plain objects. Circular references are preserved.
+   * If guest code throws while a value is read, that value becomes an `Error`.
    */
   dump(handle: JSValueHandle): unknown {
     this.assertNotDisposed();
@@ -2505,30 +2534,15 @@ export class QuickJS {
     if (e.qjs_is_string(handle.ptr)) return handle.toString();
     if (e.qjs_is_big_int(handle.ptr)) return handle.toBigInt();
     if (e.qjs_is_symbol(handle.ptr)) {
-      const descOutPtr = e.wasm_malloc(4);
-      const kind = e.qjs_get_symbol_description(handle.ptr, descOutPtr);
-      const view = new DataView(e.memory.buffer);
-      const descPtr = view.getUint32(descOutPtr, true);
-      e.wasm_free(descOutPtr);
-      if (kind === 1) {
-        // Global symbol: reconstruct as Symbol.for(description)
-        const descHandle = new JSValueHandle(this, descPtr);
-        const description = descHandle.toString();
-        descHandle.dispose();
-        return Symbol.for(description);
-      } else if (kind === 2) {
-        // Local (anonymous) symbol: can't be reconstructed on host
-        const descHandle = new JSValueHandle(this, descPtr);
-        descHandle.dispose();
-        return undefined;
-      }
-      return undefined;
+      using key = this._checked(new JSValueHandle(this, e.qjs_get_symbol_key(handle.ptr)));
+      // Any other symbol can't be reconstructed on the host.
+      return key.isUndefined ? undefined : Symbol.for(key.toString());
     }
     if (e.qjs_is_array_buffer(handle.ptr)) return handle.toArrayBuffer();
 
     if (e.qjs_is_exception(handle.ptr)) {
       const exc = this.getException();
-      const msg = exc.toString();
+      const msg = exc._tryToString() ?? 'unknown exception';
       exc.dispose();
       return new Error(msg);
     }
@@ -2570,15 +2584,9 @@ export class QuickJS {
     }
 
     if (e.qjs_is_error(handle.ptr)) {
-      const nameHandle = handle.getProp('name');
-      const msgHandle = handle.getProp('message');
-      const stackHandle = handle.getProp('stack');
-      const name = nameHandle.isUndefined ? 'Error' : nameHandle.toString();
-      const message = msgHandle.isUndefined ? '' : msgHandle.toString();
-      const stack = stackHandle.isUndefined ? undefined : stackHandle.toString();
-      nameHandle.dispose();
-      msgHandle.dispose();
-      stackHandle.dispose();
+      const name = handle._tryGetString('name') ?? 'Error';
+      const message = handle._tryGetString('message') ?? '';
+      const stack = handle._tryGetString('stack');
       const err = new Error(message);
       err.name = name;
       if (stack !== undefined) {
@@ -2591,8 +2599,9 @@ export class QuickJS {
       const keysPtr = e.qjs_get_own_property_names(handle.ptr);
       const keysHandle = new JSValueHandle(this, keysPtr);
       if (e.qjs_is_exception(keysHandle.ptr) !== 0) {
+        const error = this._dump(keysHandle, visited);
         keysHandle.dispose();
-        return {};
+        return error;
       }
       const lenHandle = keysHandle.getProp('length');
       const len = e.qjs_get_float64(lenHandle.ptr);
@@ -2609,7 +2618,7 @@ export class QuickJS {
         const key = keyHandle.toString();
         keyHandle.dispose();
 
-        const valHandle = handle.getProp(key);
+        const valHandle = handle._getPropRaw(key);
         // Define rather than assign, so an own "__proto__" key stays a data property.
         Object.defineProperty(obj, key, {
           value: this._dump(valHandle, visited),
@@ -3028,7 +3037,9 @@ function decodeWtf8(bytes: Uint8Array): string {
  *
  * The `handle` must be disposed when you're done with it (or use `using`).
  * If the error propagates uncaught, the handle will be cleaned up when the
- * VM is disposed.
+ * VM is disposed. If it propagates out of the host function call that it was
+ * created in, it is passed to the guest and the handle is disposed. To keep
+ * the value after that, `dup()` the handle.
  */
 export class JSException extends Error {
   /**
@@ -3053,10 +3064,10 @@ export class JSException extends Error {
     delete (this as any).stack;
 
     // Read error properties eagerly and cache them.
-    using msgHandle = handle.getProp('message');
-    this.#name = handle.getProp('name').consume(h => h.isUndefined ? 'Error' : h.toString());
-    this.#message = msgHandle.isUndefined ? handle.toString() : msgHandle.toString();
-    this.#stack = handle.getProp('stack').consume(h => h.isUndefined ? undefined : h.toString());
+    // The value may be anything, so reading it can throw another exception.
+    this.#name = handle._tryGetString('name') ?? 'Error';
+    this.#message = handle._tryGetString('message') ?? handle._tryToString() ?? 'unknown exception';
+    this.#stack = handle._tryGetString('stack');
   }
 
   override get name(): string {
@@ -3348,7 +3359,7 @@ export class JSValueHandle {
     // pending on the context.
     if (this.vm._getExports().qjs_is_exception(h.ptr) !== 0) {
       h.dispose();
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     try {
       return h.isUndefined ? undefined : h.toString();
@@ -3373,30 +3384,18 @@ export class JSValueHandle {
    * Get the length property of this value (for arrays, strings, etc.).
    */
   get length(): number {
-    const h = this.getProp('length');
-    const n = h.toNumber();
-    h.dispose();
-    return n;
+    using h = this.getProp('length');
+    return h.toNumber();
   }
 
   /**
    * Get the constructor name of this object, or undefined if unavailable.
    */
   get constructorName(): string | undefined {
-    const ctor = this.getProp('constructor');
-    if (ctor.isUndefined || ctor.isNull) {
-      ctor.dispose();
-      return undefined;
-    }
-    const name = ctor.getProp('name');
-    ctor.dispose();
-    if (name.isUndefined || name.isNull) {
-      name.dispose();
-      return undefined;
-    }
-    const result = name.toString();
-    name.dispose();
-    return result;
+    using ctor = this.getProp('constructor');
+    if (ctor.isUndefined || ctor.isNull) return undefined;
+    using name = ctor.getProp('name');
+    return name.isUndefined || name.isNull ? undefined : name.toString();
   }
 
   /**
@@ -3404,12 +3403,7 @@ export class JSValueHandle {
    */
   keys(): string[] {
     const e = this.vm._getExports();
-    const keysPtr = e.qjs_get_own_property_names(this.ptr);
-    const keysHandle = new JSValueHandle(this.vm, keysPtr);
-    if (e.qjs_is_exception(keysHandle.ptr) !== 0) {
-      keysHandle.dispose();
-      return [];
-    }
+    const keysHandle = this.vm._checked(new JSValueHandle(this.vm, e.qjs_get_own_property_names(this.ptr)));
     const lenHandle = keysHandle.getProp('length');
     const len = e.qjs_get_float64(lenHandle.ptr);
     lenHandle.dispose();
@@ -3430,12 +3424,7 @@ export class JSValueHandle {
    */
   getOwnPropertyNames(): string[] {
     const e = this.vm._getExports();
-    const keysPtr = e.qjs_get_own_property_names_all(this.ptr);
-    const keysHandle = new JSValueHandle(this.vm, keysPtr);
-    if (e.qjs_is_exception(keysHandle.ptr) !== 0) {
-      keysHandle.dispose();
-      return [];
-    }
+    const keysHandle = this.vm._checked(new JSValueHandle(this.vm, e.qjs_get_own_property_names_all(this.ptr)));
     const lenHandle = keysHandle.getProp('length');
     const len = e.qjs_get_float64(lenHandle.ptr);
     lenHandle.dispose();
@@ -3462,12 +3451,7 @@ export class JSValueHandle {
    */
   getOwnPropertyKeys(): Array<string | JSValueHandle> {
     const e = this.vm._getExports();
-    const keysPtr = e.qjs_get_own_property_keys(this.ptr);
-    const keysHandle = new JSValueHandle(this.vm, keysPtr);
-    if (e.qjs_is_exception(keysHandle.ptr) !== 0) {
-      keysHandle.dispose();
-      return [];
-    }
+    const keysHandle = this.vm._checked(new JSValueHandle(this.vm, e.qjs_get_own_property_keys(this.ptr)));
     const lenHandle = keysHandle.getProp('length');
     const len = e.qjs_get_float64(lenHandle.ptr);
     lenHandle.dispose();
@@ -3517,7 +3501,7 @@ export class JSValueHandle {
     if (descPtr === 0) return undefined; /* no such own property */
     using descHandle = new JSValueHandle(this.vm, descPtr);
     if (e.qjs_is_exception(descHandle.ptr) !== 0) {
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     const enumerable = descHandle.getProp('enumerable').consume(h => e.qjs_get_bool(h.ptr) !== 0);
     const configurable = descHandle.getProp('configurable').consume(h => e.qjs_get_bool(h.ptr) !== 0);
@@ -3541,34 +3525,33 @@ export class JSValueHandle {
    * Check if a property is an own property (equivalent to Object.prototype.hasOwnProperty).
    */
   hasOwnProperty(name: string): boolean {
-    if (stringKeyNeedsValuePath(name)) {
-      using keyHandle = this.vm.newString(name);
-      return (
-        this.vm._getExports().qjs_has_own_property_value(this.ptr, keyHandle.ptr) === 1
-      );
-    }
-    const { ptr: namePtr } = this.vm._writeString(name);
-    const result = this.vm._getExports().qjs_has_own_property(this.ptr, namePtr);
-    this.vm._getExports().wasm_free(namePtr);
-    return result === 1;
+    const e = this.vm._getExports();
+    return this.testProperty(name, e.qjs_has_own_property, e.qjs_has_own_property_value);
   }
 
   /**
    * Check if a property is enumerable (equivalent to Object.prototype.propertyIsEnumerable).
    */
   propertyIsEnumerable(name: string): boolean {
+    const e = this.vm._getExports();
+    return this.testProperty(name, e.qjs_property_is_enumerable, e.qjs_property_is_enumerable_value);
+  }
+
+  private testProperty(
+    name: string,
+    byString: (objPtr: number, namePtr: number) => number,
+    byValue: (objPtr: number, keyPtr: number) => number,
+  ): boolean {
+    let result: number;
     if (stringKeyNeedsValuePath(name)) {
       using keyHandle = this.vm.newString(name);
-      return (
-        this.vm._getExports().qjs_property_is_enumerable_value(
-          this.ptr,
-          keyHandle.ptr
-        ) === 1
-      );
+      result = byValue(this.ptr, keyHandle.ptr);
+    } else {
+      const { ptr: namePtr } = this.vm._writeString(name);
+      result = byString(this.ptr, namePtr);
+      this.vm._getExports().wasm_free(namePtr);
     }
-    const { ptr: namePtr } = this.vm._writeString(name);
-    const result = this.vm._getExports().qjs_property_is_enumerable(this.ptr, namePtr);
-    this.vm._getExports().wasm_free(namePtr);
+    if (result < 0) this.vm._throwPendingException();
     return result === 1;
   }
 
@@ -3577,7 +3560,7 @@ export class JSValueHandle {
    */
   getPrototypeOf(): JSValueHandle {
     const protoPtr = this.vm._getExports().qjs_get_prototype_of(this.ptr);
-    return new JSValueHandle(this.vm, protoPtr);
+    return this.vm._checked(new JSValueHandle(this.vm, protoPtr));
   }
 
   /**
@@ -3590,7 +3573,7 @@ export class JSValueHandle {
     const handle = new JSValueHandle(this.vm, ptr);
     if (this.vm._getExports().qjs_is_exception(handle.ptr) !== 0) {
       handle.dispose();
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     return handle;
   }
@@ -3605,20 +3588,26 @@ export class JSValueHandle {
     const handle = new JSValueHandle(this.vm, ptr);
     if (this.vm._getExports().qjs_is_exception(handle.ptr) !== 0) {
       handle.dispose();
-      throw new JSException(this.vm.getException());
+      this.vm._throwPendingException();
     }
     return handle;
   }
 
   /**
    * Get a property by name.
+   * Throws a {@link JSException} if a getter or proxy trap throws.
    */
   getProp(name: string): JSValueHandle {
+    return this.vm._checked(this._getPropRaw(name));
+  }
+
+  /** @internal Like getProp(), but may return a handle that marks a pending exception. */
+  _getPropRaw(name: string): JSValueHandle {
     if (stringKeyNeedsValuePath(name)) {
       // A NUL or lone surrogate in the key cannot cross the C-string
       // API; go through a length-aware guest string key instead.
       using keyHandle = this.vm.newString(name);
-      return this.vm.getProp(this, keyHandle);
+      return new JSValueHandle(this.vm, this.vm._getExports().qjs_get_prop_value(this.ptr, keyHandle.ptr));
     }
     const { ptr: namePtr } = this.vm._writeString(name);
     const resultPtr = this.vm._getExports().qjs_get_prop_string(this.ptr, namePtr);
@@ -3647,9 +3636,15 @@ export class JSValueHandle {
 
   /**
    * Extract the value as a number.
+   *
+   * Values that are not numbers are converted, which can run guest code. Throws
+   * a {@link JSException} if that throws.
    */
   toNumber(): number {
-    return this.vm._getExports().qjs_get_float64(this.ptr);
+    const e = this.vm._getExports();
+    if (e.qjs_is_number(this.ptr)) return e.qjs_get_float64(this.ptr);
+    using number = this.vm._checked(new JSValueHandle(this.vm, e.qjs_to_number(this.ptr)));
+    return e.qjs_get_float64(number.ptr);
   }
 
   /**
@@ -3666,7 +3661,7 @@ export class JSValueHandle {
       const bufPtr = e.qjs_get_big_int_bytes(this.ptr, lenOutPtr);
       const len = new DataView(e.memory.buffer).getUint32(lenOutPtr, true);
       e.wasm_free(lenOutPtr);
-      if (bufPtr === 0) throw new JSException(this.vm.getException());
+      if (bufPtr === 0) this.vm._throwPendingException();
       const bytes = new Uint8Array(e.memory.buffer, bufPtr, len).slice();
       e.wasm_free(bufPtr);
       return bytesToBigInt(bytes);
@@ -3725,9 +3720,31 @@ export class JSValueHandle {
    * `valueOf()` / `Symbol.toPrimitive` on the value or its prototype chain,
    * and proxy traps. Guard with `isString` when the caller must not run guest
    * code, and call a captured intrinsic (e.g. `URL.prototype.toString` via
-   * `vm.callFunction`) when a specific conversion is wanted.
+   * `vm.callFunction`) when a specific conversion is wanted. Throws a
+   * {@link JSException} if the conversion throws.
    */
   toString(): string {
+    return this.readString() ?? this.vm._throwPendingException();
+  }
+
+  /** @internal Returns undefined, and drops the exception, if the conversion throws. */
+  _tryToString(): string | undefined {
+    const result = this.readString();
+    if (result === undefined) this.vm.getException().dispose();
+    return result;
+  }
+
+  /** @internal Read a property as a string. Undefined if absent or if reading it throws. */
+  _tryGetString(name: string): string | undefined {
+    using value = this._getPropRaw(name);
+    if (this.vm._getExports().qjs_is_exception(value.ptr) !== 0) {
+      this.vm.getException().dispose();
+      return undefined;
+    }
+    return value.isUndefined ? undefined : value._tryToString();
+  }
+
+  private readString(): string | undefined {
     // Length-aware + WTF-8 (qjs_get_string_len): embedded U+0000 code
     // units survive (the byte length is explicit, not NUL-scanned) and
     // lone surrogates survive (quickjs encodes unmatched surrogate code
@@ -3744,7 +3761,7 @@ export class JSValueHandle {
     if (lenPtr === 0) throw new Error('wasm_malloc failed');
     try {
       const cstrPtr = e.qjs_get_string_len(this.ptr, lenPtr);
-      if (cstrPtr === 0) return '<null>';
+      if (cstrPtr === 0) return undefined;
       const len = new DataView(e.memory.buffer).getUint32(lenPtr, true);
       const bytes = new Uint8Array(e.memory.buffer, cstrPtr, len);
       const str = decodeWtf8(bytes);
