@@ -3834,25 +3834,7 @@ JSValue JS_ReadContinuation(JSContext *ctx, const uint8_t *buf, size_t buf_len)
     return obj;
 }
 
-/* ---- Stack recovery ----
- *
- * Not part of the codec, but this file is where the embedding can reach the
- * private runtime state. */
-
-void *JS_GetCurrentStackFrame(JSRuntime *rt)
-{
-    return rt->current_stack_frame;
-}
-
-/* Forget the frames of a call that a host exception discarded without
- * returning from it. Returns -1 if that interrupted the garbage collector,
- * which leaves reference counts that cannot be trusted. */
-int JS_UnwindStack(JSRuntime *rt, void *frame)
-{
-    rt->current_stack_frame = frame;
-    rt->in_build_stack_trace = false;
-    return rt->gc_phase == JS_GC_PHASE_NONE ? 0 : -1;
-}
+/* ---- Private runtime state for the embedding, unrelated to the codec ---- */
 
 /* For native extensions that recurse */
 bool JS_IsStackOverflow(JSRuntime *rt)
