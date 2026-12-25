@@ -1,5 +1,41 @@
 # quickjs-wasi
 
+## 3.11.0
+
+### Minor Changes
+
+- [#80](https://github.com/vercel-labs/quickjs-wasi/pull/80) [`552b494`](https://github.com/vercel-labs/quickjs-wasi/commit/552b49469fe10ce2f056101a3c9a4a472c89da3d) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `vm.experimental_prepareCheckpoint()` to save suspended JavaScript and restore it in a fresh VM without copying the full heap per run. Share a compiled script across runs, preserve changes to globals and built-ins, and register native extension state with the low-level continuation API.
+
+- [#88](https://github.com/vercel-labs/quickjs-wasi/pull/88) [`98f3f56`](https://github.com/vercel-labs/quickjs-wasi/commit/98f3f568b7482a3b53b27e6de07006c94919d46e) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Handle stack overflows predictably. `maxStackSize` now defaults to 256 KiB, so recursive guest code gets a catchable `RangeError`. This now also covers deeply nested source, `JSON.parse()`, `JSON.stringify()`, `Array.prototype.flat()` and `structuredClone()`, which used to exhaust the host's stack. As a result, source that nests more than about 100 function expressions, or JSON that nests more than about 3,000 arrays, is rejected by default.
+
+  If the host still runs out of stack inside the VM, or another exception escapes from WebAssembly, the VM is disposed and later calls throw the same error. Previously it kept running with corrupted native state. An error thrown by `interruptHandler`, `onUnhandledRejection`, `timezoneOffset` or a WASI override is rethrown to the caller, and the VM stays usable.
+
+  Pass a larger `maxStackSize`, up to 512 KiB, to allow deeper nesting. `0` turns the limit off.
+
+- [#86](https://github.com/vercel-labs/quickjs-wasi/pull/86) [`5a553ce`](https://github.com/vercel-labs/quickjs-wasi/commit/5a553ce6c7bb17d021b1a98d0d77999f544b84ae) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Rewrite the crypto extension to follow the Web Cryptography specification. Add JWK import and export, AES-KW, RSA-PSS salt lengths, RSA-OAEP labels, AES-GCM tag lengths, AES-CTR counter lengths and `structuredClone()` for `CryptoKey`. Enforce key usages and types, and reject with the errors the specification names.
+
+  Some results change:
+
+  - `pkcs8` and `spki` now use the standard encodings. Earlier versions exported raw or PKCS#1 bytes under those names, so elliptic curve and RSA keys saved by them need converting.
+  - `raw` imports of elliptic curve keys are public keys. Earlier versions treated them as private keys.
+  - Generated HMAC keys default to the block size of the hash, which is 512 bits for SHA-256 instead of 256.
+  - `CryptoKey.algorithm` and `CryptoKey.usages` are no longer frozen.
+  - Ed25519, which never worked, rejects with `NotSupportedError`.
+
+- [#92](https://github.com/vercel-labs/quickjs-wasi/pull/92) [`79b6967`](https://github.com/vercel-labs/quickjs-wasi/commit/79b696716d2f6612f325a1675c6ba172c58ad3ad) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix the `url`, `encoding`, `headers` and `structured-clone` extensions to pass the official web-platform-tests, except where they need APIs that do not exist here or legacy text encodings.
+
+  - `url`: add `URL.searchParams` and `URL.parse()`. `new URLSearchParams()` accepts objects and iterables, which used to give an empty list. Upgrade ada to 4.1.1, which fixes the validation of internationalized domain names.
+  - `structured-clone`: add `options.transfer` for ArrayBuffers, and clone resizable buffers, `DOMException` and primitive wrapper objects. Objects that cannot be cloned, such as a `WeakMap` or `URL`, throw a `DataCloneError` instead of becoming `{}`.
+  - `headers`: accept any iterable. `null` and characters above U+00FF throw a `TypeError`.
+  - `encoding`: fix `TextEncoder.encodeInto()` writing to freed memory when converting the source string detaches the destination. `TextDecoder.decode(null)` throws a `TypeError`.
+  - Iterators of `Headers` and `URLSearchParams` are live, class members are enumerable, lone surrogates become U+FFFD, and missing arguments or a wrong `this` throw a `TypeError`.
+
+### Patch Changes
+
+- [#84](https://github.com/vercel-labs/quickjs-wasi/pull/84) [`c786428`](https://github.com/vercel-labs/quickjs-wasi/commit/c78642836198b76ac314671bd6e00cf2408f0107) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Define own properties on the arrays, objects and errors that the host and the bundled extensions create, instead of assigning them. Guest setters on `Array.prototype`, `Object.prototype` and `Error.prototype` no longer run or intercept values, and an own `"__proto__"` key no longer changes the prototype of the result in `dump()`, `hostToHandle()` or `structuredClone()`.
+
+- [#85](https://github.com/vercel-labs/quickjs-wasi/pull/85) [`945eb85`](https://github.com/vercel-labs/quickjs-wasi/commit/945eb85acfc015f3a84435da475009a713d675b1) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix out-of-bounds reads in `TextDecoder.decode()` and `crypto.subtle`, and an out-of-bounds write in `crypto.getRandomValues()`, when guest code forged view properties or shrank a resizable buffer. The bundled extensions no longer look up built-ins that guest code can replace, such as `Object.freeze`, `Promise.resolve` and `Map.prototype.set`.
+
 ## 3.10.0
 
 ### Minor Changes
