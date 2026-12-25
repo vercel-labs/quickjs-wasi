@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { QuickJS, JSException, MAX_STACK_SIZE } from '../src/index.ts';
+import { QuickJS, JSException, MAX_STACK_SIZE, type QuickJSOptions } from '../src/index.ts';
 import { wasmBytes } from './helpers.ts';
 
 // Since quickjs-ng v0.18.0, out-of-memory errors are uncatchable by guest
@@ -223,52 +223,37 @@ describe('maxStackSize', () => {
     expect(depth(original)).toBeLessThan(depth(larger) / 2);
   });
 
-  // Without a limit, or in the parser, the host runs out of stack first.
+  // These use much more of the host's stack than of the one that is limited.
+  // The parser reports some of them as a SyntaxError.
   it.each([
-    ['recursion without a limit', '(function f() { f(); })()', 0],
-    ['nested source', `eval('['.repeat(100000))`, undefined],
-    ['nested JSON', `JSON.parse('['.repeat(100000))`, undefined],
-  ])('recovers when the host runs out of stack: %s', async (_name, code, maxStackSize) => {
-    using vm = await QuickJS.create({ wasm: wasmBytes, ...(maxStackSize === undefined ? {} : { maxStackSize }) });
-    // Each failure used to lose native stack space, until the VM broke.
-    for (let i = 0; i < 20; i++) expect(() => vm.evalCode(code)).toThrow(RangeError);
-    // Creating an error walks the frames that were discarded.
-    expect(vm.evalCode(`(function named() { return new Error('x').stack })()`)
-      .consume((handle) => handle.toString())).toContain('named');
+    ['arrays', `eval('['.repeat(100000))`],
+    ['objects', `eval('({a:'.repeat(100000))`],
+    ['operators', `eval('!'.repeat(100000) + '1')`],
+    ['new expressions', `eval('new '.repeat(100000) + 'x')`],
+    ['function expressions', `eval('(function(){'.repeat(100000))`],
+    ['arrow functions', `eval('()=>'.repeat(100000) + '1')`],
+    ['templates', 'eval("`${".repeat(100000))'],
+    ['JSON.parse()', `JSON.parse('['.repeat(100000))`],
+    ['JSON.stringify()', `JSON.stringify(nested)`],
+    ['Array.prototype.flat()', `nested.flat(Infinity)`],
+  ])('makes deep nesting catchable: %s', async (_name, code) => {
+    using vm = await QuickJS.create(wasmBytes);
+    expect(vm.evalCode(`
+      let nested = [];
+      for (let i = 0; i < 100000; i++) nested = [nested];
+      const names = [];
+      for (let i = 0; i < 5; i++) try { ${code} } catch (error) { names.push(error.name) }
+      names.join();
+    `).consume((handle) => handle.toString())).toMatch(/^((RangeError|SyntaxError),?){5}$/);
     expect(vm.evalCode('1 + 2').consume((handle) => handle.toNumber())).toBe(3);
   });
 
-  it('recovers inside a host function and returns to its caller', async () => {
-    using vm = await QuickJS.create({ wasm: wasmBytes, maxStackSize: 0 });
-    using fn = vm.newFunction('overflow', () => {
-      expect(() => vm.evalCode('(function f() { f(); })()')).toThrow(RangeError);
-      return vm.newString('recovered');
-    });
-    vm.global.setProp('overflow', fn);
-    expect(vm.evalCode(`(function caller() { return overflow() + new Error('x').stack })()`)
-      .consume((handle) => handle.toString())).toMatch(/recovered[^]*caller/);
-  });
-
-  it('recovers inside a WASI override and keeps its caller', async () => {
-    let reenter = false;
-    let stack: string | undefined;
-    using vm: QuickJS = await QuickJS.create({
-      wasm: wasmBytes,
-      maxStackSize: 0,
-      wasi: () => ({
-        clock_time_get() {
-          if (reenter) {
-            reenter = false;
-            expect(() => vm.evalCode('(function f() { f(); })()')).toThrow(RangeError);
-            stack = vm.evalCode(`new Error('x').stack`).consume((handle) => handle.toString());
-          }
-          return 0;
-        },
-      }),
-    });
-    reenter = true;
-    vm.evalCode('(function caller() { return Date.now(); })()').dispose();
-    expect(stack).toContain('caller');
+  it('accepts reasonable nesting', async () => {
+    using vm = await QuickJS.create(wasmBytes);
+    expect(vm.evalCode(`
+      JSON.stringify(JSON.parse('['.repeat(2000) + ']'.repeat(2000))).length +
+        eval('('.repeat(200) + '1' + ')'.repeat(200))
+    `).consume((handle) => handle.toNumber())).toBe(4001);
   });
 
   it('re-applies the configured limit after snapshot restore', async () => {
@@ -311,6 +296,86 @@ describe('maxStackSize', () => {
       );
     },
   );
+});
+
+describe('exceptions that escape WebAssembly', () => {
+  const recurse = '(function f() { f(); })()';
+
+  it('disposes the VM when the host runs out of stack', async () => {
+    const vm = await QuickJS.create({ wasm: wasmBytes, maxStackSize: 0 });
+    // Abandoned frames would leave this closure with a dangling reference.
+    const read = vm.evalCode(`(function () {
+      let local = 'local';
+      globalThis.read = () => local;
+      return globalThis.read;
+    })()`);
+    let error: unknown;
+    try { vm.evalCode(recurse); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(RangeError);
+    for (const use of [
+      () => vm.evalCode('1'),
+      () => vm.callFunction(read, vm.undefined),
+      () => read.isFunction,
+      () => vm.snapshot(),
+    ]) {
+      expect(use).toThrow(error as Error);
+    }
+    read.dispose();
+    vm.dispose();
+  });
+
+  it('does not return to the guest code that called a host function', async () => {
+    const vm = await QuickJS.create({ wasm: wasmBytes, maxStackSize: 0 });
+    let error: unknown;
+    let continued = false;
+    vm.newFunction('nested', () => {
+      try { vm.evalCode(recurse); } catch (caught) { error = caught; }
+      return vm.undefined;
+    }).consume((fn) => vm.global.setProp('nested', fn));
+    vm.newFunction('after', () => {
+      continued = true;
+      return vm.undefined;
+    }).consume((fn) => vm.global.setProp('after', fn));
+    let outer: unknown;
+    try { vm.evalCode('try { nested() } catch {} finally { after() }'); } catch (caught) { outer = caught; }
+    expect(error).toBeInstanceOf(RangeError);
+    expect(outer).toBe(error);
+    expect(continued).toBe(false);
+  });
+
+  it('rejects pending observers with the error', async () => {
+    const vm = await QuickJS.create({ wasm: wasmBytes, maxStackSize: 0 });
+    const pending = vm.resolvePromise(vm.evalCode('new Promise(() => {})'));
+    expect(() => vm.evalCode(recurse)).toThrow(RangeError);
+    await expect(pending).rejects.toThrow(RangeError);
+  });
+});
+
+describe('host handlers that throw', () => {
+  const failure = new Error('from the host');
+  const handlers: [string, Partial<QuickJSOptions>, string][] = [
+    ['interruptHandler', { interruptHandler: () => { if (armed) throw failure; return false; } }, 'while (armed);'],
+    ['timezoneOffset', { timezoneOffset: () => { if (armed) throw failure; return 0; } }, 'new Date(0).getHours()'],
+    ['onUnhandledRejection', { onUnhandledRejection: () => { throw failure; } }, 'Promise.reject(1); 1'],
+    ['a WASI override', { wasi: () => ({ clock_time_get: () => { if (armed) throw failure; return 0; } }) }, 'Date.now()'],
+  ];
+  let armed = false;
+
+  it.each(handlers)('rethrows from %s and keeps the VM usable', async (_name, options, code) => {
+    armed = false;
+    using vm = await QuickJS.create({ wasm: wasmBytes, ...options });
+    vm.evalCode('globalThis.armed = true').dispose();
+    for (let i = 0; i < 3; i++) {
+      armed = true;
+      expect(() => {
+        vm.evalCode(`(function () { let local = ${i}; globalThis.read = () => local; ${code} })()`).dispose();
+        vm.executePendingJobs();
+      }).toThrow(failure);
+      armed = false;
+      expect(vm.evalCode('read()').consume((handle) => handle.toNumber())).toBe(i);
+      expect(vm.getException().consume((handle) => handle.isUndefined)).toBe(true);
+    }
+  });
 });
 
 describe('interruptHandler', () => {

@@ -41,6 +41,9 @@ export const MAX_STACK_SIZE = 512 * 1024;
  */
 export const DEFAULT_STACK_SIZE = 256 * 1024;
 
+/** The WASI error code for an I/O error */
+const WASI_EIO = 29;
+
 export type HostFunction = (this: JSValueHandle, ...args: JSValueHandle[]) => JSValueHandle;
 
 /**
@@ -514,8 +517,6 @@ interface QuickJSExports {
   // Runtime limits
   qjs_set_memory_limit(limit: number): void;
   qjs_set_max_stack_size(size: number): void;
-  qjs_get_stack_frame(): number;
-  qjs_unwind(framePtr: number): number;
   qjs_set_interrupt_handler(enable: number): void;
   qjs_set_promise_rejection_handler(enable: number): void;
   qjs_set_module_loader(enable: number): void;
@@ -667,45 +668,39 @@ export class QuickJS {
   private setInstance(instance: WebAssembly.Instance) {
     this.instance = instance;
     this.exports = this.guardExports(instance.exports);
-    this.hostStack = this.exports.__stack_pointer.value;
   }
 
-  /**
-   * The QuickJS stack frame that called the running host function, if any, and
-   * the stack pointer. Every call that the host makes starts and ends with these.
-   */
-  private hostFrame = 0;
-  private hostStack = 0;
+  /** How many calls from QuickJS to the host are in progress */
+  private hostDepth = 0;
+
+  /** What a host handler threw, to be thrown from the call at this depth. */
+  private hostError: { error: unknown; depth: number } | undefined;
 
   /**
-   * Wrap the WASM exports so that the VM survives an exception passing through
-   * them. The usual cause is the host running out of stack. WebAssembly frames
-   * are then discarded without running, so restore what they would have.
+   * Wrap the WASM exports to handle exceptions that pass through them.
+   *
+   * An exception that escapes WebAssembly, such as when the host runs out of
+   * stack, abandons native frames at an arbitrary point. The engine's state is
+   * then unreliable (closures can refer to the abandoned frames, for example),
+   * so the VM cannot be used again.
    */
   private guardExports(exports: WebAssembly.Exports): QuickJSExports {
     const guarded: Record<string, unknown> = {};
-    const stackPointer = exports.__stack_pointer as WebAssembly.Global;
-    const unwind = exports.qjs_unwind as (framePtr: number) => number;
-    const recover = (error: unknown): never => {
-      stackPointer.value = this.hostStack;
-      if (unwind(this.hostFrame) < 0 && !this.disposed) {
-        this.asyncFailure = { error };
-        this.dispose();
-      }
-      throw error;
-    };
-    // Called often, never call back into the host or run guest code
-    const leaf = /^(wasm_(malloc|free)|qjs_is_\w+|qjs_get_(bool|float64|value_ptr|typed_array_type))$/;
+    // Called often, and only read the engine's state
+    const readOnly = /^(qjs_is_\w+|qjs_get_(bool|float64|value_ptr|typed_array_type))$/;
     for (const [name, value] of Object.entries(exports)) {
       // Fixed parameters, because rest parameters are slow on this path.
       // WebAssembly ignores extra arguments.
-      guarded[name] = typeof value !== 'function' || leaf.test(name) ? value
+      guarded[name] = typeof value !== 'function' || readOnly.test(name) ? value
         : (a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown) => {
+          let result;
           try {
-            return value(a, b, c, d, e, f);
+            result = value(a, b, c, d, e, f);
           } catch (error) {
-            return recover(error);
+            throw this.terminate(error);
           }
+          if (this.hostError !== undefined) this.throwHostError();
+          return result;
         };
     }
     // V8 looks up a property of an object with this many added keys in a hash
@@ -714,17 +709,56 @@ export class QuickJS {
     return guarded as unknown as QuickJSExports;
   }
 
-  /** Run host code called from QuickJS, noting where it was called from. */
+  /** Dispose the VM because of an error, and return the first such error. */
+  private terminate(error: unknown): unknown {
+    if (this.disposed) return this.asyncFailure ? this.asyncFailure.error : error;
+    this.asyncFailure = { error };
+    this.dispose();
+    // Callers may still have cleanup to do, which must not hide the error.
+    this.exports = new Proxy({} as QuickJSExports, {
+      get(_target, name) {
+        if (name === 'qjs_free_value' || name === 'wasm_free') return () => {};
+        throw error;
+      },
+    });
+    return error;
+  }
+
+  /** Throw what a host handler threw, now that WebAssembly has returned. */
+  private throwHostError(): void {
+    const { error, depth } = this.hostError!;
+    if (depth !== this.hostDepth) return;
+    this.hostError = undefined;
+    // An interrupted call also left a guest exception.
+    this.exports.qjs_free_value(this.exports.qjs_get_exception());
+    throw error;
+  }
+
+  /** Run a host function called from QuickJS. */
   private enterHost<T>(fn: () => T): T {
-    const { hostFrame, hostStack } = this;
-    this.hostStack = this.exports.__stack_pointer.value;
-    this.hostFrame = this.exports.qjs_get_stack_frame();
+    this.hostDepth++;
     try {
       return fn();
     } finally {
-      this.hostFrame = hostFrame;
-      this.hostStack = hostStack;
+      this.hostDepth--;
+      // The calling frames cannot continue if it disposed the VM.
+      this.assertNotDisposed();
     }
+  }
+
+  /**
+   * Run a host handler that has no way to report an error to QuickJS. If it
+   * throws, return the fallback and throw once WebAssembly has returned.
+   */
+  private callHandler<T>(fn: () => T, fallback: T): T {
+    return this.enterHost(() => {
+      try {
+        return fn();
+      } catch (error) {
+        this.hostError ??= { error, depth: this.hostDepth - 1 };
+        return fallback;
+      }
+    });
   }
 
   // ---- Cached property accessors ----
@@ -887,7 +921,6 @@ export class QuickJS {
 
     // Restore the stack pointer
     vm.exports.__stack_pointer.value = snapshot.stackPointer;
-    vm.hostStack = snapshot.stackPointer;
 
     // Apply runtime limits
     QuickJS.applyLimits(vm, opts);
@@ -1149,26 +1182,24 @@ export class QuickJS {
     const wasiUserOverrides = wasiOptions ? { ...wasiOptions(memoryProxy) } : undefined;
     for (const [name, override] of Object.entries(wasiUserOverrides ?? {})) {
       if (typeof override !== 'function') continue;
-      // The exports are not set yet while the module initializes.
+      // The exports are not set yet while the module initializes. proc_exit()
+      // cannot return.
       wasiUserOverrides![name] = (...args: any[]) =>
-        vm.exports ? vm.enterHost(() => (override as Function)(...args)) : (override as Function)(...args);
+        vm.exports && name !== 'proc_exit' ? vm.callHandler(() => (override as Function)(...args), WASI_EIO)
+          : (override as Function)(...args);
     }
 
     // Final shim for the main module: builtins + user overrides
     const wasiShim = { ...wasiBuiltins, ...wasiUserOverrides };
 
-    const hostCall = (
-      namePtr: number, nameLen: number, thisPtr: number, argc: number, argvPtr: number, frame: number, stack: number,
-    ): number => {
+    const hostCall = (namePtr: number, nameLen: number, thisPtr: number, argc: number, argvPtr: number): number => {
       // enterHost(), without a closure
-      const { hostFrame, hostStack } = vm;
-      vm.hostFrame = frame;
-      vm.hostStack = stack;
+      vm.hostDepth++;
       try {
         return vm.handleHostCall(namePtr, nameLen, thisPtr, argc, argvPtr);
       } finally {
-        vm.hostFrame = hostFrame;
-        vm.hostStack = hostStack;
+        vm.hostDepth--;
+        vm.assertNotDisposed();
       }
     };
 
@@ -1252,15 +1283,15 @@ export class QuickJS {
     const instance = await WebAssembly.instantiate(module, {
       env: {
         host_call: hostCall,
-        host_interrupt: () => vm.enterHost(hostInterrupt),
+        host_interrupt: () => vm.callHandler(hostInterrupt, 1),
         host_promise_rejection: (promisePtr: number, reasonPtr: number, isHandled: number) =>
-          vm.enterHost(() => hostPromiseRejection(promisePtr, reasonPtr, isHandled)),
+          vm.callHandler(() => hostPromiseRejection(promisePtr, reasonPtr, isHandled), undefined),
         host_module_normalize: (baseNamePtr: number, namePtr: number) =>
           vm.enterHost(() => hostModuleNormalize(baseNamePtr, namePtr)),
         host_module_load: (namePtr: number, outLenPtr: number) =>
           vm.enterHost(() => hostModuleLoad(namePtr, outLenPtr)),
         host_get_timezone_offset: (hi: number, lo: number) =>
-          vm.enterHost(() => hostGetTimezoneOffset(hi, lo)),
+          vm.callHandler(() => hostGetTimezoneOffset(hi, lo), 0),
       },
       wasi_snapshot_preview1: wasiShim,
     });

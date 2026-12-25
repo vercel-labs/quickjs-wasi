@@ -2,6 +2,8 @@
 "quickjs-wasi": minor
 ---
 
-Keep the VM usable after a stack overflow. `maxStackSize` now defaults to 256 KiB, so recursive guest code gets a catchable `RangeError`. If the host runs out of stack first, for example while parsing deeply nested source, the VM recovers its native state instead of losing stack space until it breaks. `structuredClone()` of a deeply nested value throws a `RangeError`.
+Handle stack overflows predictably. `maxStackSize` now defaults to 256 KiB, so recursive guest code gets a catchable `RangeError`. This now also covers deeply nested source, `JSON.parse()`, `JSON.stringify()`, `Array.prototype.flat()` and `structuredClone()`, which used to exhaust the host's stack. As a result, source that nests more than about 100 function expressions, or JSON that nests more than about 3,000 arrays, is rejected by default.
 
-Pass `maxStackSize: 0` for the previous behavior.
+If the host still runs out of stack inside the VM, or another exception escapes from WebAssembly, the VM is disposed and later calls throw the same error. Previously it kept running with corrupted native state. An error thrown by `interruptHandler`, `onUnhandledRejection`, `timezoneOffset` or a WASI override is rethrown to the caller, and the VM stays usable.
+
+Pass a larger `maxStackSize`, up to 512 KiB, to allow deeper nesting. `0` turns the limit off.
