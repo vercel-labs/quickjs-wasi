@@ -186,6 +186,26 @@ describe('withScope + host callbacks (borrowed handles)', () => {
 });
 
 describe('withScope', () => {
+  it('tracks only live handles, including across nested scopes and escapes', async () => {
+    using vm = await QuickJS.create(wasmBytes);
+    vm.withScope(() => {
+      const outer = vm._activeScope!;
+      const kept = vm.newObject();
+      const temporary = vm.newObject();
+      vm.withScope((inner) => {
+        temporary.dispose();
+        expect(outer.size).toBe(1);
+        const escaped = inner.escape(vm.newObject());
+        expect(outer.has(escaped)).toBe(true);
+        escaped.dispose();
+        expect(outer.size).toBe(1);
+      });
+      for (let n = 0; n < 10000; n++) vm.newNumber(n).dispose();
+      expect(outer.size).toBe(1);
+      expect(outer.has(kept)).toBe(true);
+    });
+  });
+
   it('disposes handles created inside the scope', async () => {
     using vm = await QuickJS.create(wasmBytes);
 

@@ -1420,7 +1420,7 @@ export class QuickJS {
   private throwPendingException(): never {
     const exc = this.getException();
     // An exception outlives a scope that unwinds while propagating it.
-    this._activeScope?.delete(exc);
+    exc._leaveScope();
     this._ownedHandles.add(exc);
     exc._onDispose = () => this._ownedHandles.delete(exc);
     throw new JSException(exc);
@@ -1733,7 +1733,7 @@ export class QuickJS {
       throw new Error('Checkpoint already prepared; omit options to reuse it');
     }
     // The context owns its reference even if created inside withScope().
-    this._activeScope?.delete(helper);
+    helper._leaveScope();
     return checkpointContext(this, helper, () => {
       // Resolver and observer closures belong to the host.
       if (this.pendingHostResolvers || this.hostSettlementDepth || this.promiseWaiters.size) {
@@ -1935,8 +1935,7 @@ export class QuickJS {
 
     const scope: HandleScope = {
       escape: (handle) => {
-        tracked.delete(handle);
-        enclosing?.add(handle);
+        if (tracked.has(handle)) handle._leaveScope(enclosing);
         return handle;
       },
     };
@@ -2114,8 +2113,8 @@ export class QuickJS {
     // if the promise is never resolved/rejected
     // Private resolvers outlive the caller's scope; only the public Promise
     // handle remains scoped. Otherwise late settlement reads freed values.
-    vm._activeScope?.delete(resolveHandle);
-    vm._activeScope?.delete(rejectHandle);
+    resolveHandle._leaveScope();
+    rejectHandle._leaveScope();
     vm._ownedHandles.add(resolveHandle);
     vm._ownedHandles.add(rejectHandle);
     vm.pendingHostResolvers++;
@@ -2189,7 +2188,7 @@ export class QuickJS {
       const value = isPromise
         ? new JSValueHandle(this, this.exports.qjs_promise_result(promiseHandle.ptr))
         : promiseHandle.dup();
-      this._activeScope?.delete(value);
+      value._leaveScope();
       const result: PromiseResult = state === 2 ? { error: value } : { value };
       return this.hostSettlementDepth
         ? this.observePromise<PromiseResult>(resolve => resolve(result), undefined,
@@ -2212,13 +2211,13 @@ export class QuickJS {
         try {
           onFulfilled = this.newInternalFunction(fulfilledName, (...args) => {
             const value = args[0]?.dup() ?? this.undefined;
-            this._activeScope?.delete(value);
+            value._leaveScope();
             resolve({ value });
             return this.undefined;
           });
           onRejected = this.newInternalFunction(rejectedName, (...args) => {
             const error = args[0]?.dup() ?? this.undefined;
-            this._activeScope?.delete(error);
+            error._leaveScope();
             resolve({ error });
             return this.undefined;
           });
@@ -3103,6 +3102,7 @@ export class JSValueHandle {
   /** @internal */
   readonly ptr: number;
   private disposed_ = false;
+  private scope: Set<JSValueHandle> | null = null;
   /**
    * When true, this handle is a cached singleton (e.g. `undefined`, `null`,
    * `true`, `false`, the global object) and `dispose()` is a no-op. This
@@ -3140,7 +3140,17 @@ export class JSValueHandle {
     this.borrowed = borrowed;
     // Singletons are shared and outlive any scope; borrowed handles wrap
     // C-owned pointers that a scope must never free.
-    if (!singleton && !borrowed) vm._activeScope?.add(this);
+    if (!singleton && !borrowed) {
+      this.scope = vm._activeScope;
+      this.scope?.add(this);
+    }
+  }
+
+  /** @internal Transfer ownership or detach without retaining the old scope. */
+  _leaveScope(enclosing: Set<JSValueHandle> | null = null): void {
+    this.scope?.delete(this);
+    this.scope = enclosing;
+    enclosing?.add(this);
   }
 
   /**
@@ -3787,6 +3797,9 @@ export class JSValueHandle {
     if (this.singleton || this.borrowed) return;
     if (!this.disposed_) {
       this.disposed_ = true;
+      // The owning scope may be outside the currently active nested scope.
+      // Drop the wrapper immediately, even in a long-running traversal.
+      if (this.scope) this._leaveScope();
       this._onDispose?.();
       this._onDispose = undefined;
       // If the VM is already disposed, the WASM instance is gone;
