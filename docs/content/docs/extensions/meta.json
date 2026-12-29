@@ -6,10 +6,10 @@
     "building",
     "linking",
     "---Built-in extensions---",
-    "url",
+    "crypto",
     "encoding",
     "headers",
     "structured-clone",
-    "crypto"
+    "url"
   ]
 }

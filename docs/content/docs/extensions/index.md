@@ -9,11 +9,11 @@ The package ships five pre-built extensions, each available as a subpath export.
 
 | Extension | Subpath | Adds |
 |-----------|---------|------|
-| [URL](/extensions/url/) | `quickjs-wasi/url.so` | `URL`, `URLSearchParams` |
+| [Crypto](/extensions/crypto/) | `quickjs-wasi/crypto.so` | `crypto`, `SubtleCrypto`, `CryptoKey` |
 | [Encoding](/extensions/encoding/) | `quickjs-wasi/encoding.so` | `TextEncoder`, `TextDecoder` |
 | [Headers](/extensions/headers/) | `quickjs-wasi/headers.so` | `Headers` |
-| [Crypto](/extensions/crypto/) | `quickjs-wasi/crypto.so` | `crypto`, `SubtleCrypto`, `CryptoKey` |
 | [Structured clone](/extensions/structured-clone/) | `quickjs-wasi/structured-clone.so` | `structuredClone` |
+| [URL](/extensions/url/) | `quickjs-wasi/url.so` | `URL`, `URLSearchParams` |
 
 Try any of these extensions in the [playground](/), or [build your own extension in C](/extensions/building/).
 
