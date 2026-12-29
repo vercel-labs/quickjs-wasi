@@ -1,4 +1,15 @@
 {
   "title": "Native extensions",
-  "pages": ["index", "url", "encoding", "headers", "structured-clone", "crypto", "building", "linking"]
+  "pages": [
+    "---Guides---",
+    "index",
+    "building",
+    "linking",
+    "---Built-in extensions---",
+    "url",
+    "encoding",
+    "headers",
+    "structured-clone",
+    "crypto"
+  ]
 }

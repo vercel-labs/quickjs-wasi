@@ -11,7 +11,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       lang="en"
       className={`dark ${GeistSans.variable} ${GeistMono.variable}`}
     >
-      <body className="min-h-screen pt-16 antialiased">
+      <body id="top" className="min-h-screen pt-16 antialiased">
         <RootProvider
           theme={{ enabled: false }}
           search={{ options: { type: 'static', api: '/search.json' } }}

@@ -3,6 +3,7 @@ import { DocsBody, DocsPage, DocsTitle } from 'fumadocs-ui/page';
 import defaultComponents from 'fumadocs-ui/mdx';
 import { source } from '@/lib/source';
 import { PageActions } from '@/components/page-actions';
+import { CircleArrowUp } from 'lucide-react';
 
 export function generateStaticParams() {
   return source.generateParams();
@@ -26,8 +27,20 @@ export default async function Page(props: Props) {
   const { data, path } = await getPage(props);
   const Content = data.body;
   return (
-    <DocsPage toc={data.toc}>
-      <div className="flex items-start justify-between gap-4">
+    <DocsPage
+      toc={data.toc}
+      tableOfContent={{
+        footer: data.toc.length ? (
+          <a
+            href="#top"
+            className="mt-6 flex items-center gap-2 border-t pt-4 text-sm"
+          >
+            <CircleArrowUp size={16} /> Scroll to top
+          </a>
+        ) : undefined,
+      }}
+    >
+      <div className="mb-4 flex items-start justify-between gap-4 md:mb-8">
         <DocsTitle>{data.title}</DocsTitle>
         <PageActions
           key={path}

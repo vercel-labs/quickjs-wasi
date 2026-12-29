@@ -72,7 +72,7 @@ body {
 #nd-sidebar {
   background: var(--color-background);
   border: 0;
-  padding-top: 1.5rem;
+  padding-top: 1rem;
 }
 
 :is(#nd-sidebar, #nd-sidebar-mobile) {
@@ -101,6 +101,8 @@ body {
 }
 
 #nd-page {
+  padding-top: 3.5rem;
+
   h1 {
     font-size: clamp(2rem, 4vw, 2.5rem);
     font-weight: 450;
@@ -123,9 +125,22 @@ body {
   #nd-docs-layout {
     --fd-sidebar-width: 280px;
   }
+}
+
+@media (width >= 1280px) {
+  #nd-page {
+    padding-right: 3.25rem;
+  }
+}
+
+@media (width < 768px) {
+  #nd-docs-layout {
+    --fd-header-height: 3.5rem;
+  }
 
   #nd-page {
-    padding-top: 4.5rem;
+    padding-inline: 1.5rem;
+    padding-top: 2rem;
   }
 }
 
