@@ -29,7 +29,7 @@
  */
 
 #define CK_MAGIC   0x51
-#define CK_VERSION 3
+#define CK_VERSION 4
 
 #ifdef JS_CHECKPOINT_TEST
 /* Test-only observations, never part of the reactor or wire format. */
@@ -1971,7 +1971,7 @@ static int ck_map(JSCheckpoint *s, JSObject *p)
         for(i = 0; i < n; i++) {
             JSValue key, value;
             CK(ck_value(s, &key));
-            mr = map_add_record(s->ctx, map, key);
+            mr = map_add_record(s->ctx, map, key, map_hash_key(s->ctx, key));
             JS_FreeValue(s->ctx, key);
             if (!mr)
                 return -1;
@@ -2873,9 +2873,10 @@ static int ck_set_weak_entry(JSCheckpoint *s, JSObject *p, int finrec_idx,
     case JS_CLASS_WEAKSET:
         {
             JSMapRecord *mr;
-            if (map_find_record(ctx, p->u.map_state, key))
+            uint32_t hash = map_hash_key(ctx, key);
+            if (map_find_record_hash(ctx, p->u.map_state, key, hash))
                 return ck_invalid(s);
-            mr = map_add_record(ctx, p->u.map_state, key);
+            mr = map_add_record(ctx, p->u.map_state, key, hash);
             if (!mr)
                 return -1;
             mr->value = JS_DupValue(ctx, value);
@@ -3169,18 +3170,15 @@ static JSObject *ck_new_object(JSCheckpoint *s, JSShape *empty_shape, JSClassID 
     } else if (class_id >= JS_CLASS_MAP && class_id <= JS_CLASS_WEAKSET) {
         /* same as js_map_constructor() */
         JSMapState *map = ck_payload(s, p, sizeof(*map));
-        uint32_t i;
         if (!map)
             goto fail;
         init_list_head(&map->records);
         map->is_weak = (class_id >= JS_CLASS_WEAKMAP);
-        map->hash_size = 2;
-        map->record_count_threshold = 4;
-        map->hash_table = js_malloc_array(ctx, map->hash_size, sizeof(map->hash_table[0]));
+        map->hash_size = 1;
+        map->record_count_threshold = 2;
+        map->hash_table = js_mallocz(ctx, sizeof(map->hash_table[0]));
         if (!map->hash_table)
             goto fail;
-        for(i = 0; i < map->hash_size; i++)
-            init_list_head(&map->hash_table[i]);
     } else if (class_id == JS_CLASS_GENERATOR) {
         JSGeneratorData *g = ck_payload(s, p, sizeof(*g));
         if (!g)
@@ -3519,11 +3517,10 @@ static int ck_realm_buffers(JSCheckpoint *s)
 static int ck_put_context(JSCheckpoint *s)
 {
     JSContext *ctx = s->ctx;
-    JSFloat64Union origin = { .d = ctx->time_origin };
     int64_t end = -1;
 
     bc_put_u64(&s->w, ctx->random_state);
-    bc_put_u64(&s->w, origin.u64);
+    bc_put_u64(&s->w, ctx->realtime_origin);
     CK(ck_realm_buffers(s));
     CK(ck_put_late_value(s, ctx->error_stack_trace_limit));
     CK(ck_put_late_value(s, ctx->error_prepare_stack));
@@ -3556,7 +3553,7 @@ static int ck_put_context(JSCheckpoint *s)
 /* performance.timeOrigin is a non-writable, non-configurable data property.
    Restore its backing value before applying guest changes to the global.
    A custom performance implementation has its own lifetime and clock. */
-static int ck_restore_time_origin(JSContext *ctx, double origin)
+static int ck_restore_time_origin(JSContext *ctx, int64_t origin)
 {
     JSProperty *pr;
     JSShapeProperty *prop;
@@ -3573,23 +3570,25 @@ static int ck_restore_time_origin(JSContext *ctx, double origin)
         prop = find_own_property(&pr, perf, name);
         JS_FreeAtom(ctx, name);
         if (prop && (prop->flags & (JS_PROP_TMASK | JS_PROP_C_W_E)) == JS_PROP_ENUMERABLE &&
-            JS_IsNumber(pr->u.value) && js_same_value(ctx, pr->u.value, js_float64(ctx->time_origin)))
-            set_value(ctx, &pr->u.value, js_float64(origin));
+            JS_IsNumber(pr->u.value) && js_same_value(ctx, pr->u.value, js_float64(ns_to_ms(ctx->realtime_origin))))
+            set_value(ctx, &pr->u.value, js_float64(ns_to_ms(origin)));
     }
-    ctx->time_origin = origin;
+    ctx->realtime_origin = origin;
+    /* Monotonic clocks need not share an epoch across hosts. */
+    uint64_t elapsed = (uint64_t)js_realtime_ns(ctx->rt) - (uint64_t)origin;
+    ctx->monotonic_origin = (uint64_t)js_monotonic_ns(ctx->rt) - elapsed;
     return 0;
 }
 
 static int ck_get_context(JSCheckpoint *s)
 {
     JSContext *ctx = s->ctx;
-    JSFloat64Union origin;
-    uint64_t random;
+    uint64_t origin, random;
     JSValue value;
 
     CK(bc_get_u64(&s->r, &random));
-    CK(bc_get_u64(&s->r, &origin.u64));
-    if (!random || !isfinite(origin.d))
+    CK(bc_get_u64(&s->r, &origin));
+    if (!random)
         return ck_invalid(s);
     CK(ck_realm_buffers(s));
     CK(ck_value(s, &value));
@@ -3625,7 +3624,7 @@ static int ck_get_context(JSCheckpoint *s)
         CK(ret);
     }
     ctx->random_state = random;
-    return ck_restore_time_origin(ctx, origin.d);
+    return ck_restore_time_origin(ctx, origin);
 }
 
 static int ck_write(JSCheckpoint *s, JSValueConst obj, DynBuf *out)

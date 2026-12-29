@@ -1,5 +1,8 @@
 --- a/quickjs.c
 +++ b/quickjs.c
+@@ -613,1 +613,2 @@
++    int64_t realtime_origin; /* wall clock origin for checkpoints */
+     int64_t monotonic_origin; // for performance.now()
 @@ -619,7 +619,13 @@
                               const char *input, size_t input_len,
                               const char *filename, int line, int flags, int scope_idx);
@@ -25,9 +28,9 @@
 +    uint8_t reserved_stack[size]; \
 +    __asm__ volatile("" : : "r"(reserved_stack)) /* or the compiler drops it */
 +
- JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
+ static int js_random_bytes(JSRuntime *rt, void *buf, size_t len)
  {
-     JSRuntime *rt;
+     if (!rt->random_bytes)
 @@ -3032,6 +3045,8 @@
  
      if (ctx->regexp_result_shape)
@@ -92,9 +95,9 @@
      bool allow_bytecode;
      bool allow_reference;
 +    bool skip_cpool; /* the constants of the functions are not present */
+     bool is_rom_data;
      /* object references */
      JSObject **objects;
-     int objects_count;
 @@ -39935,7 +39957,7 @@
          }
          bc_read_trace(s, "}\n");
@@ -130,6 +133,14 @@
      indent1 = JS_UNDEFINED;
      sep = JS_UNDEFINED;
      sep1 = JS_UNDEFINED;
+@@ -63858,5 +63858,6 @@
+     // timeOrigin is wall clock time, now() is relative to it but monotonic
+     ctx->monotonic_origin = js_monotonic_ns(ctx->rt);
+-    double time_origin = ns_to_ms(js_realtime_ns(ctx->rt));
++    ctx->realtime_origin = js_realtime_ns(ctx->rt);
++    double time_origin = ns_to_ms(ctx->realtime_origin);
+
+     JSValue performance = JS_NewObject(ctx);
 @@ -65023,6 +65050,8 @@
      return rv;
  }

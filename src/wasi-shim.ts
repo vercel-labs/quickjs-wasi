@@ -2,12 +2,12 @@
  * Minimal WASI shim for running QuickJS in any WebAssembly environment.
  *
  * Implements the subset of WASI snapshot_preview1 that QuickJS needs:
- *   - clock_time_get (for Date.now() and Math.random() PRNG seeding)
+ *   - clock_time_get (for Date.now() and performance.now())
  *   - fd_write (for QuickJS runtime internal logging)
  *   - fd_close (stub)
  *   - fd_fdstat_get (stub)
  *   - fd_seek (stub)
- *   - random_get (for crypto extension and WASI libc init)
+ *   - random_get (for QuickJS hash seeds, Math.random(), crypto extension and WASI libc init)
  *
  * Users can override any of these by providing their own implementations
  * in the `wasi` option when creating a VM. Overrides are applied to both
@@ -27,7 +27,7 @@
  *
  * @example
  * ```ts
- * // Fixed clock for deterministic Date.now() and Math.random() seeding
+ * // Fixed clock for deterministic Date.now()
  * const vm = await QuickJS.create({
  *   wasi: (memory) => ({
  *     clock_time_get(clockId, precision, resultPtr) {

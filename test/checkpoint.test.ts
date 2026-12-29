@@ -25,11 +25,17 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint' | 'clo
     state
   `;
   let clock = 1_000_000;
+  let monotonicEpoch = 0;
   const options = {
     wasm, extensions,
     wasi: (memory: WebAssembly.Memory) => ({
-      clock_time_get(_id: number, _precision: bigint, ptr: number) {
-        new DataView(memory.buffer).setBigUint64(ptr, BigInt(clock) * 1_000_000n, true);
+      random_get(ptr: number, len: number) {
+        new Uint8Array(memory.buffer, ptr, len).fill(0x42);
+        return 0;
+      },
+      clock_time_get(id: number, _precision: bigint, ptr: number) {
+        const time = id === 1 ? clock - monotonicEpoch : clock;
+        new DataView(memory.buffer).setBigUint64(ptr, BigInt(time) * 1_000_000n, true);
         return 0;
       },
     }),
@@ -77,6 +83,8 @@ async function exercise(mode: 'uninterrupted' | 'snapshot' | 'checkpoint' | 'clo
     using root = vm.importHandle(token!);
     return finish(vm, root);
   }
+  // A checkpoint can move to a host with a different monotonic clock epoch.
+  monotonicEpoch = clock;
   using vm = baseline ? await QuickJS.restore(baseline, options) : await QuickJS.create(options);
   vm.registerHostCallback('record', record);
   using checkpoint = vm.experimental_prepareCheckpoint(baseline ? undefined : { code, filename });
