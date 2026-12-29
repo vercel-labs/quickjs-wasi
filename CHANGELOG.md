@@ -1,5 +1,11 @@
 # quickjs-wasi
 
+## 3.11.1
+
+### Patch Changes
+
+- [#94](https://github.com/vercel-labs/quickjs-wasi/pull/94) [`5435690`](https://github.com/vercel-labs/quickjs-wasi/commit/54356904962c55d5339d69dee13af3f2adea1abb) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Release disposed handles from their owning `withScope()` immediately so long-running scopes retain only live handles.
+
 ## 3.11.0
 
 ### Minor Changes
