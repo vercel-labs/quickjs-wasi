@@ -265,27 +265,29 @@ try {
 
 The `wasi` option lets you override any WebAssembly System Interface (WASI) `wasi_snapshot_preview1` host function. It's a factory that receives the WASM linear memory and returns an object of override functions. Overrides apply to both the main module and all loaded extensions.
 
-This is useful for deterministic execution: QuickJS uses a [xorshift64*](https://en.wikipedia.org/wiki/Xorshift) PRNG that is seeded once from the clock value during context creation. Override `clock_time_get` to control both `Date.now()` and the `Math.random()` seed:
+For deterministic tests, override `clock_time_get` to control `Date.now()` and `random_get` to seed `Math.random()`. Starting with QuickJS-NG v0.19.0, a fixed clock alone no longer produces a repeatable random sequence. QuickJS reads both clocks in signed 64-bit nanoseconds.
 
 ```typescript
-const fixedClock = (memory: WebAssembly.Memory) => ({
+const wasi = (memory: WebAssembly.Memory) => ({
   clock_time_get(_clockId: number, _precision: bigint, resultPtr: number) {
     new DataView(memory.buffer).setBigUint64(resultPtr, 1700000000000n * 1_000_000n, true);
     return 0;
   },
+  random_get(ptr: number, len: number) {
+    new Uint8Array(memory.buffer, ptr, len).fill(0x42);
+    return 0;
+  },
 });
 
-using vm1 = await QuickJS.create({ wasm: wasmBytes, wasi: fixedClock });
-using vm2 = await QuickJS.create({ wasm: wasmBytes, wasi: fixedClock });
+using vm1 = await QuickJS.create({ wasm: wasmBytes, wasi });
+using vm2 = await QuickJS.create({ wasm: wasmBytes, wasi });
 
-vm1.evalCode('Math.random()').consume(h => h.toNumber());
-// => 0.8130834347906803
-
-vm2.evalCode('Math.random()').consume(h => h.toNumber());
-// => 0.8130834347906803 (identical)
+const first = vm1.evalCode('Math.random()').consume(h => h.toNumber());
+const second = vm2.evalCode('Math.random()').consume(h => h.toNumber());
+console.log(first === second); // true
 ```
 
-Override `random_get` to control the crypto extension's RNG:
+The same `random_get` override also controls QuickJS hash seeds and the crypto extension's RNG. Use fixed bytes only in tests:
 
 ```typescript
 using vm = await QuickJS.create({

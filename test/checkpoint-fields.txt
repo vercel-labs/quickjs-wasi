@@ -19,6 +19,7 @@ reset        allow_sab: bool
 reset        allow_bytecode: bool
 reset        allow_reference: bool
 reset        skip_cpool: bool
+reset        is_rom_data: bool
 reset        objects: JSObject **
 reset        objects_count: int
 reset        objects_size: int
@@ -163,9 +164,9 @@ realm        throw_type_error: JSValue
 realm        eval_obj: JSValue
 save         global_obj: JSValue
 save         global_var_obj: JSValue
-save         time_origin: double
+save         realtime_origin: int64_t
+rebuild      monotonic_origin: int64_t
 save         random_state: uint64_t
-reset        hash_seed: uint32_t
 reset        interrupt_counter: int
 unsupported  loaded_modules: struct list_head
 host         compile_regexp: JSValue (*)(JSContext *, JSValue, JSValue)
@@ -226,6 +227,7 @@ save         super_call_allowed: uint8_t : 1
 save         super_allowed: uint8_t : 1
 save         arguments_allowed: uint8_t : 1
 save         backtrace_barrier: uint8_t : 1
+reset        read_only_bytecode: uint8_t : 1
 save         byte_code_buf: uint8_t *
 save         byte_code_len: int
 save         func_name: JSAtom
@@ -295,11 +297,12 @@ save         kind: JSIteratorKindEnum
 save         cur_record: JSMapRecord *
 
 [JSMapRecord]
-rebuild      ref_count: int
-reset        empty: bool
+rebuild      ref_count: uint32_t : 31
+reset        empty: uint32_t : 1
+rebuild      hash: uint32_t
 rebuild      map: struct JSMapState *
 rebuild      link: struct list_head
-rebuild      hash_link: struct list_head
+rebuild      hash_next: struct JSMapRecord *
 save         key: JSValue
 save         value: JSValue
 
@@ -307,7 +310,7 @@ save         value: JSValue
 rebuild      is_weak: bool
 save         records: struct list_head
 save         record_count: uint32_t
-rebuild      hash_table: struct list_head *
+rebuild      hash_table: JSMapRecord **
 rebuild      hash_size: uint32_t
 rebuild      record_count_threshold: uint32_t
 
@@ -442,6 +445,9 @@ rebuild      atom_array: JSAtomStruct **
 rebuild      atom_free_index: int
 realm        js_class_id_alloc: JSClassID
 realm        class_count: int
+reset        prop_hash_seed: uint32_t
+reset        hash_key: uint64_t[4]
+reset        shape_hash_mul: uint64_t[2]
 realm        class_array: JSClass *
 rebuild      context_list: struct list_head
 rebuild      gc_obj_list: struct list_head
@@ -460,11 +466,19 @@ reset        in_free: bool
 reset        current_stack_frame: struct JSStackFrame *
 host         interrupt_handler: JSInterruptHandler *
 host         interrupt_opaque: void *
+host         random_bytes: JSRandomBytesFunc *
+host         random_opaque: void *
+host         realtime_clock: JSClockFunc *
+host         monotonic_clock: JSClockFunc *
+host         timezone_offset: JSTimezoneOffsetFunc *
+host         clock_opaque: void *
 host         promise_hook: JSPromiseHook *
 host         promise_hook_opaque: void *
 reset        parent_promise: JSValueLink *
 host         host_promise_rejection_tracker: JSHostPromiseRejectionTracker *
 host         host_promise_rejection_tracker_opaque: void *
+host         dynamic_code_hooks: JSDynamicCodeHooks
+host         dynamic_code_hooks_opaque: void *
 save         job_list: struct list_head
 host         module_normalize_has_attr: bool
 host         normalize_u: union
@@ -492,7 +506,8 @@ host         finalizers: JSRuntimeFinalizerState *
 
 [JSShape]
 rebuild      header: JSGCObjectHeader
-rebuild      is_hashed: uint8_t
+rebuild      is_hashed: uint32_t : 1
+rebuild      prop_hash_seed: uint32_t : 31
 rebuild      hash: uint32_t
 rebuild      prop_hash_mask: uint32_t
 rebuild      prop_size: int

@@ -49,11 +49,18 @@ describe('custom clock (wasi overrides)', () => {
   });
 });
 
-describe('Math.random() PRNG seeding via clock', () => {
-  it('should produce identical sequences from two VMs with the same clock', async () => {
-    // QuickJS seeds its xorshift64* PRNG from the clock value during
-    // context creation. Two VMs with the same clock produce the same sequence.
-    const wasi = fixedClock(() => BigInt(1700000000000) * 1_000_000n);
+describe('Math.random() PRNG seeding via random_get', () => {
+  function fixedRandom(byte: number) {
+    return (memory: WebAssembly.Memory) => ({
+      random_get(ptr: number, len: number) {
+        new Uint8Array(memory.buffer, ptr, len).fill(byte);
+        return 0;
+      },
+    });
+  }
+
+  it('should produce identical sequences from two VMs with the same seed', async () => {
+    const wasi = fixedRandom(0x42);
 
     using vm1 = await QuickJS.create({ wasm: wasmBytes, wasi });
     using vm2 = await QuickJS.create({ wasm: wasmBytes, wasi });
@@ -67,14 +74,14 @@ describe('Math.random() PRNG seeding via clock', () => {
     expect(results1).toEqual(results2);
   });
 
-  it('should produce different sequences with different clock values', async () => {
+  it('should produce different sequences with different seeds', async () => {
     using vm1 = await QuickJS.create({
       wasm: wasmBytes,
-      wasi: fixedClock(() => BigInt(1000) * 1_000_000n),
+      wasi: fixedRandom(1),
     });
     using vm2 = await QuickJS.create({
       wasm: wasmBytes,
-      wasi: fixedClock(() => BigInt(2000) * 1_000_000n),
+      wasi: fixedRandom(2),
     });
 
     const r1 = vm1.evalCode('Math.random()').consume(h => h.toNumber());
@@ -112,10 +119,10 @@ describe('restore with wasi options', () => {
 
     using vm2 = await QuickJS.restore(snapshot, {
       wasm: wasmBytes,
-      wasi: fixedClock(() => BigInt(9999999999999) * 1_000_000n),
+      wasi: fixedClock(() => 2_000_000_000_000n * 1_000_000n),
     });
 
     expect(vm2.evalCode('x').consume(h => h.toNumber())).toBe(42);
-    expect(vm2.evalCode('Date.now()').consume(h => h.toNumber())).toBe(9999999999999);
+    expect(vm2.evalCode('Date.now()').consume(h => h.toNumber())).toBe(2_000_000_000_000);
   });
 });
