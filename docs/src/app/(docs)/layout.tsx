@@ -18,6 +18,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         >
           <DocsLayout
             tree={source.pageTree}
+            // Static exports can return HTML for Next's speculative RSC requests.
+            sidebar={{ prefetch: false }}
             nav={{ title: 'quickjs-wasi', url: '/' }}
             githubUrl="https://github.com/vercel-labs/quickjs-wasi"
             links={[{ text: 'Playground', url: '/' }]}
