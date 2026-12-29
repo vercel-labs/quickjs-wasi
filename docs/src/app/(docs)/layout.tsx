@@ -1,33 +1,20 @@
-import { RootProvider } from 'fumadocs-ui/provider/next';
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
-import { GeistSans } from 'geist/font/sans';
-import { GeistMono } from 'geist/font/mono';
+import { Header } from '@/components/header';
 import { source } from '@/lib/source';
-import './docs.css';
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
-    <html
-      lang="en"
-      className={`${GeistSans.variable} ${GeistMono.variable}`}
-      suppressHydrationWarning
+    <DocsLayout
+      tree={source.pageTree}
+      nav={{ component: <Header docs /> }}
+      // Static exports can return HTML for Next's speculative RSC requests.
+      sidebar={{ prefetch: false, collapsible: false }}
+      searchToggle={{ enabled: false }}
+      themeSwitch={{ enabled: false }}
+      links={[{ text: 'Playground', url: '/' }]}
+      containerProps={{ className: 'mx-auto max-w-[1448px]' }}
     >
-      <body className="flex min-h-screen flex-col">
-        <RootProvider
-          search={{ options: { type: 'static', api: '/search.json' } }}
-        >
-          <DocsLayout
-            tree={source.pageTree}
-            // Static exports can return HTML for Next's speculative RSC requests.
-            sidebar={{ prefetch: false }}
-            nav={{ title: 'quickjs-wasi', url: '/' }}
-            githubUrl="https://github.com/vercel-labs/quickjs-wasi"
-            links={[{ text: 'Playground', url: '/' }]}
-          >
-            {children}
-          </DocsLayout>
-        </RootProvider>
-      </body>
-    </html>
+      {children}
+    </DocsLayout>
   );
 }

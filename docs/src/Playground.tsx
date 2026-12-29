@@ -1423,6 +1423,12 @@ export default function Playground() {
   // Configure Monaco before it mounts: strip down to barebones JS (no DOM, no Node)
   const handleEditorWillMount: BeforeMount = useCallback((monaco) => {
     monacoRef.current = monaco;
+    monaco.editor.defineTheme('quickjs', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [],
+      colors: { 'editor.background': '#000000' },
+    });
 
     const jsDefaults = monaco.languages.typescript.javascriptDefaults;
 
@@ -1566,13 +1572,13 @@ export default function Playground() {
             height="280px"
             defaultLanguage="javascript"
             defaultValue={savedCode}
-            theme="vs-dark"
+            theme="quickjs"
             beforeMount={handleEditorWillMount}
             onMount={handleEditorMount}
             options={{
               minimap: { enabled: false },
               fontSize: 13,
-              fontFamily: "'Geist Mono', 'SF Mono', 'Fira Code', monospace",
+              fontFamily: 'var(--font-mono)',
               fontLigatures: true,
               lineNumbers: 'on',
               scrollBeyondLastLine: false,

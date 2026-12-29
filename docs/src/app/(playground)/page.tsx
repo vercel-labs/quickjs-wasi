@@ -1,4 +1,5 @@
 import Playground from './editor';
+import { Header } from '@/components/header';
 
 export const metadata = {
   title: 'quickjs-wasi · Playground and documentation',
@@ -9,22 +10,7 @@ export const metadata = {
 export default function Home() {
   return (
     <>
-      <header className="border-b">
-        <nav className="mx-auto flex max-w-5xl items-center gap-5 px-5 py-5 text-sm">
-          <a
-            className="mr-auto flex items-center gap-2 font-medium"
-            href="https://vercel.com/labs"
-          >
-            <svg width="20" height="18" viewBox="0 0 20 18" aria-hidden="true">
-              <path fill="currentColor" d="M10 0 20 18H0Z" />
-            </svg>
-            Vercel Labs
-          </a>
-          <a href="/getting-started/">Docs</a>
-          <a href="/api/">API</a>
-          <a href="https://github.com/vercel-labs/quickjs-wasi">GitHub ↗</a>
-        </nav>
-      </header>
+      <Header />
       <main className="mx-auto max-w-4xl px-5 py-10 sm:py-14">
         <h1
           className="text-5xl tracking-tight"

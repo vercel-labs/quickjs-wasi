@@ -2,6 +2,7 @@ import { notFound } from 'next/navigation';
 import { DocsBody, DocsPage, DocsTitle } from 'fumadocs-ui/page';
 import defaultComponents from 'fumadocs-ui/mdx';
 import { source } from '@/lib/source';
+import { PageActions } from '@/components/page-actions';
 
 export function generateStaticParams() {
   return source.generateParams();
@@ -22,11 +23,18 @@ export async function generateMetadata(props: Props) {
 }
 
 export default async function Page(props: Props) {
-  const { data } = await getPage(props);
+  const { data, path } = await getPage(props);
   const Content = data.body;
   return (
     <DocsPage toc={data.toc}>
-      <DocsTitle>{data.title}</DocsTitle>
+      <div className="flex items-start justify-between gap-4">
+        <DocsTitle>{data.title}</DocsTitle>
+        <PageActions
+          key={path}
+          path={path}
+          markdown={await data.getText('raw')}
+        />
+      </div>
       <DocsBody>
         <Content components={defaultComponents} />
       </DocsBody>

@@ -1,24 +1,10 @@
 @import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
 @custom-variant dark (&:is(.dark *));
-
-@font-face {
-  font-family: 'Geist';
-  src: url('../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2') format('woff2');
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: 'Geist Mono';
-  src: url('../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2') format('woff2');
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
 
 @font-face {
   font-family: 'Geist Pixel';
@@ -30,8 +16,8 @@
 
 /* Dark theme (always active, no light mode) */
 @theme inline {
-  --color-background: oklch(0.145 0 0);
-  --color-foreground: oklch(0.985 0 0);
+  --color-background: #000;
+  --color-foreground: #ededed;
   --color-card: oklch(0.17 0 0);
   --color-card-foreground: oklch(0.985 0 0);
   --color-popover: oklch(0.205 0 0);
@@ -41,7 +27,7 @@
   --color-secondary: oklch(0.269 0 0);
   --color-secondary-foreground: oklch(0.985 0 0);
   --color-muted: oklch(0.269 0 0);
-  --color-muted-foreground: oklch(0.708 0 0);
+  --color-muted-foreground: #a1a1a1;
   --color-accent: oklch(0.269 0 0);
   --color-accent-foreground: oklch(0.985 0 0);
   --color-destructive: oklch(0.396 0.141 25.723);
@@ -54,8 +40,19 @@
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) * 1.4);
   --radius-2xl: calc(var(--radius) * 1.8);
-  --font-sans: 'Geist', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'Geist Mono', ui-monospace, 'SF Mono', 'Fira Code', monospace;
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --color-fd-background: var(--color-background);
+  --color-fd-foreground: var(--color-foreground);
+  --color-fd-muted-foreground: var(--color-muted-foreground);
+  --color-fd-border: #262626;
+  --color-fd-card: #0a0a0a;
+  --color-fd-muted: #1a1a1a;
+  --fd-banner-height: 4rem;
 }
 
 body {
@@ -69,5 +66,86 @@ body {
 @layer base {
   * {
     @apply border-border outline-ring/50;
+  }
+}
+
+#nd-sidebar {
+  background: var(--color-background);
+  border: 0;
+  padding-top: 1.5rem;
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) {
+  font-size: 0.875rem;
+
+  a, button[data-state] {
+    border-radius: 6px;
+    color: var(--color-muted-foreground);
+  }
+
+  a:hover, button[data-state]:hover {
+    color: var(--color-foreground);
+    background: #141414;
+  }
+
+  a[data-active='true'] {
+    color: var(--color-foreground);
+    background: #1f1f1f;
+  }
+
+  p {
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: var(--color-muted-foreground);
+  }
+}
+
+#nd-page {
+  h1 {
+    font-size: clamp(2rem, 4vw, 2.5rem);
+    font-weight: 450;
+    letter-spacing: -0.05em;
+    line-height: 1.2;
+  }
+
+  h2, h3 {
+    font-weight: 450;
+    letter-spacing: -0.04em;
+  }
+
+  figure {
+    background: var(--color-background);
+    box-shadow: none;
+  }
+}
+
+@media (width >= 768px) {
+  #nd-docs-layout {
+    --fd-sidebar-width: 280px;
+  }
+
+  #nd-page {
+    padding-top: 4.5rem;
+  }
+}
+
+#nd-toc {
+  padding: 3.5rem 1rem 1rem 1.625rem;
+
+  h3 {
+    color: var(--color-foreground);
+    font-weight: 500;
+  }
+
+  h3 svg {
+    display: none;
+  }
+
+  a {
+    color: var(--color-muted-foreground);
+  }
+
+  a:hover, a[data-active='true'] {
+    color: var(--color-foreground);
   }
 }
