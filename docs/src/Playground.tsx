@@ -1,5 +1,6 @@
+'use client';
+
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { createRoot } from 'react-dom/client';
 import {
   ObjectInspector,
   chromeDark,
@@ -18,11 +19,9 @@ import {
   Play,
   Loader2,
   Globe,
-  Terminal,
   Type,
   FileText,
   Copy,
-  Github,
   Lock,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -35,7 +34,6 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip';
 
-import '@/index.css';
 
 // ─── JSValue DataAccessor for react-inspector ───────────────────────────────
 
@@ -807,16 +805,15 @@ type OutputLog = { type: 'log'; values: JSValueHandle[] };
 type OutputError = { type: 'error'; text: string };
 type OutputEntry = OutputResult | OutputLog | OutputError;
 
-const DEFAULT_CODE = `// Try any JavaScript \u2014 it runs in a sandboxed QuickJS VM
-const obj = {
-  name: "QuickJS",
-  version: "2024.2",
-  features: ["ES2023", "modules", "BigInt"],
-  nested: { a: 1, b: [2, 3, { c: true }] },
-};
+const DEFAULT_CODE = `// Edit this code and run it in a fresh QuickJS VM.
+const items = await Promise.resolve([
+  { name: "Coffee", price: 4 },
+  { name: "Tea", price: 3 },
+]);
 
-console.log("Hello from QuickJS!", obj);
-obj;`;
+console.log("Items", items);
+const total = items.reduce((sum, item) => sum + item.price, 0);
+({ total, count: items.length });`;
 
 // ─── Output rendering ────────────────────────────────────────────────────────
 
@@ -882,7 +879,7 @@ const STRUCTUREDCLONE_TYPES_URI =
   'ts:structured-clone-extension/structured-clone.d.ts';
 const CRYPTO_TYPES_URI = 'ts:crypto-extension/crypto.d.ts';
 
-function App() {
+export default function Playground() {
   const [status, setStatus] = useState('');
   const [running, setRunning] = useState(false);
   const [output, setOutput] = useState<OutputEntry[]>([]);
@@ -1529,36 +1526,7 @@ function App() {
 
   return (
     <TooltipProvider delay={300}>
-      <div className="mx-auto max-w-3xl px-4 py-8 sm:py-12">
-        {/* Header */}
-        <div className="mb-8">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3 mb-2">
-              <div className="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10 text-primary">
-                <Terminal className="w-5 h-5" />
-              </div>
-              <h1
-                className="text-2xl tracking-tight"
-                style={{ fontFamily: "'Geist Pixel', monospace" }}
-              >
-                quickjs-wasi
-              </h1>
-            </div>
-            <a
-              href="https://github.com/vercel-labs/quickjs-wasi"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-muted-foreground hover:text-foreground transition-colors"
-              aria-label="View on GitHub"
-            >
-              <Github className="w-5 h-5" />
-            </a>
-          </div>
-          <p className="text-sm text-muted-foreground">
-            QuickJS running in the browser via WebAssembly
-          </p>
-        </div>
-
+      <div>
         {/* Editor Card */}
         <div className="rounded-xl border border-border bg-card overflow-hidden shadow-lg">
           {/* Editor Header */}
@@ -1748,5 +1716,3 @@ function App() {
     </TooltipProvider>
   );
 }
-
-createRoot(document.getElementById('app')!).render(<App />);

@@ -1,17 +1,30 @@
-# Structured clone extension
+---
+title: Structured clone
+description: Copy objects, arrays and cyclic data inside QuickJS.
+---
 
 WHATWG HTML Standard compliant `structuredClone()` global function. Deep clones values following the Structured Clone algorithm with circular reference detection.
 
+Enable **Clone** in the [playground](/) to try the guest code, or load `quickjs-wasi/structured-clone.so` in Node.js:
+
 ```typescript
+import { QuickJS } from 'quickjs-wasi';
 import { readFile } from 'node:fs/promises';
 
 const wasm = await readFile(new URL(import.meta.resolve('quickjs-wasi/quickjs.wasm')));
 const structuredCloneSo = await readFile(new URL(import.meta.resolve('quickjs-wasi/structured-clone.so')));
 
-const vm = await QuickJS.create({
+using vm = await QuickJS.create({
   wasm,
   extensions: [{ name: 'structured-clone', wasm: structuredCloneSo }],
 });
+
+using result = vm.evalCode(`
+  const original = { items: [1] };
+  const copy = structuredClone(original);
+  copy.items !== original.items
+`);
+console.log(vm.dump(result));
 ```
 
 ## API
@@ -36,15 +49,11 @@ Throws `DataCloneError` DOMException for:
 
 `options.transfer` accepts ArrayBuffers, which are detached afterwards. The clone gets a copy of the bytes.
 
-## Building
+## Build and test
 
-```bash
-make  # builds quickjs.wasm and extensions/structured-clone/structured-clone.so
-```
+After [setting up the toolchain](/development/), run these commands from the repository root. The test runner downloads the web-platform-tests on first use.
 
-## Testing
-
-```bash
-pnpm run build
-pnpm test:wpt structured-clone  # official web-platform-tests, fetched on first use
+```sh
+pnpm build # builds quickjs.wasm and extensions/structured-clone/structured-clone.so
+pnpm test:wpt structured-clone
 ```

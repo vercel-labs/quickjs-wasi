@@ -1,0 +1,9 @@
+node_modules/
+public/*.wasm
+public/*.so
+dist/
+.next/
+.source/
+out/
+next-env.d.ts
+*.tsbuildinfo

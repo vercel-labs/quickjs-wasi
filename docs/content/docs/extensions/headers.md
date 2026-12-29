@@ -1,23 +1,28 @@
-# Headers extension
+---
+title: Headers
+description: Read and update HTTP headers using case-insensitive names.
+---
 
 A WHATWG Fetch Standard compliant `Headers` class, providing HTTP header manipulation with case-insensitive name matching, value normalization, and sorted iteration.
 
+Enable **Headers** in the [playground](/) to try the guest code, or load `quickjs-wasi/headers.so` in Node.js:
+
 ```typescript
+import { QuickJS } from 'quickjs-wasi';
 import { readFile } from 'node:fs/promises';
 
 const wasm = await readFile(new URL(import.meta.resolve('quickjs-wasi/quickjs.wasm')));
 const headersSo = await readFile(new URL(import.meta.resolve('quickjs-wasi/headers.so')));
 
-const vm = await QuickJS.create({
+using vm = await QuickJS.create({
   wasm,
   extensions: [{ name: 'headers', wasm: headersSo }],
 });
 
-vm.evalCode(`
-  const headers = new Headers({ 'Content-Type': 'application/json' });
-  headers.append('Accept', 'text/html');
-  console.log(headers.get('content-type'));  // 'application/json'
-`).dispose();
+using result = vm.evalCode(`
+  new Headers({ 'Content-Type': 'application/json' }).get('content-type')
+`);
+console.log(vm.dump(result));
 ```
 
 ## API
@@ -41,15 +46,11 @@ vm.evalCode(`
 - Header names are case-insensitive and normalized to lowercase
 - Header values are trimmed of leading/trailing whitespace, and cannot contain characters above U+00FF
 
-## Building
+## Build and test
 
-```bash
-make  # builds quickjs.wasm and extensions/headers/headers.so
-```
+After [setting up the toolchain](/development/), run these commands from the repository root. The test runner downloads the web-platform-tests on first use.
 
-## Testing
-
-```bash
-pnpm run build
-pnpm test:wpt headers  # official web-platform-tests, fetched on first use
+```sh
+pnpm build # builds quickjs.wasm and extensions/headers/headers.so
+pnpm test:wpt headers
 ```

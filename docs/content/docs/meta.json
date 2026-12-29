@@ -1,0 +1,21 @@
+{
+  "pages": [
+    "---Start here---",
+    "getting-started",
+    "values",
+    "host-functions",
+    "modules",
+    "---Manage the VM---",
+    "runtime",
+    "snapshots",
+    "checkpoints",
+    "extensions",
+    "---Reference---",
+    "api",
+    "handles",
+    "marshaling",
+    "---Internals---",
+    "architecture",
+    "development"
+  ]
+}
