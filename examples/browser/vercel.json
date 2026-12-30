@@ -1,5 +1,4 @@
 {
   "framework": "nextjs",
-  "buildCommand": "pnpm run vercel-build",
-  "outputDirectory": "out"
+  "buildCommand": "pnpm run vercel-build"
 }
