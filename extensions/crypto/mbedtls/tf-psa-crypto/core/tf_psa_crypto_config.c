@@ -6,6 +6,8 @@
  *  SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
  */
 
+#include "tf_psa_crypto_platform_requirements.h"
+
 /* Detect whether this is a normal build of the library, or a build of
  * libtestdriver1, where all identifiers starting with normal prefixes
  * have LIBTESTDRIVER1_ prepended. Do this without relying on
@@ -65,4 +67,6 @@
 #include <psa/crypto_sizes.h>
 
 /* Additional domain-specific checks */
+#if defined(MBEDTLS_PSA_CRYPTO_C)
 #include "psa_crypto_random_impl.h"
+#endif

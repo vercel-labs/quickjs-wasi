@@ -7,7 +7,7 @@ Build the runtime and its extensions locally to run the tests or work on the [pl
 
 ## Prerequisites
 
-- [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) 32. `make setup` installs it in `/tmp/wasi-sdk` unless you set `WASI_SDK`.
+- [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) 35. `make setup` installs it in `/tmp/wasi-sdk` unless you set `WASI_SDK`.
 - Node.js 24 or later for the docs and examples
 - pnpm
 

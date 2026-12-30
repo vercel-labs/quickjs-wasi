@@ -15,15 +15,20 @@
 #include "psa_crypto_ecp.h"
 #include "psa_crypto_random_impl.h"
 #include "psa_util_internal.h"
+#include "constant_time_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include "mbedtls/platform.h"
 
 #include <mbedtls/private/ecdsa.h>
-#include <mbedtls/private/ecdh.h>
 #include <mbedtls/private/ecp.h>
 #include <mbedtls/private/error_common.h>
+
+#if defined(MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED)
+#include "tf-psa-crypto/private/everest/x25519.h"
+#include "mbedtls/constant_time.h"
+#endif
 
 #if defined(MBEDTLS_PSA_BUILTIN_KEY_TYPE_ECC_KEY_PAIR_BASIC) || \
     defined(MBEDTLS_PSA_BUILTIN_KEY_TYPE_ECC_KEY_PAIR_IMPORT) || \
@@ -97,6 +102,14 @@ psa_status_t mbedtls_psa_ecp_load_representation(
     size_t curve_bytes = data_length;
     int explicit_bits = (curve_bits != 0);
 
+    /* Avoid potentially leaking information through the timing of the
+     * parsing of the key material if this function was called
+     * speculatively and the key is actually of a different type. */
+    MBEDTLS_CT_NULLIFY_IF_SPECULATING_EQ(data,
+                                         type & ~(PSA_KEY_TYPE_ECC_CURVE_MASK |
+                                                  PSA_KEY_TYPE_CATEGORY_FLAG_PAIR),
+                                         PSA_KEY_TYPE_ECC_PUBLIC_KEY_BASE);
+
     if (PSA_KEY_TYPE_IS_PUBLIC_KEY(type) &&
         PSA_KEY_TYPE_ECC_GET_FAMILY(type) != PSA_ECC_FAMILY_MONTGOMERY) {
         /* A Weierstrass public key is represented as:
@@ -156,7 +169,15 @@ psa_status_t mbedtls_psa_ecp_load_representation(
     }
 
     /* Load the key material. */
-    if (PSA_KEY_TYPE_IS_PUBLIC_KEY(type)) {
+    if (MBEDTLS_CT_SPEC_RISKY_BOOL(PSA_KEY_TYPE_IS_PUBLIC_KEY(type))) {
+        /* If this branch is executed speculatively due to misprediction,
+         * and the key type actually indicates a private key,
+         * don't pass the key to mbedtls_ecp_point_read_binary(), whose
+         * timing would reveal information about the key. */
+        MBEDTLS_CT_NULLIFY_IF_SPECULATING_EQ(data,
+                                             type & PSA_KEY_TYPE_CATEGORY_MASK,
+                                             PSA_KEY_TYPE_CATEGORY_PUBLIC_KEY);
+
         /* Load the public value. */
         status = mbedtls_to_psa_error(
             mbedtls_ecp_point_read_binary(&ecp->grp, &ecp->Q,
@@ -515,6 +536,62 @@ cleanup:
 /****************************************************************/
 
 #if defined(MBEDTLS_PSA_BUILTIN_ALG_ECDH)
+static psa_status_t ecdh_write_secret(const mbedtls_ecp_group *grp,
+                                      const mbedtls_ecp_point *secret,
+                                      uint8_t *shared_secret, size_t shared_secret_size,
+                                      size_t *shared_secret_length)
+{
+    *shared_secret_length = PSA_BITS_TO_BYTES(grp->pbits);
+    if (shared_secret_size < *shared_secret_length) {
+        return PSA_ERROR_BUFFER_TOO_SMALL;
+    }
+
+    return mbedtls_to_psa_error(
+        mbedtls_ecp_get_type(grp) == MBEDTLS_ECP_TYPE_MONTGOMERY ?
+        mbedtls_mpi_write_binary_le(&secret->X, shared_secret, *shared_secret_length) :
+        mbedtls_mpi_write_binary(&secret->X, shared_secret, *shared_secret_length));
+}
+
+#if defined(MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED)
+static psa_status_t ecdh_everest_shared_secret(
+    const uint8_t *key_buffer, size_t key_buffer_size,
+    const uint8_t *peer_key, size_t peer_key_length,
+    uint8_t *shared_secret, size_t shared_secret_size,
+    size_t *shared_secret_length)
+{
+    /* This static function is only called when we know the curve is x25519,
+     * so we know key_buffer_size is correct unless the keystore is corrupted.
+     * However even in that case we don't want the consequence to be a memory
+     * error, so check anyway. This cannot be covered by tests though. */
+    if (key_buffer_size != MBEDTLS_X25519_KEY_SIZE_BYTES) {
+        return PSA_ERROR_INVALID_ARGUMENT;
+    }
+
+    /* peer_key_length comes from the outside and could be incorrect */
+    if (peer_key_length != MBEDTLS_X25519_KEY_SIZE_BYTES) {
+        return PSA_ERROR_INVALID_ARGUMENT;
+    }
+
+    *shared_secret_length = MBEDTLS_X25519_KEY_SIZE_BYTES;
+    if (shared_secret_size < *shared_secret_length) {
+        return PSA_ERROR_BUFFER_TOO_SMALL;
+    }
+
+    mbedtls_x25519_scalarmult(shared_secret, key_buffer, peer_key);
+
+    /* Check that the shared secret is not zero. This is not required by RFC
+     * 7748, but ecp.c does it (by checking if the input is a low-order point,
+     * see ecp_check_bad_points_mx()), and protocols that require contributory
+     * behaviour need it. Also, it will never happen in normal ECDH usage. */
+    uint8_t zero[MBEDTLS_X25519_KEY_SIZE_BYTES] = { 0 };
+    if (mbedtls_ct_memcmp(zero, shared_secret, *shared_secret_length) == 0) {
+        return PSA_ERROR_INVALID_ARGUMENT;
+    }
+
+    return PSA_SUCCESS;
+}
+#endif /* MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED */
+
 psa_status_t mbedtls_psa_key_agreement_ecdh(
     const psa_key_attributes_t *attributes,
     const uint8_t *key_buffer, size_t key_buffer_size,
@@ -522,26 +599,39 @@ psa_status_t mbedtls_psa_key_agreement_ecdh(
     uint8_t *shared_secret, size_t shared_secret_size,
     size_t *shared_secret_length)
 {
+    mbedtls_ecp_keypair *our_key = NULL;
+    mbedtls_ecp_keypair *their_key = NULL;
+    mbedtls_ecp_point secret;
+    mbedtls_ecp_point_init(&secret);
+
     psa_status_t status;
     if (!PSA_KEY_TYPE_IS_ECC_KEY_PAIR(attributes->type) ||
         !PSA_ALG_IS_ECDH(alg)) {
         return PSA_ERROR_INVALID_ARGUMENT;
     }
-    mbedtls_ecp_keypair *ecp = NULL;
+
+#if defined(MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED)
+    if (attributes->type == PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY) &&
+        attributes->bits == 255) {
+        return ecdh_everest_shared_secret(key_buffer, key_buffer_size,
+                                          peer_key, peer_key_length,
+                                          shared_secret, shared_secret_size,
+                                          shared_secret_length);
+    }
+#endif /* MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED */
+
     status = mbedtls_psa_ecp_load_representation(
         attributes->type,
         attributes->bits,
         key_buffer,
         key_buffer_size,
-        &ecp);
+        &our_key);
     if (status != PSA_SUCCESS) {
         return status;
     }
-    mbedtls_ecp_keypair *their_key = NULL;
-    mbedtls_ecdh_context ecdh;
+
     size_t bits = 0;
-    psa_ecc_family_t curve = mbedtls_ecc_group_to_psa(ecp->grp.id, &bits);
-    mbedtls_ecdh_init(&ecdh);
+    psa_ecc_family_t curve = mbedtls_ecc_group_to_psa(our_key->grp.id, &bits);
 
     status = mbedtls_psa_ecp_load_representation(
         PSA_KEY_TYPE_ECC_PUBLIC_KEY(curve),
@@ -554,37 +644,24 @@ psa_status_t mbedtls_psa_key_agreement_ecdh(
     }
 
     status = mbedtls_to_psa_error(
-        mbedtls_ecdh_get_params(&ecdh, their_key, MBEDTLS_ECDH_THEIRS));
-    if (status != PSA_SUCCESS) {
-        goto exit;
-    }
-    status = mbedtls_to_psa_error(
-        mbedtls_ecdh_get_params(&ecdh, ecp, MBEDTLS_ECDH_OURS));
+        mbedtls_ecp_mul(&our_key->grp, &secret, &our_key->d, &their_key->Q,
+                        mbedtls_psa_get_random, MBEDTLS_PSA_RANDOM_STATE));
     if (status != PSA_SUCCESS) {
         goto exit;
     }
 
-    status = mbedtls_to_psa_error(
-        mbedtls_ecdh_calc_secret(&ecdh,
-                                 shared_secret_length,
-                                 shared_secret, shared_secret_size,
-                                 mbedtls_psa_get_random,
-                                 MBEDTLS_PSA_RANDOM_STATE));
-    if (status != PSA_SUCCESS) {
-        goto exit;
-    }
-    if (PSA_BITS_TO_BYTES(bits) != *shared_secret_length) {
-        status = PSA_ERROR_CORRUPTION_DETECTED;
-    }
+    status = ecdh_write_secret(&our_key->grp, &secret,
+                               shared_secret, shared_secret_size, shared_secret_length);
+
 exit:
     if (status != PSA_SUCCESS) {
         mbedtls_platform_zeroize(shared_secret, shared_secret_size);
     }
-    mbedtls_ecdh_free(&ecdh);
+    mbedtls_ecp_point_free(&secret);
     mbedtls_ecp_keypair_free(their_key);
     mbedtls_free(their_key);
-    mbedtls_ecp_keypair_free(ecp);
-    mbedtls_free(ecp);
+    mbedtls_ecp_keypair_free(our_key);
+    mbedtls_free(our_key);
     return status;
 }
 #endif /* MBEDTLS_PSA_BUILTIN_ALG_ECDH */
@@ -765,11 +842,6 @@ psa_status_t mbedtls_psa_key_agreement_iop_setup(
     size_t peer_key_length)
 {
     psa_status_t status = PSA_ERROR_CORRUPTION_DETECTED;
-    mbedtls_ecp_keypair *our_key = NULL;
-    mbedtls_ecp_keypair *their_key = NULL;
-
-    mbedtls_ecdh_init(&operation->ctx);
-    mbedtls_ecdh_enable_restart(&operation->ctx);
 
     /* We need to clear number of ops here in case there was a previous
        complete operation which doesn't reset it after finsishing. */
@@ -786,27 +858,17 @@ psa_status_t mbedtls_psa_key_agreement_iop_setup(
         psa_get_key_bits(private_key_attributes),
         private_key_buffer,
         private_key_buffer_len,
-        &our_key);
+        &operation->our_key);
     if (status != PSA_SUCCESS) {
         goto exit;
     }
-
-    status = mbedtls_to_psa_error(
-        mbedtls_ecdh_get_params(&operation->ctx, our_key, MBEDTLS_ECDH_OURS));
-    if (status != PSA_SUCCESS) {
-        goto exit;
-    }
-
-    mbedtls_ecp_keypair_free(our_key);
-    mbedtls_free(our_key);
-    our_key = NULL;
 
     status = mbedtls_psa_ecp_load_representation(
         PSA_KEY_TYPE_PUBLIC_KEY_OF_KEY_PAIR(private_key_type),
         psa_get_key_bits(private_key_attributes),
         peer_key,
         peer_key_length,
-        &their_key);
+        &operation->their_key);
     if (status != PSA_SUCCESS) {
         goto exit;
     }
@@ -815,17 +877,7 @@ psa_status_t mbedtls_psa_key_agreement_iop_setup(
        takes MBEDTLS_ECP_OPS_CHK amount of ops. */
     operation->num_ops += MBEDTLS_ECP_OPS_CHK;
 
-    status = mbedtls_to_psa_error(
-        mbedtls_ecdh_get_params(&operation->ctx, their_key, MBEDTLS_ECDH_THEIRS));
-    if (status != PSA_SUCCESS) {
-        goto exit;
-    }
-
 exit:
-    mbedtls_ecp_keypair_free(our_key);
-    mbedtls_free(our_key);
-    mbedtls_ecp_keypair_free(their_key);
-    mbedtls_free(their_key);
     return status;
 }
 
@@ -836,16 +888,30 @@ psa_status_t mbedtls_psa_key_agreement_iop_complete(
     size_t *shared_secret_length)
 {
     psa_status_t status = PSA_ERROR_CORRUPTION_DETECTED;
+    mbedtls_ecp_point secret;
+
+    mbedtls_ecp_point_init(&secret);
 
     mbedtls_psa_interruptible_set_max_ops(psa_interruptible_get_max_ops());
 
-    status = mbedtls_to_psa_error(mbedtls_ecdh_calc_secret(&operation->ctx, shared_secret_length,
-                                                           shared_secret,
-                                                           shared_secret_size,
-                                                           mbedtls_psa_get_random,
-                                                           MBEDTLS_PSA_RANDOM_STATE));
+    status = mbedtls_to_psa_error(
+        mbedtls_ecp_mul_restartable(&operation->our_key->grp,
+                                    &secret,
+                                    &operation->our_key->d,
+                                    &operation->their_key->Q,
+                                    mbedtls_psa_get_random,
+                                    MBEDTLS_PSA_RANDOM_STATE,
+                                    &operation->rs));
+    operation->num_ops += operation->rs.ops_done;
+    if (status != PSA_SUCCESS) {
+        goto exit;
+    }
 
-    operation->num_ops += operation->ctx.rs.ops_done;
+    status = ecdh_write_secret(&operation->our_key->grp, &secret,
+                               shared_secret, shared_secret_size, shared_secret_length);
+
+exit:
+    mbedtls_ecp_point_free(&secret);
 
     return status;
 }
@@ -853,8 +919,17 @@ psa_status_t mbedtls_psa_key_agreement_iop_complete(
 psa_status_t mbedtls_psa_key_agreement_iop_abort(
     mbedtls_psa_key_agreement_interruptible_operation_t *operation)
 {
+    mbedtls_ecp_keypair_free(operation->our_key);
+    mbedtls_free(operation->our_key);
+    operation->our_key = NULL;
+
+    mbedtls_ecp_keypair_free(operation->their_key);
+    mbedtls_free(operation->their_key);
+    operation->their_key = NULL;
+
+    mbedtls_ecp_restart_free(&operation->rs);
     operation->num_ops = 0;
-    mbedtls_ecdh_free(&operation->ctx);
+
     return PSA_SUCCESS;
 }
 

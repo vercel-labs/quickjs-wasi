@@ -3,7 +3,7 @@ title: Crypto
 description: Use the Web Crypto API inside a QuickJS VM.
 ---
 
-The [Web Crypto API][Web_Crypto_API] exposes the [`crypto`][Crypto] global and its [`SubtleCrypto`][SubtleCrypto] interface. This extension uses [mbedTLS 4.0](https://github.com/Mbed-TLS/mbedtls) (PSA Crypto) and represents keys as [`CryptoKey`][CryptoKey] objects.
+The [Web Crypto API][Web_Crypto_API] exposes the [`crypto`][Crypto] global and its [`SubtleCrypto`][SubtleCrypto] interface. This extension uses [Mbed TLS 4.3](https://github.com/Mbed-TLS/mbedtls) (TF-PSA-Crypto 1.3) and represents keys as [`CryptoKey`][CryptoKey] objects.
 
 Enable **Crypto** in the [playground](/) to try the guest code, or load `quickjs-wasi/crypto.so` in Node.js:
 

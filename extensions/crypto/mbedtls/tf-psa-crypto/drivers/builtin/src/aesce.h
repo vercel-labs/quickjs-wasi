@@ -11,8 +11,8 @@
  *  Copyright The Mbed TLS Contributors
  *  SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
  */
-#ifndef MBEDTLS_AESCE_H
-#define MBEDTLS_AESCE_H
+#ifndef TF_PSA_CRYPTO_AESCE_H
+#define TF_PSA_CRYPTO_AESCE_H
 
 #include "tf_psa_crypto_common.h"
 
@@ -46,6 +46,9 @@ int mbedtls_aesce_has_support_impl(void);
 #define MBEDTLS_AESCE_HAS_SUPPORT() (mbedtls_aesce_has_support_result == -1 ? \
                                      mbedtls_aesce_has_support_impl() : \
                                      mbedtls_aesce_has_support_result)
+/* Access the variable directly. This means fewer branches and
+ * therefore fewer concerns about wrong speculation here. */
+#define MBEDTLS_AESCE_HAS_SUPPORT_RECHECK mbedtls_aesce_has_support_result
 
 #else /* defined(__linux__) && !defined(MBEDTLS_AES_USE_HARDWARE_ONLY) */
 
@@ -55,6 +58,10 @@ int mbedtls_aesce_has_support_impl(void);
 #define MBEDTLS_AESCE_HAS_SUPPORT() 1
 
 #endif /* defined(__linux__) && !defined(MBEDTLS_AES_USE_HARDWARE_ONLY) */
+
+#if !defined(MBEDTLS_AESCE_HAS_SUPPORT_RECHECK)
+#define MBEDTLS_AESCE_HAS_SUPPORT_RECHECK MBEDTLS_AESCE_HAS_SUPPORT()
+#endif
 
 /**
  * \brief          Internal AES-ECB block encryption and decryption
@@ -132,4 +139,4 @@ int mbedtls_aesce_setkey_enc(unsigned char *rk,
 #endif /* MBEDTLS_AESCE_C && MBEDTLS_ARCH_IS_ARMV8_A && MBEDTLS_HAVE_NEON_INTRINSICS &&
           (MBEDTLS_COMPILER_IS_GCC || __clang__ || MSC_VER) */
 
-#endif /* MBEDTLS_AESCE_H */
+#endif /* TF_PSA_CRYPTO_AESCE_H */
