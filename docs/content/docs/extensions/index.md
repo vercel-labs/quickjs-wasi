@@ -9,15 +9,15 @@ The package ships five pre-built extensions, each available as a subpath export.
 
 | Extension | Subpath | Adds |
 |-----------|---------|------|
-| [Crypto](/extensions/crypto/) | `quickjs-wasi/crypto.so` | `crypto`, `SubtleCrypto`, `CryptoKey` |
-| [Encoding](/extensions/encoding/) | `quickjs-wasi/encoding.so` | `TextEncoder`, `TextDecoder` |
-| [Headers](/extensions/headers/) | `quickjs-wasi/headers.so` | `Headers` |
-| [Structured clone](/extensions/structured-clone/) | `quickjs-wasi/structured-clone.so` | `structuredClone` |
-| [URL](/extensions/url/) | `quickjs-wasi/url.so` | `URL`, `URLSearchParams` |
+| [Crypto](/extensions/crypto/) | `quickjs-wasi/crypto.so` | [`crypto`][Crypto], [`SubtleCrypto`][SubtleCrypto], [`CryptoKey`][CryptoKey] |
+| [Encoding](/extensions/encoding/) | `quickjs-wasi/encoding.so` | [`TextEncoder`][TextEncoder], [`TextDecoder`][TextDecoder] |
+| [Headers](/extensions/headers/) | `quickjs-wasi/headers.so` | [`Headers`][Headers] |
+| [Structured clone](/extensions/structured-clone/) | `quickjs-wasi/structured-clone.so` | [`structuredClone`][Window-structuredClone] |
+| [URL](/extensions/url/) | `quickjs-wasi/url.so` | [`URL`][URL], [`URLSearchParams`][URLSearchParams] |
 
 Try any of these extensions in the [playground](/), or [build your own extension in C](/extensions/building/).
 
-QuickJS-NG includes `atob()`, `btoa()` and the `Uint8Array` base64 and hex methods as of v0.15.0. The `Intrinsics.ATOB_BTOA` and `Intrinsics.TYPED_ARRAYS` flags enable them by default.
+QuickJS-NG includes [`atob()`][Window-atob], [`btoa()`][Window-btoa] and the [`Uint8Array`][js-Uint8Array] base64 and hex methods as of v0.15.0. The `Intrinsics.ATOB_BTOA` and `Intrinsics.TYPED_ARRAYS` flags enable them by default.
 
 ## Load an extension in Node.js
 
@@ -78,6 +78,20 @@ See [Dynamic linking](/extensions/linking/) for the snapshot format and loader l
 | Property | Description |
 |----------|-------------|
 | `name` | Identifier string (used in snapshot metadata) |
-| `wasm` | WASM bytes (`BufferSource`) or pre-compiled `WebAssembly.Module` |
+| `wasm` | WASM bytes (`BufferSource`) or pre-compiled [`WebAssembly.Module`][WebAssembly.Module] |
 | `initFn?` | Init function name (default: `qjs_ext_${name}_init`, with hyphens replaced by underscores) |
 | `wasi?` | Extension-provided WASI overrides: `(memory) => ({...})`. Layered between built-in defaults and user overrides |
+
+[Crypto]: https://developer.mozilla.org/en-US/docs/Web/API/Crypto
+[SubtleCrypto]: https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto
+[CryptoKey]: https://developer.mozilla.org/en-US/docs/Web/API/CryptoKey
+[TextEncoder]: https://developer.mozilla.org/en-US/docs/Web/API/TextEncoder
+[TextDecoder]: https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder
+[Headers]: https://developer.mozilla.org/en-US/docs/Web/API/Headers
+[Window-structuredClone]: https://developer.mozilla.org/en-US/docs/Web/API/Window/structuredClone
+[URL]: https://developer.mozilla.org/en-US/docs/Web/API/URL
+[URLSearchParams]: https://developer.mozilla.org/en-US/docs/Web/API/URLSearchParams
+[Window-atob]: https://developer.mozilla.org/en-US/docs/Web/API/Window/atob
+[Window-btoa]: https://developer.mozilla.org/en-US/docs/Web/API/Window/btoa
+[js-Uint8Array]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Uint8Array
+[WebAssembly.Module]: https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/Module

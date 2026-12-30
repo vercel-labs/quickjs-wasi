@@ -1,11 +1,6 @@
 {
-  "title": "Native extensions",
+  "title": "Built-in extensions",
   "pages": [
-    "---Guides---",
-    "index",
-    "building",
-    "linking",
-    "---Built-in extensions---",
     "crypto",
     "encoding",
     "headers",
