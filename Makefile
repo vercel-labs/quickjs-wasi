@@ -3,7 +3,7 @@
 # Compiles quickjs-ng + our interface layer into a single .wasm WASI reactor binary.
 # Requires wasi-sdk to be installed. Run `make setup` to install it automatically.
 
-WASI_SDK_VERSION_REQUIRED = 32
+WASI_SDK_VERSION_REQUIRED = 35
 WASI_SDK ?= /tmp/wasi-sdk
 CC = $(WASI_SDK)/bin/clang
 CXX = $(WASI_SDK)/bin/clang++
@@ -196,13 +196,9 @@ EXT_CFLAGS = \
 
 # Extension compiler flags (C++20, PIC, no LTO)
 #
-# Note: wasi-sdk 32 does not auto-add the libc++ include path on clang++ for
-# wasm32-wasip1 (it only adds the libc include dirs), so we add it explicitly
-# with -isystem. This keeps the order correct (libc++ before sysroot's libc).
 EXT_CXXFLAGS = \
 	--target=wasm32-wasip1 \
 	--sysroot=$(SYSROOT) \
-	-isystem $(SYSROOT)/include/wasm32-wasip1/c++/v1 \
 	-fPIC $(OPT) -std=c++20 \
 	-fno-exceptions -fno-rtti \
 	-D_LIBCPP_HAS_NO_THREADS \
@@ -216,7 +212,9 @@ EXT_HEADERS = extensions/engine-compat.h extensions/intrinsics.h extensions/webi
 # The wstring (wchar_t) symbols it pulls in are dead code never called at runtime.
 EXT_URL_DIR = extensions/url
 EXT_URL_BUILD = $(EXT_URL_DIR)/build
-WASM_LIB_DIR = $(SYSROOT)/lib/wasm32-wasip1
+# Use bitcode so wasm-ld generates position-independent code for the shared
+# library. The precompiled no-exceptions archive contains absolute relocations.
+LIBCXX_LTO = $(wildcard $(SYSROOT)/lib/wasm32-wasip1/noeh/llvm-lto/*/libc++.a)
 EXT_URL_OBJS = \
 	$(EXT_URL_DIR)/url.o \
 	$(EXT_URL_DIR)/ada/ada.o \
@@ -442,8 +440,8 @@ $(EXT_URL_DIR)/cxxstubs.o: $(EXT_URL_DIR)/cxxstubs.cpp
 	$(CXX) $(EXT_CXXFLAGS) -c -o $@ $<
 
 # URL extension: extract libc++ std::string implementation
-$(EXT_URL_BUILD)/string.cpp.o: | $(EXT_URL_BUILD)
-	$(AR) x $(WASM_LIB_DIR)/libc++.a string.cpp.o --output=$(EXT_URL_BUILD)
+$(EXT_URL_BUILD)/string.cpp.o: $(LIBCXX_LTO) | $(EXT_URL_BUILD)
+	$(AR) x $< string.cpp.o --output=$(EXT_URL_BUILD)
 
 $(EXT_URL_BUILD):
 	mkdir -p $(EXT_URL_BUILD)
