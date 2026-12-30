@@ -15,16 +15,10 @@
  *  SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
  */
 
-#ifndef TF_PSA_CRYPTO_CHECK_CONFIG_H
-#define TF_PSA_CRYPTO_CHECK_CONFIG_H
+#ifndef TF_PSA_CRYPTO_TF_PSA_CRYPTO_CHECK_CONFIG_H
+#define TF_PSA_CRYPTO_TF_PSA_CRYPTO_CHECK_CONFIG_H
 
 /* *INDENT-OFF* */
-
-#if !defined(TF_PSA_CRYPTO_CONFIG_IS_FINALIZED)
-#warning "Do not include mbedtls/check_config.h manually! " \
-         "This may cause spurious errors. " \
-         "It is included automatically at the right point since Mbed TLS 3.0."
-#endif /* !TF_PSA_CRYPTO_CONFIG_IS_FINALIZED */
 
 /*
  * We assume CHAR_BIT is 8 in many places. In practice, this is true on our
@@ -42,7 +36,7 @@
 #error "MBEDTLS_PLATFORM_C is required on Windows"
 #endif
 /* See auto-enabling SNPRINTF_ALT and VSNPRINTF_ALT
- * in * config_adjust_legacy_crypto.h */
+ * in <tf-psa-crypto/private/crypto_adjust_config_support.h> */
 #endif /* _MINGW32__ || (_MSC_VER && (_MSC_VER <= 1900)) */
 
 #if defined(MBEDTLS_DEPRECATED_WARNING) && \
@@ -74,9 +68,7 @@
     defined(MBEDTLS_PSA_ACCEL_ECC_BRAINPOOL_P_R1_512) || \
     defined(MBEDTLS_PSA_ACCEL_ECC_MONTGOMERY_255) || \
     defined(MBEDTLS_PSA_ACCEL_ECC_MONTGOMERY_448) || \
-    defined(MBEDTLS_PSA_ACCEL_ECC_SECP_K1_192) || \
     defined(MBEDTLS_PSA_ACCEL_ECC_SECP_K1_256) || \
-    defined(MBEDTLS_PSA_ACCEL_ECC_SECP_R1_192) || \
     defined(MBEDTLS_PSA_ACCEL_ECC_SECP_R1_256) || \
     defined(MBEDTLS_PSA_ACCEL_ECC_SECP_R1_384) || \
     defined(MBEDTLS_PSA_ACCEL_ECC_SECP_R1_521)
@@ -114,11 +106,9 @@
 #endif
 
 #if defined(MBEDTLS_ECDSA_C) && \
-    !( defined(MBEDTLS_ECP_DP_SECP192R1_ENABLED) || \
-       defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED) || \
+    !( defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED) || \
        defined(MBEDTLS_ECP_DP_SECP384R1_ENABLED) || \
        defined(MBEDTLS_ECP_DP_SECP521R1_ENABLED) || \
-       defined(MBEDTLS_ECP_DP_SECP192K1_ENABLED) || \
        defined(MBEDTLS_ECP_DP_SECP256K1_ENABLED) || \
        defined(MBEDTLS_ECP_DP_BP256R1_ENABLED) ||   \
        defined(MBEDTLS_ECP_DP_BP384R1_ENABLED) ||   \
@@ -141,14 +131,12 @@
 #endif
 
 #if defined(MBEDTLS_ECP_LIGHT) && ( !defined(MBEDTLS_BIGNUM_C) || (    \
-    !defined(MBEDTLS_ECP_DP_SECP192R1_ENABLED) &&                  \
     !defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED) &&                  \
     !defined(MBEDTLS_ECP_DP_SECP384R1_ENABLED) &&                  \
     !defined(MBEDTLS_ECP_DP_SECP521R1_ENABLED) &&                  \
     !defined(MBEDTLS_ECP_DP_BP256R1_ENABLED)   &&                  \
     !defined(MBEDTLS_ECP_DP_BP384R1_ENABLED)   &&                  \
     !defined(MBEDTLS_ECP_DP_BP512R1_ENABLED)   &&                  \
-    !defined(MBEDTLS_ECP_DP_SECP192K1_ENABLED) &&                  \
     !defined(MBEDTLS_ECP_DP_SECP256K1_ENABLED) &&                  \
     !defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED) &&                 \
     !defined(MBEDTLS_ECP_DP_CURVE448_ENABLED) ) )
@@ -261,8 +249,12 @@
 #endif
 
 #if defined(MBEDTLS_PK_C) && \
-    !defined(MBEDTLS_RSA_C) && !defined(PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY)
-#error "MBEDTLS_PK_C defined, but not all prerequisites"
+    !defined(PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY) && !defined(PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY)
+#error "MBEDTLS_PK_C defined, but neither PSA_WANT_KEY_TYPE_[ECC|RSA]_PUBLIC_KEY are"
+#endif
+
+#if defined(MBEDTLS_PK_C) && !defined(MBEDTLS_PSA_CRYPTO_CLIENT)
+#error "MBEDTLS_PK_C defined, but not MBEDTLS_PSA_CRYPTO_CLIENT"
 #endif
 
 #if defined(MBEDTLS_PK_PARSE_C) && \
@@ -598,11 +590,15 @@
 #error "MBEDTLS_HAVE_INT32/MBEDTLS_HAVE_INT64 and MBEDTLS_HAVE_ASM cannot be defined simultaneously"
 #endif /* (MBEDTLS_HAVE_INT32 || MBEDTLS_HAVE_INT64) && MBEDTLS_HAVE_ASM */
 
-#if (defined(PSA_WANT_ECC_SECP_K1_192) || defined(PSA_WANT_ECC_SECP_K1_192)) \
-    && !defined(TF_PSA_CRYPTO_ALLOW_REMOVED_MECHANISMS) \
-    && !defined(TF_PSA_CRYPTO_WE_ARE_IN_LIBTESTDRIVER1)
-#error "PSA_WANT_ECC_SECP_K1_192 and PSA_WANT_ECC_SECP_K1_192 are no longer supported"
+#if (defined(PSA_WANT_ECC_SECP_R1_192) || defined(PSA_WANT_ECC_SECP_K1_192)) //no-check-names
+#error "PSA_WANT_ECC_SECP_R1_192 and PSA_WANT_ECC_SECP_K1_192 are no longer supported"
+#endif
+
+#if defined(TF_PSA_CRYPTO_PQCP_MLDSA_ENABLED)
+#if !defined(TF_PSA_CRYPTO_PQCP_MLDSA_87_ENABLED)
+#error "TF_PSA_CRYPTO_PQCP_MLDSA_ENABLED is enabled, but no MLDSA parameter set"
+#endif
 #endif
 
 /* *INDENT-ON* */
-#endif /* TF_PSA_CRYPTO_CHECK_CONFIG_H */
+#endif /* TF_PSA_CRYPTO_TF_PSA_CRYPTO_CHECK_CONFIG_H */

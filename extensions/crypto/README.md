@@ -1,6 +1,6 @@
 # Crypto extension
 
-A W3C Web Cryptography API implementation backed by [mbedTLS 4.0](https://github.com/Mbed-TLS/mbedtls) (PSA Crypto). Provides the `crypto` global with `SubtleCrypto` for cryptographic operations.
+A W3C Web Cryptography API implementation backed by [Mbed TLS 4.3](https://github.com/Mbed-TLS/mbedtls) (TF-PSA-Crypto 1.3). Provides the `crypto` global with `SubtleCrypto` for cryptographic operations.
 
 ```typescript
 import { readFile } from 'node:fs/promises';

@@ -1121,6 +1121,23 @@ describe('Web Crypto specification', () => {
     }
   });
 
+  it('imports minimal RSA private JWKs and rejects inconsistent CRT parameters', async () => {
+    expect(await evalJSON(`(async () => {
+      const algorithm = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
+      const { privateKey, publicKey } = await crypto.subtle.generateKey({
+        ...algorithm, modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1])
+      }, true, ['sign', 'verify']);
+      const jwk = await crypto.subtle.exportKey('jwk', privateKey);
+      const { kty, n, e, d } = jwk;
+      const load = data => crypto.subtle.importKey('jwk', data, algorithm, false, ['sign']);
+      const key = await load({ kty, n, e, d });
+      const message = new Uint8Array([1, 2, 3]);
+      const signature = await crypto.subtle.sign(algorithm, key, message);
+      const valid = await crypto.subtle.verify(algorithm, publicKey, signature, message);
+      return [valid, await load({ ...jwk, dp: 'AQ' }).then(() => 'accepted', e => e.name)];
+    })()`)).toEqual([true, 'DataError']);
+  });
+
   it('14.3.11: wrapping a JWK does not run guest toJSON methods', async () => {
     expect(await evalJSON(`(async () => {
       let calls = 0;
