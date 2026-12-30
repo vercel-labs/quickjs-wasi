@@ -1,14 +1,14 @@
 'use client';
 
 import { useSearchContext } from 'fumadocs-ui/contexts/search';
-import { ArrowUpRight, ChevronDown, Search } from 'lucide-react';
+import { ChevronDown, Search } from 'lucide-react';
 import { Menu as ProductMenu } from '@base-ui/react/menu';
 
 export function Header({ docs = false }: { docs?: boolean }) {
   const { setOpenSearch, hotKey } = useSearchContext();
 
   return (
-    <header className="fixed inset-x-0 top-0 z-40 mx-auto flex h-16 max-w-[1448px] items-center gap-3 bg-background px-4 text-sm sm:gap-6 sm:px-6">
+    <header className="fixed inset-x-0 top-0 z-40 mx-auto flex h-16 max-w-[1448px] items-center gap-3 bg-background px-4 text-sm max-[360px]:gap-2 max-[360px]:px-2 sm:gap-6 sm:px-6">
       <div className="flex items-center gap-2 text-xl leading-none font-semibold tracking-[-0.05em] text-white sm:text-[24.4px]">
         <a href="https://vercel.com/labs" className="flex items-center gap-1.5">
           <svg width="20" height="18" viewBox="0 0 20 18" aria-hidden="true">
@@ -34,7 +34,6 @@ export function Header({ docs = false }: { docs?: boolean }) {
                   ['Playground', '/'],
                   ['Documentation', '/getting-started/'],
                   ['API reference', '/api/'],
-                  ['npm', 'https://www.npmjs.com/package/quickjs-wasi'],
                 ].map(([label, href]) => (
                   <ProductMenu.LinkItem
                     key={href}
@@ -64,12 +63,6 @@ export function Header({ docs = false }: { docs?: boolean }) {
         >
           Playground
         </a>
-        <a
-          className="flex items-center gap-1 hover:text-foreground"
-          href="https://www.npmjs.com/package/quickjs-wasi"
-        >
-          npm <ArrowUpRight size={13} />
-        </a>
       </nav>
       <button
         type="button"
@@ -86,9 +79,25 @@ export function Header({ docs = false }: { docs?: boolean }) {
         </kbd>
       </button>
       <a
+        href="https://www.npmjs.com/package/quickjs-wasi"
+        aria-label="npm"
+        className="header-icon [--highlight:#c12127]"
+      >
+        <svg
+          viewBox="0 0 16 16"
+          width="16"
+          height="16"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <path d="M0,16V0H16V16ZM3,3V13H8V5h3v8h2V3Z" />
+          <path className="npm-letter" d="M3,3H13V13H11V5H8v8H3Z" />
+        </svg>
+      </a>
+      <a
         href="https://github.com/vercel-labs/quickjs-wasi"
         aria-label="GitHub"
-        className="sm:-ml-2"
+        className="header-icon"
       >
         <svg
           viewBox="0 0 16 16"
