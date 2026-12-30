@@ -12,10 +12,7 @@
 
 #include "tf_psa_crypto_common.h"
 
-#if defined(PSA_WANT_ALG_SHA3_224) || \
-    defined(PSA_WANT_ALG_SHA3_256) || \
-    defined(PSA_WANT_ALG_SHA3_384) || \
-    defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_SHA3_C)
 
 /*
  * These macros select manually unrolled implementations of parts of the main permutation function.
@@ -54,7 +51,8 @@
 #include "mbedtls/platform.h"
 #endif /* MBEDTLS_SELF_TEST */
 
-#define XOR_BYTE 0x6
+#define SHA3_XOR_BYTE 0x06
+#define SHAKE_XOR_BYTE 0x1F
 
 /* Precomputed masks for the iota transform.
  *
@@ -75,7 +73,7 @@
  * YMMV.
  */
 /* Helper macro to set the values of the higher bits in unused low positions */
-#define H(b63, b31, b15) (b63 << 6 | b31 << 5 | b15 << 4)
+#define H(b63, b31, b15) (((b63) << 6) | ((b31) << 5) | ((b15) << 4))
 static const uint8_t iota_r_packed[24] = {
     H(0, 0, 0) | 0x01, H(0, 0, 1) | 0x82, H(1, 0, 1) | 0x8a, H(1, 1, 1) | 0x00,
     H(0, 0, 1) | 0x8b, H(0, 1, 0) | 0x01, H(1, 1, 1) | 0x81, H(1, 0, 1) | 0x09,
@@ -272,40 +270,53 @@ void mbedtls_sha3_clone(mbedtls_sha3_context *dst,
  */
 int mbedtls_sha3_starts(mbedtls_sha3_context *ctx, mbedtls_sha3_id id)
 {
+    /* Clean up in case the context is being reused */
+    memset(ctx, 0, sizeof(*ctx));
+
     switch (id) {
-#if defined(PSA_WANT_ALG_SHA3_224)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_224)
         case MBEDTLS_SHA3_224:
             ctx->olen = 224 / 8;
             ctx->max_block_size = 1152 / 8;
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_256)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_256)
         case MBEDTLS_SHA3_256:
             ctx->olen = 256 / 8;
             ctx->max_block_size = 1088 / 8;
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_384)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_384)
         case MBEDTLS_SHA3_384:
             ctx->olen = 384 / 8;
             ctx->max_block_size = 832 / 8;
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_512)
         case MBEDTLS_SHA3_512:
             ctx->olen = 512 / 8;
             ctx->max_block_size = 576 / 8;
             break;
 #endif
+
+#if defined(MBEDTLS_SHA3_WANT_SHAKE128)
+        case MBEDTLS_SHA3_SHAKE128:
+            ctx->max_block_size = 1344 / 8;
+            break;
+#endif
+
+#if defined(MBEDTLS_SHA3_WANT_SHAKE256)
+        case MBEDTLS_SHA3_SHAKE256:
+            ctx->max_block_size = 1088 / 8;
+            break;
+#endif
+
         default:
             return MBEDTLS_ERR_SHA3_BAD_INPUT_DATA;
     }
-
-    memset(ctx->state, 0, sizeof(ctx->state));
-    ctx->index = 0;
 
     return 0;
 }
@@ -357,6 +368,7 @@ int mbedtls_sha3_finish(mbedtls_sha3_context *ctx,
                         uint8_t *output, size_t olen)
 {
     int ret = MBEDTLS_ERR_ERROR_CORRUPTION_DETECTED;
+    uint8_t xor_byte;
 
     /* Catch SHA-3 families, with fixed output length */
     if (ctx->olen > 0) {
@@ -365,12 +377,18 @@ int mbedtls_sha3_finish(mbedtls_sha3_context *ctx,
             goto exit;
         }
         olen = ctx->olen;
+        xor_byte = SHA3_XOR_BYTE;
+    } else {
+        xor_byte = SHAKE_XOR_BYTE;
     }
 
-    ABSORB(ctx, ctx->index, XOR_BYTE);
-    ABSORB(ctx, ctx->max_block_size - 1, 0x80);
-    keccak_f1600(ctx);
-    ctx->index = 0;
+    if (ctx->finished == 0) {
+        ABSORB(ctx, ctx->index, xor_byte);
+        ABSORB(ctx, ctx->max_block_size - 1, 0x80);
+        keccak_f1600(ctx);
+        ctx->index = 0;
+        ctx->finished = 1;
+    }
 
     while (olen-- > 0) {
         *output++ = SQUEEZE(ctx, ctx->index);
@@ -380,7 +398,15 @@ int mbedtls_sha3_finish(mbedtls_sha3_context *ctx,
         }
     }
 
-    ret = 0;
+    /* If there is a fixed output length (SHA3), we only accept a single call
+     * to finish(), and have it clean up the context. If the output length is
+     * variable (SHAKE), leave the context ready for further finish() calls. */
+    if (ctx->olen > 0) {
+        ret = 0;
+        goto exit;
+    }
+
+    return 0;
 
 exit:
     mbedtls_sha3_free(ctx);
@@ -421,6 +447,8 @@ exit:
 
 #if defined(MBEDTLS_SELF_TEST)
 
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_SOME_HASH)
+
 static const unsigned char test_data[2][4] =
 {
     "",
@@ -433,7 +461,7 @@ static const size_t test_data_len[2] =
     3  /* "abc" */
 };
 
-#if defined(PSA_WANT_ALG_SHA3_224)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_224)
 static const unsigned char test_hash_sha3_224[2][28] =
 {
     { /* "" */
@@ -451,7 +479,7 @@ static const unsigned char test_hash_sha3_224[2][28] =
 };
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_256)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_256)
 static const unsigned char test_hash_sha3_256[2][32] =
 {
     { /* "" */
@@ -469,7 +497,7 @@ static const unsigned char test_hash_sha3_256[2][32] =
 };
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_384)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_384)
 static const unsigned char test_hash_sha3_384[2][48] =
 {
     { /* "" */
@@ -491,7 +519,7 @@ static const unsigned char test_hash_sha3_384[2][48] =
 };
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_512)
 static const unsigned char test_hash_sha3_512[2][64] =
 {
     { /* "" */
@@ -517,7 +545,7 @@ static const unsigned char test_hash_sha3_512[2][64] =
 };
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_224)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_224)
 static const unsigned char long_kat_hash_sha3_224[28] =
 {
     0xD6, 0x93, 0x35, 0xB9, 0x33, 0x25, 0x19, 0x2E,
@@ -527,7 +555,7 @@ static const unsigned char long_kat_hash_sha3_224[28] =
 };
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_256)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_256)
 static const unsigned char long_kat_hash_sha3_256[32] =
 {
     0x5C, 0x88, 0x75, 0xAE, 0x47, 0x4A, 0x36, 0x34,
@@ -537,7 +565,7 @@ static const unsigned char long_kat_hash_sha3_256[32] =
 };
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_384)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_384)
 static const unsigned char long_kat_hash_sha3_384[48] =
 {
     0xEE, 0xE9, 0xE2, 0x4D, 0x78, 0xC1, 0x85, 0x53,
@@ -549,7 +577,7 @@ static const unsigned char long_kat_hash_sha3_384[48] =
 };
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_512)
 static const unsigned char long_kat_hash_sha3_512[64] =
 {
     0x3C, 0x3A, 0x87, 0x6D, 0xA1, 0x40, 0x34, 0xAB,
@@ -584,25 +612,25 @@ static int mbedtls_sha3_kat_test(int verbose,
     }
 
     switch (id) {
-#if defined(PSA_WANT_ALG_SHA3_224)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_224)
         case MBEDTLS_SHA3_224:
             result = memcmp(hash, test_hash_sha3_224[test_num], 28);
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_256)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_256)
         case MBEDTLS_SHA3_256:
             result = memcmp(hash, test_hash_sha3_256[test_num], 32);
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_384)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_384)
         case MBEDTLS_SHA3_384:
             result = memcmp(hash, test_hash_sha3_384[test_num], 48);
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_512)
         case MBEDTLS_SHA3_512:
             result = memcmp(hash, test_hash_sha3_512[test_num], 64);
             break;
@@ -672,25 +700,25 @@ static int mbedtls_sha3_long_kat_test(int verbose,
     }
 
     switch (id) {
-#if defined(PSA_WANT_ALG_SHA3_224)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_224)
         case MBEDTLS_SHA3_224:
             result = memcmp(hash, long_kat_hash_sha3_224, 28);
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_256)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_256)
         case MBEDTLS_SHA3_256:
             result = memcmp(hash, long_kat_hash_sha3_256, 32);
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_384)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_384)
         case MBEDTLS_SHA3_384:
             result = memcmp(hash, long_kat_hash_sha3_384, 48);
             break;
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_512)
         case MBEDTLS_SHA3_512:
             result = memcmp(hash, long_kat_hash_sha3_512, 64);
             break;
@@ -714,6 +742,133 @@ cleanup:
     return result;
 }
 
+#endif /* defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_SOME_HASH) */
+
+#if defined(MBEDTLS_SHA3_WANT_SHAKE128)
+static const unsigned char shake128_test_input[2][16] =
+{
+    {
+        0xD4, 0xD6, 0x7B, 0x00, 0xCA, 0x51, 0x39, 0x77,
+        0x91, 0xB8, 0x12, 0x05, 0xD5, 0x58, 0x2C, 0x0A
+    },
+    {
+        0xCC, 0x0A, 0x93, 0x9D, 0x40, 0xFE, 0xFD, 0xC6,
+        0xC9, 0x9A, 0xCF, 0xA3, 0x7D, 0xE1, 0x0D, 0xF6
+    }
+};
+
+static const unsigned char shake128_test_output[2][16] =
+{
+    {
+        0xD0, 0xAC, 0xFB, 0x2A, 0x14, 0x92, 0x8C, 0xAF,
+        0x8C, 0x16, 0x8A, 0xE5, 0x14, 0x92, 0x5E, 0x4E
+    },
+    {
+        0xB7, 0x0B, 0x72, 0x4A, 0x91, 0xBA, 0x86, 0x5E,
+        0xF4, 0x34, 0xF8, 0x50, 0x48, 0x50, 0x48, 0x91
+    }
+};
+#endif
+
+#if defined(MBEDTLS_SHA3_WANT_SHAKE256)
+static const unsigned char shake256_test_input[2][32] =
+{
+    {
+        0xEF, 0x89, 0x6C, 0xDC, 0xB3, 0x63, 0xA6, 0x15,
+        0x91, 0x78, 0xA1, 0xBB, 0x1C, 0x99, 0x39, 0x46,
+        0xC5, 0x04, 0x02, 0x09, 0x5C, 0xDA, 0xEA, 0x4F,
+        0xD4, 0xD4, 0x19, 0xAA, 0x47, 0x32, 0x1C, 0x88
+    },
+    {
+        0x76, 0x89, 0x1A, 0x7B, 0xCC, 0x6C, 0x04, 0x49,
+        0x00, 0x35, 0xB7, 0x43, 0x15, 0x2F, 0x64, 0xA8,
+        0xDD, 0x2E, 0xA1, 0x8A, 0xB4, 0x72, 0xB8, 0xD3,
+        0x6E, 0xCF, 0x45, 0x85, 0x8D, 0x0B, 0x00, 0x46
+    }
+};
+
+static const unsigned char shake256_test_output[2][32] =
+{
+    {
+        0x7A, 0xBB, 0xA4, 0xE8, 0xB8, 0xDD, 0x76, 0x6B,
+        0xBA, 0xBE, 0x98, 0xF8, 0xF1, 0x69, 0xCB, 0x62,
+        0x08, 0x67, 0x4D, 0xE1, 0x9A, 0x51, 0xD7, 0x3C,
+        0x92, 0xB7, 0xDC, 0x04, 0xA4, 0xB5, 0xEE, 0x3D
+    },
+    {
+        0xE8, 0x44, 0x7D, 0xF8, 0x7D, 0x01, 0xBE, 0xEB,
+        0x72, 0x4C, 0x9A, 0x2A, 0x38, 0xAB, 0x00, 0xFC,
+        0xC2, 0x4E, 0x9B, 0xD1, 0x78, 0x60, 0xE6, 0x73,
+        0xB0, 0x21, 0x22, 0x2D, 0x62, 0x1A, 0x78, 0x10
+    }
+};
+#endif
+
+#if defined(MBEDTLS_SHA3_WANT_SHAKE128) || defined(MBEDTLS_SHA3_WANT_SHAKE256)
+static int mbedtls_shake_self_test(int verbose)
+{
+    uint8_t output[32];
+    int i;
+    int result;
+
+    for (i = 0; i < 2; i++) {
+#if defined(MBEDTLS_SHA3_WANT_SHAKE128)
+        if (verbose != 0) {
+            mbedtls_printf("  SHAKE128 test %d ", i);
+        }
+        result = mbedtls_sha3(MBEDTLS_SHA3_SHAKE128,
+                              shake128_test_input[i], 16,
+                              output, 16);
+        if (result != 0) {
+            if (verbose != 0) {
+                mbedtls_printf("error code: %d\n", result);
+            }
+            return -1;
+        }
+        if (0 != memcmp(shake128_test_output[i], output, 16)) {
+            if (verbose != 0) {
+                mbedtls_printf("failed\n");
+            }
+            return -1;
+        }
+        if (verbose != 0) {
+            mbedtls_printf("passed\n");
+        }
+#endif
+
+#if defined(MBEDTLS_SHA3_WANT_SHAKE256)
+        if (verbose != 0) {
+            mbedtls_printf("  SHAKE256 test %d ", i);
+        }
+        result = mbedtls_sha3(MBEDTLS_SHA3_SHAKE256,
+                              shake256_test_input[i], 32,
+                              output, 32);
+        if (result != 0) {
+            if (verbose != 0) {
+                mbedtls_printf("error code: %d\n", result);
+            }
+            return -1;
+        }
+        if (0 != memcmp(shake256_test_output[i], output, 32)) {
+            if (verbose != 0) {
+                mbedtls_printf("failed\n");
+            }
+            return -1;
+        }
+        if (verbose != 0) {
+            mbedtls_printf("passed\n");
+        }
+#endif
+    }
+
+    if (verbose != 0) {
+        mbedtls_printf("\n");
+    }
+
+    return 0;
+}
+#endif
+
 int mbedtls_sha3_self_test(int verbose)
 {
     int i;
@@ -721,28 +876,28 @@ int mbedtls_sha3_self_test(int verbose)
     /* SHA-3 Known Answer Tests (KAT) */
     for (i = 0; i < 2; i++) {
 
-#if defined(PSA_WANT_ALG_SHA3_224)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_224)
         if (0 != mbedtls_sha3_kat_test(verbose,
                                        "SHA3-224", MBEDTLS_SHA3_224, i)) {
             return 1;
         }
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_256)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_256)
         if (0 != mbedtls_sha3_kat_test(verbose,
                                        "SHA3-256", MBEDTLS_SHA3_256, i)) {
             return 1;
         }
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_384)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_384)
         if (0 != mbedtls_sha3_kat_test(verbose,
                                        "SHA3-384", MBEDTLS_SHA3_384, i)) {
             return 1;
         }
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_512)
         if (0 != mbedtls_sha3_kat_test(verbose,
                                        "SHA3-512", MBEDTLS_SHA3_512, i)) {
             return 1;
@@ -751,28 +906,28 @@ int mbedtls_sha3_self_test(int verbose)
     }
 
     /* SHA-3 long KAT tests */
-#if defined(PSA_WANT_ALG_SHA3_224)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_224)
     if (0 != mbedtls_sha3_long_kat_test(verbose,
                                         "SHA3-224", MBEDTLS_SHA3_224)) {
         return 1;
     }
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_256)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_256)
     if (0 != mbedtls_sha3_long_kat_test(verbose,
                                         "SHA3-256", MBEDTLS_SHA3_256)) {
         return 1;
     }
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_384)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_384)
     if (0 != mbedtls_sha3_long_kat_test(verbose,
                                         "SHA3-384", MBEDTLS_SHA3_384)) {
         return 1;
     }
 #endif
 
-#if defined(PSA_WANT_ALG_SHA3_512)
+#if defined(MBEDTLS_PSA_BUILTIN_ALG_SHA3_512)
     if (0 != mbedtls_sha3_long_kat_test(verbose,
                                         "SHA3-512", MBEDTLS_SHA3_512)) {
         return 1;
@@ -782,9 +937,15 @@ int mbedtls_sha3_self_test(int verbose)
         mbedtls_printf("\n");
     }
 
+#if defined(MBEDTLS_SHA3_WANT_SHAKE128) || defined(MBEDTLS_SHA3_WANT_SHAKE256)
+    /* SHAKE tests */
+    if (0 != mbedtls_shake_self_test(verbose)) {
+        return 1;
+    }
+#endif
+
     return 0;
 }
 #endif /* MBEDTLS_SELF_TEST */
 
-#endif /* PSA_WANT_ALG_SHA3_224 || PSA_WANT_ALG_SHA3_256 ||
-          PSA_WANT_ALG_SHA3_384 || PSA_WANT_ALG_SHA3_512 */
+#endif /* MBEDTLS_SHA3_C */

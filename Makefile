@@ -236,7 +236,7 @@ EXT_HDR_SO = $(EXT_HDR_DIR)/headers.so
 EXT_SC_DIR = extensions/structured-clone
 EXT_SC_SO = $(EXT_SC_DIR)/structured-clone.so
 
-# Extensions: Crypto (Web Crypto API backed by mbedTLS 4.0 PSA)
+# Extensions: Crypto (Web Crypto API backed by Mbed TLS and TF-PSA-Crypto)
 EXT_CRYPTO_DIR = extensions/crypto
 EXT_CRYPTO_BUILD = $(EXT_CRYPTO_DIR)/build
 MBEDTLS_DIR = $(EXT_CRYPTO_DIR)/mbedtls
@@ -246,10 +246,15 @@ MBEDTLS_INCLUDES = \
 	-I$(MBEDTLS_DIR)/include \
 	-I$(MBEDTLS_DIR)/tf-psa-crypto/include \
 	-I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/include \
+	-I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/pqcp/include \
 	-I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/include \
 	-I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest \
 	-I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest/kremlib \
 	-I$(MBEDTLS_DIR)/tf-psa-crypto/core \
+	-I$(MBEDTLS_DIR)/tf-psa-crypto/dispatch \
+	-I$(MBEDTLS_DIR)/tf-psa-crypto/platform \
+	-I$(MBEDTLS_DIR)/tf-psa-crypto/utilities \
+	-I$(MBEDTLS_DIR)/tf-psa-crypto/extras \
 	-I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src \
 	-I$(MBEDTLS_DIR)/library
 
@@ -268,6 +273,8 @@ MBEDTLS_PSA_CORE_SRCS = \
 	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_crypto.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_crypto_client.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_crypto_driver_wrappers_no_static.c \
+	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_crypto_random.c \
+	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_util.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_crypto_slot_management.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_crypto_storage.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/core/psa_its_file.c \
@@ -277,9 +284,6 @@ MBEDTLS_PSA_CORE_SRCS = \
 # Builtin driver source files
 MBEDTLS_BUILTIN_SRCS = \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/aes.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/asn1parse.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/asn1write.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/base64.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/bignum.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/bignum_core.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/bignum_mod.c \
@@ -287,28 +291,13 @@ MBEDTLS_BUILTIN_SRCS = \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/block_cipher.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/cipher.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/cipher_wrap.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/constant_time.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/ecdh.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/ecdsa.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/ecp.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/ecp_curves.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/ecp_curves_new.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/entropy.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/entropy_poll.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/gcm.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/md.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/nist_kw.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/oid.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pem.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pk.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pk_ecc.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pk_rsa.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pk_wrap.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pkcs5.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pkparse.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/pkwrite.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/platform.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/platform_util.c \
+	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/hmac_drbg.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_crypto_aead.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_crypto_cipher.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_crypto_ecp.c \
@@ -317,22 +306,24 @@ MBEDTLS_BUILTIN_SRCS = \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_crypto_mac.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_crypto_pake.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_crypto_rsa.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_util.c \
+	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/psa_util_internal.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/rsa.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/rsa_alt_helpers.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/sha1.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/sha256.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/sha512.c \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/threading.c
+	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src/sha512.c
 
 # Everest (X25519/Curve25519)
 MBEDTLS_EVEREST_SRCS = \
-	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/library/everest.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/library/x25519.c \
 	$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/library/Hacl_Curve25519_joined.c
 
-# Top-level library (error strings)
+# Support libraries and error strings
 MBEDTLS_LIB_SRCS = \
+	$(EXT_CRYPTO_DIR)/rsa_jwk_compat.c \
+	$(addprefix $(MBEDTLS_DIR)/tf-psa-crypto/extras/,md.c nist_kw.c pk.c pk_ecc.c pk_rsa.c pk_wrap.c pkparse.c pkwrite.c) \
+	$(addprefix $(MBEDTLS_DIR)/tf-psa-crypto/utilities/,asn1parse.c asn1write.c base64.c constant_time.c oid.c pem.c pkcs5.c) \
+	$(addprefix $(MBEDTLS_DIR)/tf-psa-crypto/platform/,platform.c platform_util.c threading.c) \
 	$(MBEDTLS_DIR)/library/error.c
 
 # All mbedTLS sources

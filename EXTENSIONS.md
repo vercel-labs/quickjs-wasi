@@ -198,7 +198,7 @@ console.log(vm.versions);
 //   'quickjs-wasi': '2.1.0',
 //   quickjs: '0.15.1',
 //   ada: '4.1.1',
-//   mbedtls: '4.0.0',
+//   mbedtls: '4.3.0',
 // }
 ```
 

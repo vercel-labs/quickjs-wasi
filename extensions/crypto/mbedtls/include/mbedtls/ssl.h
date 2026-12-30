@@ -14,9 +14,6 @@
 
 #include "mbedtls/build_info.h"
 
-#include "mbedtls/private/bignum.h"
-#include "mbedtls/private/ecp.h"
-
 #include "mbedtls/ssl_ciphersuites.h"
 
 #if defined(MBEDTLS_X509_CRT_PARSE_C)
@@ -25,10 +22,6 @@
 #endif
 
 #include "mbedtls/md.h"
-
-#if defined(MBEDTLS_KEY_EXCHANGE_SOME_ECDH_OR_ECDHE_ANY_ENABLED)
-#include "mbedtls/private/ecdh.h"
-#endif
 
 #if defined(MBEDTLS_HAVE_TIME)
 #include "mbedtls/platform_time.h"
@@ -655,6 +648,16 @@
 #endif
 #endif /* !MBEDTLS_PSK_MAX_LEN */
 
+#define MBEDTLS_SSL_TLS1_2_MASTER_SECRET_LEN 48
+
+#define MBEDTLS_SSL_SESSION_SECRET_LEN MBEDTLS_SSL_TLS1_2_MASTER_SECRET_LEN
+
+#if defined(MBEDTLS_SSL_TLS1_3_TICKET_RESUMPTION_KEY_LEN) &&       \
+    MBEDTLS_SSL_SESSION_SECRET_LEN <                               \
+    MBEDTLS_SSL_TLS1_3_TICKET_RESUMPTION_KEY_LEN
+#error "MBEDTLS_SSL_SESSION_SECRET_LEN is too small for the TLS 1.3 ticket resumption key"
+#endif
+
 /* Dummy type used only for its size */
 union mbedtls_ssl_premaster_secret {
     unsigned char dummy; /* Make the union non-empty even with SSL disabled */
@@ -1172,7 +1175,10 @@ struct mbedtls_ssl_session {
     int MBEDTLS_PRIVATE(ciphersuite);            /*!< chosen ciphersuite */
     size_t MBEDTLS_PRIVATE(id_len);              /*!< session id length  */
     unsigned char MBEDTLS_PRIVATE(id)[32];       /*!< session identifier */
-    unsigned char MBEDTLS_PRIVATE(master)[48];   /*!< the master secret  */
+    /*! The session secret:
+     *  - TLS 1.2: the master secret (MBEDTLS_SSL_SESSION_SECRET_LEN bytes)
+     *  - TLS 1.3: the resumption key (resumption_key_len bytes) */
+    unsigned char MBEDTLS_PRIVATE(secret)[MBEDTLS_SSL_SESSION_SECRET_LEN];
 
 #if defined(MBEDTLS_X509_CRT_PARSE_C)
 #if defined(MBEDTLS_SSL_KEEP_PEER_CERTIFICATE)
@@ -1217,8 +1223,7 @@ struct mbedtls_ssl_session {
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3) && defined(MBEDTLS_SSL_SESSION_TICKETS)
     uint32_t MBEDTLS_PRIVATE(ticket_age_add);     /*!< Randomly generated value used to obscure the age of the ticket */
     uint8_t MBEDTLS_PRIVATE(ticket_flags);        /*!< Ticket flags */
-    uint8_t MBEDTLS_PRIVATE(resumption_key_len);  /*!< resumption_key length */
-    unsigned char MBEDTLS_PRIVATE(resumption_key)[MBEDTLS_SSL_TLS1_3_TICKET_RESUMPTION_KEY_LEN];
+    uint8_t MBEDTLS_PRIVATE(resumption_key_len);  /*!< resumption key length */
 
 #if defined(MBEDTLS_SSL_SERVER_NAME_INDICATION) && defined(MBEDTLS_SSL_CLI_C)
     char *MBEDTLS_PRIVATE(hostname);             /*!< host name binded with tickets */
@@ -1246,6 +1251,12 @@ struct mbedtls_ssl_session {
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
     mbedtls_ssl_tls13_application_secrets MBEDTLS_PRIVATE(app_secrets);
 #endif
+
+    /* Unused field reserved for future use */
+    union {
+        size_t number;
+        void *ptr;
+    } MBEDTLS_PRIVATE(unused);
 };
 
 /*
@@ -1324,6 +1335,15 @@ typedef union {
     uintptr_t n;                /* typically a handle to an associated object */
     void *p;                    /* typically a pointer to extra data */
 } mbedtls_ssl_user_data_t;
+
+/**
+ * Added at the end of "struct mbedtls_ssl_config" and "struct mbedtls_ssl_context"
+ * to reserve a field for future use.
+ */
+typedef union {
+    size_t number;
+    void *ptr;
+} mbedtls_ssl_unused_data_t;
 
 /**
  * SSL/TLS configuration to be shared between mbedtls_ssl_context structures.
@@ -1572,8 +1592,21 @@ struct mbedtls_ssl_config {
 #if defined(MBEDTLS_KEY_EXCHANGE_CERT_REQ_ALLOWED_ENABLED)
     const mbedtls_x509_crt *MBEDTLS_PRIVATE(dn_hints);/*!< acceptable client cert issuers    */
 #endif
+
+    mbedtls_ssl_unused_data_t MBEDTLS_PRIVATE(unused);
 };
 
+/*
+ * Warning: whenever a change is applied to "mbedtls_ssl_context" please re-run
+ * the script "tests/scripts/generate_ssl_session_reset_check.py".
+ * Please note that this script has some limitation that should be considered
+ * when modifing "mbedtls_ssl_context":
+ * - Parsed structure must start with struct "mbedtls_ssl_context {"
+ *   (not "typedef struct {").
+ * - It must end with "}}" in column 0.
+ * - Must not contain "#else" or "#elif" conditionals.
+ * - Must not contain nested struct/union/enum definitions.
+ */
 struct mbedtls_ssl_context {
     const mbedtls_ssl_config *MBEDTLS_PRIVATE(conf); /*!< configuration information          */
 
@@ -1722,6 +1755,13 @@ struct mbedtls_ssl_context {
     int MBEDTLS_PRIVATE(keep_current_message);   /*!< drop or reuse current message
                                                     on next call to record layer? */
 
+    unsigned char MBEDTLS_PRIVATE(in_fatal_alert_recv);   /*!< Determines if a fatal alert has
+                                                             been received. Values:
+                                                             - \c 0 , no fatal alert received.
+                                                             - \c 1 , a fatal alert has been received */
+    unsigned char MBEDTLS_PRIVATE(in_fatal_alert_type); /*!< Type of fatal alert if in_alert_recv
+                                                           != 0 */
+
     /* The following three variables indicate if and, if yes,
      * what kind of alert is pending to be sent.
      */
@@ -1848,6 +1888,8 @@ struct mbedtls_ssl_context {
      *          does not currently restore the user data.
      */
     mbedtls_ssl_user_data_t MBEDTLS_PRIVATE(user_data);
+
+    mbedtls_ssl_unused_data_t MBEDTLS_PRIVATE(unused);
 };
 
 /**
@@ -1989,6 +2031,13 @@ void mbedtls_ssl_conf_transport(mbedtls_ssl_config *conf, int transport);
  * the right time(s), which may not be obvious, while REQUIRED always perform
  * the verification as soon as possible. For example, REQUIRED was protecting
  * against the "triple handshake" attack even before it was found.
+ *
+ * \note           This setting is part of the peer
+ *                 certificate-authentication context. For more information, see
+ *                 the documentation of \c mbedtls_ssl_set_session()
+ *                 (client-side) or
+ *                 \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb() (server-side).
  */
 void mbedtls_ssl_conf_authmode(mbedtls_ssl_config *conf, int authmode);
 
@@ -2064,6 +2113,13 @@ void mbedtls_ssl_conf_max_early_data_size(
  *
  * \note           For per context callbacks and contexts, please use
  *                 mbedtls_ssl_set_verify() instead.
+ *
+ * \note           This callback is part of the peer
+ *                 certificate-authentication context. For more information, see
+ *                 the documentation of \c mbedtls_ssl_set_session()
+ *                 (client-side) or
+ *                 \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb() (server-side).
  *
  * \param conf     The SSL configuration to use.
  * \param f_vrfy   The verification callback to use during CRT verification.
@@ -2151,7 +2207,7 @@ void mbedtls_ssl_set_bio(mbedtls_ssl_context *ssl,
 
 /**
  * \brief             Configure the use of the Connection ID (CID)
- *                    extension in the next handshake.
+ *                    extension in subsequent handshakes.
  *
  *                    Reference: RFC 9146 (or draft-ietf-tls-dtls-connection-id-05
  *                    https://tools.ietf.org/html/draft-ietf-tls-dtls-connection-id-05
@@ -2172,7 +2228,7 @@ void mbedtls_ssl_set_bio(mbedtls_ssl_context *ssl,
  *                    headers of outgoing messages.
  *
  *                    This API enables or disables the use of the CID extension
- *                    in the next handshake and sets the value of the CID to
+ *                    in subsequent handshakes and sets the value of the CID to
  *                    be used for incoming messages.
  *
  * \param ssl         The SSL context to configure. This must be initialized.
@@ -2203,11 +2259,11 @@ void mbedtls_ssl_set_bio(mbedtls_ssl_context *ssl,
  *                    successful call to this function to run the handshake.
  *
  * \note              This call cannot guarantee that the use of the CID
- *                    will be successfully negotiated in the next handshake,
+ *                    will be successfully negotiated in subsequent handshakes,
  *                    because the peer might not support it. Specifically:
  *                    - On the Client, enabling the use of the CID through
- *                      this call implies that the `ClientHello` in the next
- *                      handshake will include the CID extension, thereby
+ *                      this call implies that the `ClientHello` in subsequent
+ *                      handshakes will include the CID extension, thereby
  *                      offering the use of the CID to the server. Only if
  *                      the `ServerHello` contains the CID extension, too,
  *                      the CID extension will actually be put to use.
@@ -2230,7 +2286,7 @@ void mbedtls_ssl_set_bio(mbedtls_ssl_context *ssl,
  *                    Mbed TLS.
  *
  * \return            \c 0 on success. In this case, the CID configuration
- *                    applies to the next handshake.
+ *                    applies to subsequent handshakes.
  * \return            A negative error code on failure.
  */
 int mbedtls_ssl_set_cid(mbedtls_ssl_context *ssl,
@@ -2373,6 +2429,12 @@ void mbedtls_ssl_set_mtu(mbedtls_ssl_context *ssl, uint16_t mtu);
  *                 If mbedtls_ssl_conf_verify() and mbedtls_ssl_set_verify()
  *                 are both used, mbedtls_ssl_set_verify() takes precedence.
  *
+ * \note           On a server, this callback is part of the client
+ *                 certificate-authentication context. When session resumption
+ *                 is enabled, see the documentation of
+ *                 \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb().
+ *
  * \param ssl      The SSL context to use.
  * \param f_vrfy   The verification callback to use during CRT verification.
  * \param p_vrfy   The opaque context to be passed to the callback.
@@ -2480,6 +2542,15 @@ void mbedtls_ssl_set_timer_cb(mbedtls_ssl_context *ssl,
  *                  If set, the callback is always called for each handshake,
  *                  after `ClientHello` processing has finished.
  *
+ * \note            On a server, this callback may select or modify the client
+ *                  certificate-authentication context for the current
+ *                  handshake, for example by calling
+ *                  \c mbedtls_ssl_set_hs_ca_chain() or
+ *                  \c mbedtls_ssl_set_hs_authmode(). When session resumption is
+ *                  enabled, see the documentation of
+ *                  \c mbedtls_ssl_conf_session_cache() and
+ *                  \c mbedtls_ssl_conf_session_tickets_cb().
+ *
  * \param conf      The SSL configuration to register the callback with.
  * \param f_cert_cb The callback for selecting server certificate after
  *                  `ClientHello` processing has finished.
@@ -2555,6 +2626,30 @@ typedef int mbedtls_ssl_ticket_parse_t(void *p_ticket,
  *
  * \note            On client, use \c mbedtls_ssl_conf_session_tickets().
  *
+ * \warning         If a server uses session tickets with client
+ *                  authentication, tickets must only be accepted for resumption
+ *                  under the same client authentication context under which
+ *                  they were issued. If the client authentication context is
+ *                  modified, the application must invalidate tickets issued
+ *                  under the previous context. Otherwise, a session
+ *                  established under one authentication context could be
+ *                  resumed under a different one. For the definition of the
+ *                  client authentication context, see
+ *                  docs/architecture/authentication-and-resumption.md.
+ *
+ * \note            To invalidate previously issued tickets, the ticket
+ *                  callback context must be reset using the ticket
+ *                  implementation's free, init and setup functions, so the
+ *                  ticket parsing callback no longer accepts tickets issued
+ *                  under the previous client authentication context. For
+ *                  \c mbedtls_ssl_ticket_context, these functions are
+ *                  \c mbedtls_ssl_ticket_free(),
+ *                  \c mbedtls_ssl_ticket_init() and
+ *                  \c mbedtls_ssl_ticket_setup(). Ticket-key rotation is not
+ *                  necessarily sufficient for this purpose: normal key
+ *                  rotation can preserve the ability to decrypt recent
+ *                  tickets.
+ *
  * \param conf      SSL configuration context
  * \param f_ticket_write    Callback for writing a ticket
  * \param f_ticket_parse    Callback for parsing a ticket
@@ -2564,6 +2659,29 @@ void mbedtls_ssl_conf_session_tickets_cb(mbedtls_ssl_config *conf,
                                          mbedtls_ssl_ticket_write_t *f_ticket_write,
                                          mbedtls_ssl_ticket_parse_t *f_ticket_parse,
                                          void *p_ticket);
+
+#if defined(MBEDTLS_SSL_SERVER_NAME_INDICATION)
+/**
+ * \brief           Set the SSL session ticket context for the current
+ *                  handshake (server only).
+ *
+ * \note            This function should only be called inside the SNI callback,
+ *                  i.e. the function passed to \c mbedtls_ssl_conf_sni().
+ *
+ * \note            If not equal to \c NULL, the ticket context \p p_ticket
+ *                  takes precedence for the current handshake over the one
+                    configured with \c mbedtls_ssl_conf_session_tickets_cb().
+ *                  The configured ticket callbacks are unchanged.
+ *                  Passing \c NULL clears the session ticket context for the
+ *                  current handshake, so the configured ticket context is used.
+ *
+ * \param ssl       SSL context passed to the SNI callback.
+ * \param p_ticket  Context passed to the session ticket callbacks. It must
+ *                  remain valid until the current handshake completes.
+ */
+void mbedtls_ssl_set_hs_session_ticket_context(mbedtls_ssl_context *ssl,
+                                               void *p_ticket);
+#endif /* MBEDTLS_SSL_SERVER_NAME_INDICATION */
 
 #if defined(MBEDTLS_HAVE_TIME)
 /**
@@ -3071,8 +3189,8 @@ void mbedtls_ssl_conf_handshake_timeout(mbedtls_ssl_config *conf, uint32_t min, 
  *                 The get callback is called once during the initial handshake
  *                 to enable session resuming. The get function has the
  *                 following parameters: (void *parameter, mbedtls_ssl_session *session)
- *                 If a valid entry is found, it should fill the master of
- *                 the session object with the cached values and return 0,
+ *                 If a valid entry is found, it should fill the session
+ *                 object with the cached values and return 0,
  *                 return 1 otherwise. Optionally peer_cert can be set as well
  *                 if it is properly present in cache entry.
  *
@@ -3088,6 +3206,26 @@ void mbedtls_ssl_conf_handshake_timeout(mbedtls_ssl_config *conf, uint32_t min, 
  *                 an entry is still valid in the future. Return 0 if
  *                 successfully cached, return 1 otherwise.
  *
+ * \warning        If a server uses a session cache with client authentication,
+ *                 the cache must only be used to resume sessions under the same
+ *                 client authentication context under which the sessions were
+ *                 established. If the client authentication context is modified,
+ *                 the application must reset the session cache. Otherwise, a
+ *                 session established under one authentication context could be
+ *                 resumed under a different one. For the definition of the
+ *                 client authentication context, see
+ *                 docs/architecture/authentication-and-resumption.md.
+ *
+ * \note           To reset the session cache, the cache callback context must
+ *                 be reset using the cache implementation's free and init
+ *                 functions, so the session get callback no longer
+ *                 returns sessions established under the previous client
+ *                 authentication context. An
+ *                 \c mbedtls_ssl_cache_context is reset by calling
+ *                 \c mbedtls_ssl_cache_free(), followed by
+ *                 \c mbedtls_ssl_cache_init(), and then reapplying any cache
+ *                 options such as the timeout and maximum number of entries.
+ *
  * \param conf           SSL configuration
  * \param p_cache        parameter (context) for both callbacks
  * \param f_get_cache    session get callback
@@ -3097,6 +3235,29 @@ void mbedtls_ssl_conf_session_cache(mbedtls_ssl_config *conf,
                                     void *p_cache,
                                     mbedtls_ssl_cache_get_t *f_get_cache,
                                     mbedtls_ssl_cache_set_t *f_set_cache);
+
+#if defined(MBEDTLS_SSL_SERVER_NAME_INDICATION)
+/**
+ * \brief          Set the session cache callback context for the current
+ *                 handshake (server only).
+ *
+ * \note           This function should only be called inside the SNI callback,
+ *                 i.e. the function passed to \c mbedtls_ssl_conf_sni().
+ *
+ * \note           If not equal to \c NULL, the cache context \p p_cache
+ *                 takes precedence for the current handshake over the one
+ *                 configured with \c mbedtls_ssl_conf_session_cache().
+ *                 The configured cache callbacks are unchanged.
+ *                 Passing \c NULL clears the session cache context for the
+ *                 current handshake, so the configured cache context is used.
+ *
+ * \param ssl      SSL context passed to the SNI callback.
+ * \param p_cache  Context passed to the session cache callbacks. It must
+ *                 remain valid until the current handshake completes.
+ */
+void mbedtls_ssl_set_hs_session_cache_context(mbedtls_ssl_context *ssl,
+                                              void *p_cache);
+#endif /* MBEDTLS_SSL_SERVER_NAME_INDICATION */
 #endif /* MBEDTLS_SSL_SRV_C */
 
 #if defined(MBEDTLS_SSL_CLI_C)
@@ -3123,6 +3284,14 @@ void mbedtls_ssl_conf_session_cache(mbedtls_ssl_config *conf,
  *                 If session tickets are disabled, a call to this function
  *                 with a TLS 1.3 session, will not have any effect on the next
  *                 handshake for the SSL context \p ssl.
+ *
+ * \warning        When using session resumption on a client, an application
+ *                 must only load a session under the same server-authentication
+ *                 context under which the session was established. If the
+ *                 server-authentication context changes, the application must
+ *                 stop using sessions established under the previous context.
+ *                 For the definition of the server-authentication context, see
+ *                 docs/architecture/authentication-and-resumption.md.
  *
  * \param ssl      The SSL context representing the connection which should
  *                 be attempted to be setup using session resumption. This
@@ -3155,6 +3324,27 @@ int mbedtls_ssl_set_session(mbedtls_ssl_context *ssl, const mbedtls_ssl_session 
  *                 before resuming them with mbedtls_ssl_set_session().
  *                 On server, this can be used for alternative implementations
  *                 of session cache or session tickets.
+ *
+ * \warning        The serialized data contains highly sensitive material,
+ *                 including a resumption key (TLS 1.3) or the master secret
+ *                 (TLS 1.2) from which the session's traffic keys are derived.
+ *
+ *                 The serialized data is not cryptographically protected.
+ *                 It is the responsibility of the user of the
+ *                 mbedtls_ssl_session_save() and
+ *                 mbedtls_ssl_session_load() APIs to ensure both its
+ *                 confidentiality and integrity while stored or transported.
+ *
+ *                 A breach of confidentiality could result in full compromise
+ *                 of the associated TLS session, including loss of
+ *                 confidentiality and integrity of past and future
+ *                 application data protected under that session.
+ *
+ *                 A breach of integrity may allow modification of the
+ *                 serialized data prior to restoration. As it represents
+ *                 trusted internal context, tampering could potentially result
+ *                 in arbitrary code execution or other severe compromise of
+ *                 the hosting process.
  *
  * \warning        If a peer certificate chain is associated with the session,
  *                 the serialized state will only contain the peer's
@@ -3193,6 +3383,19 @@ int mbedtls_ssl_session_load(mbedtls_ssl_session *session,
  *                 of session cache or session tickets.
  *
  * \see            mbedtls_ssl_session_load()
+ *
+ * \warning        The serialized data contains highly sensitive material,
+ *                 including a resumption key (TLS 1.3) or the master secret
+ *                 (TLS 1.2) from which the session's traffic keys are derived.
+ *
+ *                 The serialized data is not cryptographically protected.
+ *                 It is the responsibility of the user of the
+ *                 mbedtls_ssl_session_save() and
+ *                 mbedtls_ssl_session_load() APIs to ensure both its
+ *                 confidentiality and integrity while stored or transported.
+ *
+ *                 See the mbedtls_ssl_session_load() documentation for
+ *                 additional information.
  *
  * \param session  The session structure to be saved.
  * \param buf      The buffer to write the serialized data to. It must be a
@@ -3359,7 +3562,14 @@ int mbedtls_ssl_conf_cid(mbedtls_ssl_config *conf, size_t len,
  *
  * \note           The restrictions are enforced for all certificates in the
  *                 chain. However, signatures in the handshake are not covered
- *                 by this setting but by \b mbedtls_ssl_conf_sig_algs().
+ *                 by this setting but by \c mbedtls_ssl_conf_sig_algs().
+ *
+ * \note           This profile is part of the peer
+ *                 certificate-authentication context. For more information, see
+ *                 the documentation of \c mbedtls_ssl_set_session()
+ *                 (client-side) or
+ *                 \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb() (server-side).
  *
  * \param conf     SSL configuration
  * \param profile  Profile to use
@@ -3373,6 +3583,13 @@ void mbedtls_ssl_conf_cert_profile(mbedtls_ssl_config *conf,
  * \note           See \c mbedtls_x509_crt_verify() for notes regarding the
  *                 parameters ca_chain (maps to trust_ca for that function)
  *                 and ca_crl.
+ *
+ * \note           The trusted CA chain and CRLs are part of the peer
+ *                 certificate-authentication context. For more information, see
+ *                 the documentation of \c mbedtls_ssl_set_session()
+ *                 (client-side) or
+ *                 \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb() (server-side).
  *
  * \param conf     SSL configuration
  * \param ca_chain trusted CA chain (meaning all fully trusted top-level CAs)
@@ -3444,6 +3661,13 @@ void mbedtls_ssl_conf_dn_hints(mbedtls_ssl_config *conf,
  * \note           The use of this API disables the use of restartable ECC
  *                 during X.509 CRT signature verification (but doesn't affect
  *                 other uses).
+ *
+ * \note           This callback is part of the peer
+ *                 certificate-authentication context. For more information, see
+ *                 the documentation of \c mbedtls_ssl_set_session()
+ *                 (client-side) or
+ *                 \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb() (server-side).
  *
  * \warning        This API is incompatible with the use of CRLs. Any call to
  *                 mbedtls_ssl_conf_ca_cb() unsets CRLs configured through
@@ -3517,6 +3741,11 @@ int mbedtls_ssl_conf_own_cert(mbedtls_ssl_config *conf,
  * \note           A PSK set by \c mbedtls_ssl_set_hs_psk() in the PSK callback
  *                 takes precedence over a PSK configured by this function.
  *
+ * \note           On a server, this PSK is part of the PSK-authentication
+ *                 context. When session resumption is enabled, see the
+ *                 documentation of \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb().
+ *
  * \param conf     The SSL configuration to register the PSK with.
  * \param psk      The pointer to the pre-shared key to use.
  * \param psk_len  The length of the pre-shared key in bytes.
@@ -3553,6 +3782,11 @@ int mbedtls_ssl_conf_psk(mbedtls_ssl_config *conf,
  * \note           An opaque PSK set by \c mbedtls_ssl_set_hs_psk_opaque() in
  *                 the PSK callback takes precedence over an opaque PSK
  *                 configured by this function.
+ *
+ * \note           On a server, this PSK is part of the PSK-authentication
+ *                 context. When session resumption is enabled, see the
+ *                 documentation of \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb().
  *
  * \param conf     The SSL configuration to register the PSK with.
  * \param psk      The identifier of the key slot holding the PSK.
@@ -3654,6 +3888,11 @@ int mbedtls_ssl_set_hs_psk_opaque(mbedtls_ssl_context *ssl,
  *                 \c mbedtls_ssl_conf_psk() or
  *                 \c mbedtls_ssl_conf_psk_opaque()).
  *
+ * \note           On a server, this callback is part of the PSK-authentication
+ *                 context. When session resumption is enabled, see the
+ *                 documentation of \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb().
+ *
  * \param conf     The SSL configuration to register the callback with.
  * \param f_psk    The callback for selecting and setting the PSK based
  *                 in the PSK identity chosen by the client.
@@ -3666,6 +3905,146 @@ void mbedtls_ssl_conf_psk_cb(mbedtls_ssl_config *conf,
                              void *p_psk);
 #endif /* MBEDTLS_SSL_SRV_C */
 #endif /* MBEDTLS_SSL_HANDSHAKE_WITH_PSK_ENABLED */
+
+/**
+ * This structure defines each entry of the macro #MBEDTLS_SSL_IANA_TLS_GROUPS_INFO.
+ *
+ * \note Future versions of the library might add new fields to this structure.
+ */
+typedef struct {
+    /** TLS-ID */
+    uint16_t tls_id;
+
+    /** Group name */
+    const char *group_name;
+
+    /** 1 if the group is supported; 0 otherwise */
+    uint8_t is_supported;
+} mbedtls_ssl_iana_tls_group_info_t;
+
+/* Helpers to check which PSA_WANT_xxx symbols are defined for groups. */
+#if defined(PSA_WANT_ECC_MONTGOMERY_255)
+#define MBEDTLS_SSL_HAVE_GROUP_X25519 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_X25519 0
+#endif
+#if defined(PSA_WANT_ECC_SECP_R1_256)
+#define MBEDTLS_SSL_HAVE_GROUP_SECP256R1 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_SECP256R1 0
+#endif
+#if defined(PSA_WANT_ECC_SECP_K1_256)
+#define MBEDTLS_SSL_HAVE_GROUP_SECP256K1 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_SECP256K1 0
+#endif
+#if defined(PSA_WANT_ECC_SECP_R1_384)
+#define MBEDTLS_SSL_HAVE_GROUP_SECP384R1 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_SECP384R1 0
+#endif
+#if defined(PSA_WANT_ECC_MONTGOMERY_448)
+#define MBEDTLS_SSL_HAVE_GROUP_X448 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_X448 0
+#endif
+#if defined(PSA_WANT_ECC_SECP_R1_521)
+#define MBEDTLS_SSL_HAVE_GROUP_SECP521R1 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_SECP521R1 0
+#endif
+#if defined(PSA_WANT_ECC_BRAINPOOL_P_R1_256)
+#define MBEDTLS_SSL_HAVE_GROUP_BP256R1 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_BP256R1 0
+#endif
+#if defined(PSA_WANT_ECC_BRAINPOOL_P_R1_384)
+#define MBEDTLS_SSL_HAVE_GROUP_BP384R1 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_BP384R1 0
+#endif
+#if defined(PSA_WANT_ECC_BRAINPOOL_P_R1_512)
+#define MBEDTLS_SSL_HAVE_GROUP_BP512R1 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_BP512R1 0
+#endif
+#if defined(PSA_WANT_DH_RFC7919_2048)
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE2048 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE2048 0
+#endif
+#if defined(PSA_WANT_DH_RFC7919_3072)
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE3072 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE3072 0
+#endif
+#if defined(PSA_WANT_DH_RFC7919_4096)
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE4096 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE4096 0
+#endif
+#if defined(PSA_WANT_DH_RFC7919_6144)
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE6144 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE6144 0
+#endif
+#if defined(PSA_WANT_DH_RFC7919_8192)
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE8192 1
+#else
+#define MBEDTLS_SSL_HAVE_GROUP_FFDHE8192 0
+#endif
+
+/**
+ * Initializer for a list of known TLS 1.2 named elliptic curves and
+ * TLS 1.3 groups, with their names.
+ *
+ * Each entry is a structure of type #mbedtls_ssl_iana_tls_group_info_t.
+ * The last entry has `tls_id = 0` and `group_name = NULL`.
+ */
+#define MBEDTLS_SSL_IANA_TLS_GROUPS_INFO                                                           \
+    {                                                                                              \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_X25519, "x25519", MBEDTLS_SSL_HAVE_GROUP_X25519 },            \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, "secp256r1", MBEDTLS_SSL_HAVE_GROUP_SECP256R1 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_SECP256K1, "secp256k1", MBEDTLS_SSL_HAVE_GROUP_SECP256K1 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1, "secp384r1", MBEDTLS_SSL_HAVE_GROUP_SECP384R1 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_X448, "x448", MBEDTLS_SSL_HAVE_GROUP_X448 },                  \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1, "secp521r1", MBEDTLS_SSL_HAVE_GROUP_SECP521R1 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_BP256R1, "brainpoolP256r1", MBEDTLS_SSL_HAVE_GROUP_BP256R1 }, \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1, "brainpoolP384r1", MBEDTLS_SSL_HAVE_GROUP_BP384R1 }, \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1, "brainpoolP512r1", MBEDTLS_SSL_HAVE_GROUP_BP512R1 }, \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE2048, "ffdhe2048", MBEDTLS_SSL_HAVE_GROUP_FFDHE2048 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE3072, "ffdhe3072", MBEDTLS_SSL_HAVE_GROUP_FFDHE3072 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE4096, "ffdhe4096", MBEDTLS_SSL_HAVE_GROUP_FFDHE4096 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE6144, "ffdhe6144", MBEDTLS_SSL_HAVE_GROUP_FFDHE6144 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192, "ffdhe8192", MBEDTLS_SSL_HAVE_GROUP_FFDHE8192 },   \
+        { MBEDTLS_SSL_IANA_TLS_GROUP_NONE, NULL, 1 }                                               \
+    }
+
+#if defined(MBEDTLS_DEBUG_C)
+/**
+ * List of known "TLS ID" <-> "group name".
+ * #MBEDTLS_SSL_IANA_TLS_GROUPS_INFO is used to initialized the list.
+ */
+extern mbedtls_ssl_iana_tls_group_info_t mbedtls_ssl_iana_tls_group_info[];
+#endif /* MBEDTLS_DEBUG_C */
+
+/**
+ * \brief       Return the list of supported groups (curves and finite fields).
+ *
+ * \note        The returned list is ordered in ascending order of resource
+ *              usage. This follows the same pattern of the default list being
+ *              used when mbedtls_ssl_conf_groups() is not called.
+ *
+ * \note        The returned list represents supported groups in the current build
+ *              configuration, not the one set by mbedtls_ssl_conf_groups().
+ *
+ * \note        The returned list is static so the user doesn't need to worry
+ *              about it being freed.
+ *
+ * \return      The list made of IANA NamedGroups IDs (MBEDTLS_SSL_IANA_TLS_GROUP_xxx)
+ *              and is terminated by #MBEDTLS_SSL_IANA_TLS_GROUP_NONE.
+ */
+const uint16_t *mbedtls_ssl_get_supported_group_list(void);
 
 /**
  * \brief          Set the allowed groups in order of preference.
@@ -3692,6 +4071,10 @@ void mbedtls_ssl_conf_psk_cb(mbedtls_ssl_config *conf,
  *                 keeping with the general principle of favoring the lowest
  *                 resource usage.
  *
+ * \note           The list is not copied internally, only the reference to it
+ *                 is saved in \p conf. Do not free \p groups memory for the time
+ *                 in which \p conf is being used.
+ *
  * \param conf     SSL configuration
  * \param groups   List of allowed groups ordered by preference, terminated by 0.
  *                 Must contain valid IANA NamedGroup IDs (provided via either an integer
@@ -3703,7 +4086,12 @@ void mbedtls_ssl_conf_groups(mbedtls_ssl_config *conf,
 #if defined(MBEDTLS_SSL_HANDSHAKE_WITH_CERT_ENABLED)
 
 /**
- * \brief          Configure allowed signature algorithms for use in TLS
+ * \brief          Configure allowed signature algorithms for use in TLS key
+ *                 exchange.
+ *
+ * \note           This only covers signature algorithms used in the key
+ *                 exchange. To also enforce restrictions in certificate verification
+ *                 refer to \c mbedtls_ssl_conf_cert_profile().
  *
  * \param conf     The SSL configuration to use.
  * \param sig_algs List of allowed IANA values for TLS 1.3 signature algorithms,
@@ -3869,6 +4257,25 @@ void mbedtls_ssl_set_hs_authmode(mbedtls_ssl_context *ssl,
  *                 authentication mode with \c mbedtls_ssl_set_hs_authmode(),
  *                 then must return 0. If no matching name is found, the
  *                 callback may return non-zero to abort the handshake.
+ *
+ * \note           In a TLS 1.3 handshake involving a HelloRetryRequest, this
+ *                 callback is invoked for each ClientHello containing the
+ *                 same ServerName extension, and may therefore be invoked
+ *                 twice with the same hostname. If the ServerName in the
+ *                 second ClientHello is inconsistent with the first ClientHello,
+ *                 the callback is not invoked again and the handshake is aborted.
+ *
+ * \note           On a server, this callback may select or modify the client
+ *                 certificate-authentication context for the current handshake,
+ *                 for example by calling \c mbedtls_ssl_set_hs_ca_chain() or
+ *                 \c mbedtls_ssl_set_hs_authmode(). When session resumption is
+ *                 enabled, the callback may also use
+ *                 \c mbedtls_ssl_set_hs_session_cache_context() and
+ *                 \c mbedtls_ssl_set_hs_session_ticket_context() to select the
+ *                 session cache and session-ticket contexts for the current
+ *                 handshake. See the documentation of
+ *                 \c mbedtls_ssl_conf_session_cache() and
+ *                 \c mbedtls_ssl_conf_session_tickets_cb().
  *
  * \param conf     SSL configuration
  * \param f_sni    verification function
@@ -4570,6 +4977,12 @@ const mbedtls_x509_crt *mbedtls_ssl_get_peer_cert(const mbedtls_ssl_context *ssl
  *                 session. If session tickets are disabled, exported sessions
  *                 cannot be used to resume a TLS 1.3 session.
  *
+ * \note           When using session resumption on a client, the application
+ *                 must store each exported session together with the
+ *                 server-authentication context under which it was established,
+ *                 and only resume the session under the same context. See
+ *                 docs/architecture/authentication-and-resumption.md.
+ *
  * \return         \c 0 if successful. In this case, \p session can be used for
  *                 session resumption by passing it to mbedtls_ssl_set_session(),
  *                 and serialized for storage via mbedtls_ssl_session_save().
@@ -4598,7 +5011,7 @@ int mbedtls_ssl_get_session(const mbedtls_ssl_context *ssl,
  *                 mbedtls_ssl_conf_async_private_cb()) - in this case you
  *                 must call this function again when the operation is ready.
  * \return         #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS if a cryptographic
- *                 operation is in progress (see mbedtls_ecp_set_max_ops()) -
+ *                 operation is in progress (see psa_interruptible_set_max_ops()) -
  *                 in this case you must call this function again to complete
  *                 the handshake when you're done attending other tasks.
  * \return         #MBEDTLS_ERR_SSL_HELLO_VERIFY_REQUIRED if DTLS is in use
@@ -4611,6 +5024,9 @@ int mbedtls_ssl_get_session(const mbedtls_ssl_context *ssl,
  *                 enabled on server (see mbedtls_ssl_conf_early_data()
  *                 documentation). You must call mbedtls_ssl_read_early_data()
  *                 to read the early data before resuming the handshake.
+ * \return         #MBEDTLS_ERR_SSL_WAITING_SERVER_HELLO_RENEGO if application data was received
+ *                 while the client was waiting for the ServerHello during renegotiation. Call
+ *                 mbedtls_ssl_read() to consume the pending data before continuing renegotiation.
  * \return         Another SSL error code - in this case you must stop using
  *                 the context (see below).
  *
@@ -4620,6 +5036,8 @@ int mbedtls_ssl_get_session(const mbedtls_ssl_context *ssl,
  *                 #MBEDTLS_ERR_SSL_WANT_WRITE,
  *                 #MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS or
  *                 #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS or
+ *                 #MBEDTLS_ERR_SSL_WAITING_SERVER_HELLO_RENEGO
+ *                 (on the client side only) or
  *                 #MBEDTLS_ERR_SSL_RECEIVED_EARLY_DATA,
  *                 you must stop using the SSL context for reading or writing,
  *                 and either free it or call \c mbedtls_ssl_session_reset()
@@ -4644,13 +5062,6 @@ int mbedtls_ssl_get_session(const mbedtls_ssl_context *ssl,
  *                 supported with some limitations (those limitations do
  *                 not apply to DTLS, where defragmentation is fully
  *                 supported):
- *                 - On an Mbed TLS server that only accepts TLS 1.2,
- *                   the initial ClientHello message must not be fragmented.
- *                   A TLS 1.2 ClientHello may be fragmented if the server
- *                   also accepts TLS 1.3 connections (meaning
- *                   that #MBEDTLS_SSL_PROTO_TLS1_3 enabled, and the
- *                   accepted versions have not been restricted with
- *                   mbedtls_ssl_conf_max_tls_version() or the like).
  *                 - The first fragment of a handshake message must be
  *                   at least 4 bytes long.
  *                 - Non-handshake records must not be interleaved between
@@ -4707,6 +5118,8 @@ static inline int mbedtls_ssl_is_handshake_over(mbedtls_ssl_context *ssl)
  *                 #MBEDTLS_ERR_SSL_WANT_READ, #MBEDTLS_ERR_SSL_WANT_WRITE,
  *                 #MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS,
  *                 #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS or
+ *                 #MBEDTLS_ERR_SSL_WAITING_SERVER_HELLO_RENEGO
+ *                 (on the client side only) or
  *                 #MBEDTLS_ERR_SSL_RECEIVED_EARLY_DATA, you must stop using
  *                 the SSL context for reading or writing, and either free it
  *                 or call \c mbedtls_ssl_session_reset() on it before
@@ -4732,7 +5145,10 @@ int mbedtls_ssl_handshake_step(mbedtls_ssl_context *ssl);
  * \warning        If this function returns something other than \c 0,
  *                 #MBEDTLS_ERR_SSL_WANT_READ, #MBEDTLS_ERR_SSL_WANT_WRITE,
  *                 #MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS or
- *                 #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS, you must stop using
+ *                 #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS or
+ *                 #MBEDTLS_ERR_SSL_WAITING_SERVER_HELLO_RENEGO
+ *                 (on the client side only),
+ *                 you must stop using
  *                 the SSL context for reading or writing, and either free it
  *                 or call \c mbedtls_ssl_session_reset() on it before
  *                 re-using it for a new connection; the current connection
@@ -4769,7 +5185,7 @@ int mbedtls_ssl_renegotiate(mbedtls_ssl_context *ssl);
  *                 mbedtls_ssl_conf_async_private_cb()) - in this case you
  *                 must call this function again when the operation is ready.
  * \return         #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS if a cryptographic
- *                 operation is in progress (see mbedtls_ecp_set_max_ops()) -
+ *                 operation is in progress (see psa_interruptible_set_max_ops()) -
  *                 in this case you must call this function again to complete
  *                 the handshake when you're done attending other tasks.
  * \return         #MBEDTLS_ERR_SSL_CLIENT_RECONNECT if we're at the server
@@ -4854,7 +5270,7 @@ int mbedtls_ssl_read(mbedtls_ssl_context *ssl, unsigned char *buf, size_t len);
  *                 mbedtls_ssl_conf_async_private_cb()) - in this case you
  *                 must call this function again when the operation is ready.
  * \return         #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS if a cryptographic
- *                 operation is in progress (see mbedtls_ecp_set_max_ops()) -
+ *                 operation is in progress (see psa_interruptible_set_max_ops()) -
  *                 in this case you must call this function again to complete
  *                 the handshake when you're done attending other tasks.
  * \return         #MBEDTLS_ERR_SSL_RECEIVED_EARLY_DATA if early data, as
@@ -4864,6 +5280,9 @@ int mbedtls_ssl_read(mbedtls_ssl_context *ssl, unsigned char *buf, size_t len);
  *                 enabled on server (see mbedtls_ssl_conf_early_data()
  *                 documentation). You must call mbedtls_ssl_read_early_data()
  *                 to read the early data before resuming the handshake.
+ * \return         #MBEDTLS_ERR_SSL_WAITING_SERVER_HELLO_RENEGO if application data was received
+ *                 while the client was waiting for the ServerHello during renegotiation. Call
+ *                 mbedtls_ssl_read() to consume the pending data before continuing renegotiation.
  * \return         Another SSL error code - in this case you must stop using
  *                 the context (see below).
  *
@@ -4873,6 +5292,8 @@ int mbedtls_ssl_read(mbedtls_ssl_context *ssl, unsigned char *buf, size_t len);
  *                 #MBEDTLS_ERR_SSL_WANT_WRITE,
  *                 #MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS,
  *                 #MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS or
+ *                 #MBEDTLS_ERR_SSL_WAITING_SERVER_HELLO_RENEGO
+ *                 (on the client side only) or
  *                 #MBEDTLS_ERR_SSL_RECEIVED_EARLY_DATA,
  *                 you must stop using the SSL context for reading or writing,
  *                 and either free it or call \c mbedtls_ssl_session_reset()
@@ -4918,6 +5339,22 @@ int mbedtls_ssl_write(mbedtls_ssl_context *ssl, const unsigned char *buf, size_t
 int mbedtls_ssl_send_alert_message(mbedtls_ssl_context *ssl,
                                    unsigned char level,
                                    unsigned char message);
+
+/**
+ * \brief           Get the last received fatal alert
+ *
+ * \param ssl       SSL context
+ *
+ * \return         The alert description type (MBEDTLS_SSL_ALERT_MSG_*) if a fatal
+ *                 alert has been received, MBEDTLS_ERR_SSL_BAD_INPUT_DATA otherwise.
+ *
+ * \note           This function can be used in case mbedtls_ssl_handshake(),
+ *                 mbedtls_ssl_handshake_step() or mbedtls_ssl_read() returned
+ *                 MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE to get the actual alert
+ *                 description type.
+ */
+int mbedtls_ssl_get_fatal_alert(const mbedtls_ssl_context *ssl);
+
 /**
  * \brief          Notify the peer that the connection is being closed
  *
@@ -5122,6 +5559,19 @@ void mbedtls_ssl_free(mbedtls_ssl_context *ssl);
  *
  * \see            mbedtls_ssl_context_load()
  *
+ * \warning        The serialized data contains highly sensitive material,
+ *                 including the master secret from which the session's traffic
+ *                 keys are derived.
+ *
+ *                 The serialized data is not cryptographically protected.
+ *                 It is the responsibility of the user of the
+ *                 mbedtls_ssl_context_save() and
+ *                 mbedtls_ssl_context_load() APIs to ensure both its
+ *                 confidentiality and integrity while stored or transported.
+ *
+ *                 See the mbedtls_ssl_context_load() documentation for
+ *                 additional information.
+ *
  * \note           The serialized data only contains the data that is
  *                 necessary to resume the connection: negotiated protocol
  *                 options, session identifier, keys, etc.
@@ -5187,6 +5637,27 @@ int mbedtls_ssl_context_save(mbedtls_ssl_context *ssl,
  *                 serialized data that was loaded. Loading the same data in
  *                 more than one context would cause severe security failures
  *                 including but not limited to loss of confidentiality.
+ *
+ * \warning        The serialized data contains highly sensitive material,
+ *                 including the master secret from which the session's traffic
+ *                 keys are derived.
+ *
+ *                 The serialized data is not cryptographically protected.
+ *                 It is the responsibility of the user of the
+ *                 mbedtls_ssl_context_save() and
+ *                 mbedtls_ssl_context_load() APIs to ensure both its
+ *                 confidentiality and integrity while stored or transported.
+ *
+ *                 A breach of confidentiality could result in full compromise
+ *                 of the associated TLS session, including loss of
+ *                 confidentiality and integrity of past and future
+ *                 application data protected under that session.
+ *
+ *                 A breach of integrity may allow modification of the
+ *                 serialized data prior to restoration. As it represents
+ *                 trusted internal context, tampering could potentially result
+ *                 in arbitrary code execution or other severe compromise of
+ *                 the hosting process.
  *
  * \note           Before calling this function, the SSL context must be
  *                 prepared in one of the two following ways. The first way is

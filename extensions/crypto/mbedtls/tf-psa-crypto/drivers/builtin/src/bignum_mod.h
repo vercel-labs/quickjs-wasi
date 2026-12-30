@@ -66,8 +66,8 @@
  *  SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
  */
 
-#ifndef MBEDTLS_BIGNUM_MOD_H
-#define MBEDTLS_BIGNUM_MOD_H
+#ifndef TF_PSA_CRYPTO_BIGNUM_MOD_H
+#define TF_PSA_CRYPTO_BIGNUM_MOD_H
 
 #include "tf_psa_crypto_common.h"
 
@@ -186,6 +186,7 @@ void mbedtls_mpi_mod_modulus_init(mbedtls_mpi_mod_modulus *N);
  *
  * \param[out] N    The address of the modulus structure to populate.
  * \param[in] p     The address of the limb array storing the value of \p N.
+ *                  The most significant limb must be nonzero.
  *                  The memory pointed to by \p p will be used by \p N and must
  *                  not be modified in any way until after
  *                  mbedtls_mpi_mod_modulus_free() is called.
@@ -201,6 +202,7 @@ int mbedtls_mpi_mod_modulus_setup(mbedtls_mpi_mod_modulus *N,
  *
  * \param[out] N    The address of the modulus structure to populate.
  * \param[in] p     The address of the limb array storing the value of \p N.
+ *                  The most significant limb must be nonzero.
  *                  The memory pointed to by \p p will be used by \p N and must
  *                  not be modified in any way until after
  *                  mbedtls_mpi_mod_modulus_free() is called.
@@ -449,4 +451,4 @@ int mbedtls_mpi_mod_write(const mbedtls_mpi_mod_residue *r,
                           size_t buflen,
                           mbedtls_mpi_mod_ext_rep ext_rep);
 
-#endif /* MBEDTLS_BIGNUM_MOD_H */
+#endif /* TF_PSA_CRYPTO_BIGNUM_MOD_H */

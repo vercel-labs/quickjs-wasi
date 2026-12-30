@@ -1,7 +1,7 @@
 /*
  * QuickJS Extension: Web Crypto API
  *
- * Implements https://w3c.github.io/webcrypto/ on top of mbedTLS 4.0
+ * Implements https://w3c.github.io/webcrypto/ on top of Mbed TLS 4.3
  * (TF-PSA-Crypto). Section numbers in comments refer to that document.
  *
  * Every algorithm in the specification is supported except Ed25519, which the
@@ -14,6 +14,7 @@
  */
 
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
 
 #include "../webidl.h"
 #include <stdlib.h>
@@ -25,6 +26,11 @@
 #include "mbedtls/private/ecp.h"
 #include "mbedtls/private/rsa.h"
 #include "rsa_internal.h"
+#include "rsa_alt_helpers.h"
+
+/* Retained for private JWKs with only n, e and d. See rsa_jwk_compat.c. */
+int mbedtls_rsa_deduce_primes(const mbedtls_mpi *N, const mbedtls_mpi *E,
+                              const mbedtls_mpi *D, mbedtls_mpi *P, mbedtls_mpi *Q);
 
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
 
@@ -1262,19 +1268,26 @@ static int mpi_equals(const mbedtls_mpi *value, Slice expected) {
 
 static int rsa_crt_matches(const mbedtls_rsa_context *rsa, const RsaIntegers *in) {
     if (in->dp.size == 0) return 1;
-    mbedtls_mpi dp, dq, qi;
-    mbedtls_mpi_init(&dp);
-    mbedtls_mpi_init(&dq);
-    mbedtls_mpi_init(&qi);
-    int equal = mbedtls_rsa_export_crt(rsa, &dp, &dq, &qi) == 0 && mpi_equals(&dp, in->dp) &&
-        mpi_equals(&dq, in->dq) && mpi_equals(&qi, in->qi);
-    mbedtls_mpi_free(&dp);
-    mbedtls_mpi_free(&dq);
-    mbedtls_mpi_free(&qi);
-    return equal;
+    return mpi_equals(&rsa->DP, in->dp) && mpi_equals(&rsa->DQ, in->dq) &&
+        mpi_equals(&rsa->QP, in->qi);
 }
 
-static const uint8_t *data_or_null(Slice s) { return s.size ? s.data : NULL; }
+static int rsa_read_integers(mbedtls_rsa_context *rsa, const RsaIntegers *in) {
+    if (mbedtls_mpi_read_binary(&rsa->N, in->n.data, in->n.size) != 0 ||
+        mbedtls_mpi_read_binary(&rsa->E, in->e.data, in->e.size) != 0) return 0;
+    rsa->len = mbedtls_mpi_size(&rsa->N);
+    if (mbedtls_rsa_check_pubkey(rsa) != 0) return 0;
+    if (!in->d.size) return 1;
+    if (mbedtls_mpi_read_binary(&rsa->D, in->d.data, in->d.size) != 0) return 0;
+    if (in->p.size) {
+        if (mbedtls_mpi_read_binary(&rsa->P, in->p.data, in->p.size) != 0 ||
+            mbedtls_mpi_read_binary(&rsa->Q, in->q.data, in->q.size) != 0) return 0;
+    } else if (mbedtls_rsa_deduce_primes(&rsa->N, &rsa->E, &rsa->D, &rsa->P, &rsa->Q) != 0) {
+        return 0;
+    }
+    return mbedtls_rsa_deduce_crt(&rsa->P, &rsa->Q, &rsa->D, &rsa->DP, &rsa->DQ, &rsa->QP) == 0 &&
+        mbedtls_rsa_check_privkey(rsa) == 0 && rsa_crt_matches(rsa, in);
+}
 
 static CryptoKey *rsa_import_integers(JSContext *ctx, const Params *params, const RsaIntegers *in) {
     CryptoKey *key = key_new(ctx, params->algorithm, in->d.size ? KEY_PRIVATE : KEY_PUBLIC);
@@ -1283,17 +1296,7 @@ static CryptoKey *rsa_import_integers(JSContext *ctx, const Params *params, cons
 
     mbedtls_rsa_context rsa;
     mbedtls_rsa_init(&rsa);
-    int valid = mbedtls_rsa_import_raw(&rsa, in->n.data, in->n.size,
-                                       data_or_null(in->p), in->p.size,
-                                       data_or_null(in->q), in->q.size,
-                                       data_or_null(in->d), in->d.size,
-                                       in->e.data, in->e.size) == 0 &&
-        mbedtls_rsa_complete(&rsa) == 0;
-    if (valid) {
-        valid = key->type == KEY_PRIVATE
-            ? mbedtls_rsa_check_privkey(&rsa) == 0 && rsa_crt_matches(&rsa, in)
-            : mbedtls_rsa_check_pubkey(&rsa) == 0;
-    }
+    int valid = rsa_read_integers(&rsa, in);
     int status = valid ? rsa_store(ctx, key, &rsa) : fail(ctx, "DataError", "Invalid RSA key");
     mbedtls_rsa_free(&rsa);
     if (status == 0) status = bytes_copy(ctx, &key->exponent, in->e.data, in->e.size);
@@ -1380,9 +1383,14 @@ static int rsa_check_generation(JSContext *ctx, const Params *params) {
 
 static int rsa_load(JSContext *ctx, const CryptoKey *key, mbedtls_rsa_context *rsa, int padding) {
     mbedtls_rsa_init(rsa);
-    int status = key->type == KEY_PRIVATE
-        ? mbedtls_rsa_parse_key(rsa, key->secret.data, key->secret.size)
-        : mbedtls_rsa_parse_pubkey(rsa, key->public.data, key->public.size);
+    int status;
+    if (key->type == KEY_PRIVATE) {
+        /* The PSA parser caps RSA keys at 4096 bits; Web Crypto supports larger keys. */
+        RsaIntegers in;
+        status = parse_rsa_private(slice(&key->secret), &in) && rsa_read_integers(rsa, &in) ? 0 : -1;
+    } else {
+        status = mbedtls_rsa_parse_pubkey(rsa, key->public.data, key->public.size);
+    }
     if (status == 0) status = mbedtls_rsa_set_padding(rsa, padding, HASH(key->hash).md);
     if (status == 0) return 0;
     mbedtls_rsa_free(rsa);
