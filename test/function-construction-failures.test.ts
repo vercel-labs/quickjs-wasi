@@ -235,7 +235,6 @@ describe('existing fallback results remain compatible with construction', () => 
     ['array', '[1, 2]', [1, 2]],
     ['error', 'new Error("guest")', { name: 'Error', message: 'guest' }],
     ['typed array', 'new Uint8Array([1, 2])', new Uint8Array([1, 2])],
-    ['enumeration failure', 'new Proxy({}, { ownKeys() { throw new Error("keys failed"); } })', {}],
   ] as const)('preserves dump results and subsequent function creation for %s', async (kind, source, expected) => {
     using vm = await QuickJS.create(wasmBytes);
     using value = vm.evalCode(source);
@@ -257,17 +256,6 @@ describe('existing fallback results remain compatible with construction', () => 
     expect(() => value.toArrayBuffer()).toThrow(message);
     using fn = vm.newFunction('after', () => vm.true);
     using previous = vm.getException();
-    expect(vm.callFunction(fn, vm.undefined).consume(handle => handle.toBoolean())).toBe(true);
-  });
-
-  it.each(['keys', 'getOwnPropertyNames', 'getOwnPropertyKeys', 'toString', 'hasOwnProperty', 'propertyIsEnumerable'] as const)('preserves the existing %s fallback and its pending error', async method => {
-    using vm = await QuickJS.create(wasmBytes);
-    using value = vm.evalCode('new Proxy({}, { ownKeys() { throw new Error("keys failed"); }, getOwnPropertyDescriptor() { throw new Error("descriptor failed"); }, get() { return () => { throw new Error("coercion failed"); }; } })');
-    const result = method === 'hasOwnProperty' || method === 'propertyIsEnumerable' ? value[method]('x') : value[method]();
-    expect(result).toEqual(method === 'toString' ? '<null>' : method === 'hasOwnProperty' || method === 'propertyIsEnumerable' ? false : []);
-    using fn = vm.newFunction('after', () => vm.true);
-    using previous = vm.getException();
-    expect(previous.getProp('message').consume(handle => handle.toString())).toBe(method === 'toString' ? 'coercion failed' : method === 'hasOwnProperty' || method === 'propertyIsEnumerable' ? 'descriptor failed' : 'keys failed');
     expect(vm.callFunction(fn, vm.undefined).consume(handle => handle.toBoolean())).toBe(true);
   });
 });

@@ -30,7 +30,7 @@ describe('settled deferred ownership', () => {
       return original.qjs_call(thrower.ptr, args[1], args[2], args[3]);
     });
     const format = stage === 'error shaping'
-      ? vi.spyOn(JSValueHandle.prototype, 'getProp').mockImplementationOnce(() => { throw failure; })
+      ? vi.spyOn(JSValueHandle.prototype, '_tryGetString').mockImplementationOnce(() => { throw failure; })
       : undefined;
     owner.exports = { ...original, qjs_call: call };
     let caught: unknown;
