@@ -24,8 +24,8 @@ importers:
         specifier: ^22.20.8
         version: 22.20.8
       binaryen:
-        specifier: ^130.0.0
-        version: 130.0.0
+        specifier: ^134.0.0
+        version: 134.0.0
       bun:
         specifier: ^1.5.0
         version: 1.5.0
@@ -1599,8 +1599,8 @@ packages:
     resolution: {integrity: sha512-pbnl5XzGBdrFU/wT4jqmJVPn2B6UHPBOhzMQkY/SPUPB6QtUXtmBHBIwCbXJol93mOpGMnQyP/+BB19q04xj7g==}
     engines: {node: '>=4'}
 
-  binaryen@130.0.0:
-    resolution: {integrity: sha512-XDrb+zql0RbFPKgj7MuH9zOc78R3Fa/P/VSGnnpdwYsvNZPWjcMYMdAkKCOQEL2A7yqgjSMTDRFp6gfSDW+/QQ==}
+  binaryen@134.0.0:
+    resolution: {integrity: sha512-iKmXcktGAG8SaA5fO89u/d+c4CI5cFttwa1jy092kLMaRsleMssPWa5cTDlc39iNVd5gzA+nv+ssqzR1eVUeJQ==}
     hasBin: true
 
   brace-expansion@5.1.6:
@@ -4337,7 +4337,7 @@ snapshots:
     dependencies:
       is-windows: 1.0.2
 
-  binaryen@130.0.0: {}
+  binaryen@134.0.0: {}
 
   brace-expansion@5.1.6:
     dependencies:

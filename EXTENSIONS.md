@@ -460,11 +460,11 @@ The `dylink.0` section format and GOT conventions could change in a future wasi-
 
 The main module and all extensions **must be compiled with the same wasi-sdk version**. If you upgrade wasi-sdk and rebuild `quickjs.wasm`, you must also rebuild all extensions. There is no versioning mechanism to detect mismatches: struct layouts, calling conventions, and symbol mangling could silently differ between toolchain versions.
 
-The current build uses **wasi-sdk 32** (clang 22.1.0).
+The current build uses **wasi-sdk 35** (clang 23.1.6).
 
-### No LTO for extensions
+### Link-time optimization
 
-The main module uses link-time optimization (`-flto`), but extensions cannot, because LTO is incompatible with `-fPIC --shared` in wasi-sdk. Extension code will not be as aggressively optimized. For most extensions this is irrelevant, but compute-heavy extensions may notice a difference.
+The main module uses link-time optimization (`-flto`). The build compiles extension sources without LTO, but links the URL extension against the LLVM bitcode version of libc++'s `string.cpp.o` so the linker can generate position-independent code.
 
 ### Limited GOT resolution
 

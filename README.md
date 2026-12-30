@@ -971,7 +971,7 @@ This design survives snapshot/restore: the name string is stored in QuickJS's he
 
 ### Prerequisites
 
-- [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) (tested with v30). Set the `WASI_SDK` env var or it defaults to `/tmp/wasi-sdk`
+- [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) 35. Set the `WASI_SDK` env var or it defaults to `/tmp/wasi-sdk`
 - Node.js >= 22
 - pnpm
 
@@ -979,12 +979,11 @@ This design survives snapshot/restore: the name string is stored in QuickJS's he
 
 ```sh
 # Clone with submodules
-git clone --recursive https://github.com/vercel-labs/quickjs-wasm.git
-cd quickjs-wasm
+git clone --recursive https://github.com/vercel-labs/quickjs-wasi.git
+cd quickjs-wasi
 
-# Install wasi-sdk (macOS arm64; adjust URL for your platform)
-curl -sL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-30/wasi-sdk-30.0-arm64-macos.tar.gz" \
-  | tar xz -C /tmp --strip-components=1 --one-top-level=wasi-sdk
+# Install the required wasi-sdk for your platform
+make setup
 
 # Install dependencies
 pnpm install
