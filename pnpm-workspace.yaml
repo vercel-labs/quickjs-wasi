@@ -9,7 +9,7 @@ onlyBuiltDependencies:
   - esbuild
 
 # Security overrides for transitive dependencies pinned to vulnerable versions
-# by their parents (monaco-editor pins dompurify@3.2.7; next pins postcss@8.4.31).
+# by their parents (for example, monaco-editor pins dompurify@3.2.7).
 # These are dev/demo-only and are never shipped in the published package, which
 # has no JS dependencies.
 overrides:

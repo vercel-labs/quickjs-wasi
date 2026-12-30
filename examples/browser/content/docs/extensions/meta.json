@@ -1,0 +1,10 @@
+{
+  "title": "Built-in extensions",
+  "pages": [
+    "crypto",
+    "encoding",
+    "headers",
+    "structured-clone",
+    "url"
+  ]
+}
