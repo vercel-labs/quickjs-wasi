@@ -1121,6 +1121,27 @@ describe('Web Crypto specification', () => {
     }
   });
 
+  it('signs and decrypts with RSA private keys larger than 4096 bits', async () => {
+    const pair = await crypto.subtle.generateKey({
+      name: 'RSA-OAEP', hash: 'SHA-256', modulusLength: 4104, publicExponent: new Uint8Array([1, 0, 1]),
+    }, true, ['encrypt', 'decrypt']);
+    const { alg, key_ops, ...jwk } = await crypto.subtle.exportKey('jwk', pair.privateKey);
+    expect(await evalStr(`(async () => {
+      const privateJwk = ${JSON.stringify(jwk)};
+      const { kty, n, e } = privateJwk;
+      const load = (data, name, usage) =>
+        crypto.subtle.importKey('jwk', data, { name, hash: 'SHA-256' }, false, [usage]);
+      const message = new Uint8Array([1, 2, 3]);
+      const sign = 'RSASSA-PKCS1-v1_5';
+      const signature = await crypto.subtle.sign(sign, await load(privateJwk, sign, 'sign'), message);
+      const valid = await crypto.subtle.verify(sign, await load({ kty, n, e }, sign, 'verify'), signature, message);
+      const oaep = 'RSA-OAEP';
+      const ciphertext = await crypto.subtle.encrypt(oaep, await load({ kty, n, e }, oaep, 'encrypt'), message);
+      const plaintext = await crypto.subtle.decrypt(oaep, await load(privateJwk, oaep, 'decrypt'), ciphertext);
+      return valid && new Uint8Array(plaintext).join(',') === message.join(',');
+    })().catch(e => e.name + ': ' + e.message)`)).toBe('true');
+  }, 30000);
+
   it('imports minimal RSA private JWKs and rejects inconsistent CRT parameters', async () => {
     expect(await evalJSON(`(async () => {
       const algorithm = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };

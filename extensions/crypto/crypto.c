@@ -1383,9 +1383,14 @@ static int rsa_check_generation(JSContext *ctx, const Params *params) {
 
 static int rsa_load(JSContext *ctx, const CryptoKey *key, mbedtls_rsa_context *rsa, int padding) {
     mbedtls_rsa_init(rsa);
-    int status = key->type == KEY_PRIVATE
-        ? mbedtls_rsa_parse_key(rsa, key->secret.data, key->secret.size)
-        : mbedtls_rsa_parse_pubkey(rsa, key->public.data, key->public.size);
+    int status;
+    if (key->type == KEY_PRIVATE) {
+        /* The PSA parser caps RSA keys at 4096 bits; Web Crypto supports larger keys. */
+        RsaIntegers in;
+        status = parse_rsa_private(slice(&key->secret), &in) && rsa_read_integers(rsa, &in) ? 0 : -1;
+    } else {
+        status = mbedtls_rsa_parse_pubkey(rsa, key->public.data, key->public.size);
+    }
     if (status == 0) status = mbedtls_rsa_set_padding(rsa, padding, HASH(key->hash).md);
     if (status == 0) return 0;
     mbedtls_rsa_free(rsa);
