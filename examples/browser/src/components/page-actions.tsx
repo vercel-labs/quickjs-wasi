@@ -56,7 +56,7 @@ export function PageActions({
                 Copy link
               </Menu.Item>
               <Menu.LinkItem
-                href={`https://github.com/vercel-labs/quickjs-wasi/blob/main/docs/content/docs/${path}`}
+                href={`https://github.com/vercel-labs/quickjs-wasi/blob/main/examples/browser/content/docs/${path}`}
               >
                 View source ↗
               </Menu.LinkItem>

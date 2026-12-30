@@ -26,7 +26,7 @@ pnpm test
 
 ## Run the docs locally
 
-Run `pnpm --dir docs dev` after building the runtime. Edit the Fumadocs pages in `docs/content/docs/` and update the sidebar in `meta.json`. Run `pnpm --dir docs build` to generate the static site in `docs/out/`.
+Run `pnpm --dir examples/browser dev` after building the runtime. Edit the Fumadocs pages in `examples/browser/content/docs/` and update the sidebar in `meta.json`. Run `pnpm --dir examples/browser build` to generate the static site in `examples/browser/out/`.
 
 ## Upgrading QuickJS-NG
 

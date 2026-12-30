@@ -66,7 +66,7 @@ importers:
         specifier: ^3.6.20
         version: 3.6.20
 
-  docs:
+  examples/browser:
     dependencies:
       '@base-ui/react':
         specifier: ^1.10.0
@@ -109,7 +109,7 @@ importers:
         version: 16.5.3(@babel/core@7.29.21)(@opentelemetry/api@1.9.1)(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       quickjs-wasi:
         specifier: workspace:*
-        version: link:..
+        version: link:../..
       react:
         specifier: ^19.3.1
         version: 19.3.1
@@ -118,7 +118,7 @@ importers:
         version: 19.3.1(react@19.3.1)
       react-inspector:
         specifier: file:vendor/react-inspector-8.1.0.tgz
-        version: file:docs/vendor/react-inspector-8.1.0.tgz(react@19.3.1)
+        version: file:examples/browser/vendor/react-inspector-8.1.0.tgz(react@19.3.1)
       shadcn:
         specifier: ^4.24.1
         version: 4.24.1
@@ -3161,8 +3161,8 @@ packages:
     peerDependencies:
       react: ^19.3.1
 
-  react-inspector@file:docs/vendor/react-inspector-8.1.0.tgz:
-    resolution: {integrity: sha512-Gko99Vh6VA40BsfBsOkkNn/x9OQnsdYOI4jh56L6w6JuARqjB1iG8NzVYW0f8Qo3LiyE9s4djipLSBtwcI1dqg==, tarball: file:docs/vendor/react-inspector-8.1.0.tgz}
+  react-inspector@file:examples/browser/vendor/react-inspector-8.1.0.tgz:
+    resolution: {integrity: sha512-Gko99Vh6VA40BsfBsOkkNn/x9OQnsdYOI4jh56L6w6JuARqjB1iG8NzVYW0f8Qo3LiyE9s4djipLSBtwcI1dqg==, tarball: file:examples/browser/vendor/react-inspector-8.1.0.tgz}
     version: 8.1.0
     peerDependencies:
       react: ^18.0.0 || ^19.0.0
@@ -7045,7 +7045,7 @@ snapshots:
       react: 19.3.1
       scheduler: 0.28.0
 
-  react-inspector@file:docs/vendor/react-inspector-8.1.0.tgz(react@19.3.1):
+  react-inspector@file:examples/browser/vendor/react-inspector-8.1.0.tgz(react@19.3.1):
     dependencies:
       react: 19.3.1
 
