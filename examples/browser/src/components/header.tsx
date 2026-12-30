@@ -3,9 +3,12 @@
 import { useSearchContext } from 'fumadocs-ui/contexts/search';
 import { ChevronDown, Search } from 'lucide-react';
 import { Menu as ProductMenu } from '@base-ui/react/menu';
+import { usePathname } from 'next/navigation';
 
-export function Header({ docs = false }: { docs?: boolean }) {
+export function Header() {
   const { setOpenSearch, hotKey } = useSearchContext();
+  const pathname = usePathname();
+  const isApi = pathname === '/api' || pathname === '/api/';
 
   return (
     <header className="fixed inset-x-0 top-0 z-40 mx-auto flex h-16 max-w-[1448px] items-center gap-3 bg-background px-4 text-sm max-[360px]:gap-2 max-[360px]:px-2 sm:gap-6 sm:px-6">
@@ -50,18 +53,18 @@ export function Header({ docs = false }: { docs?: boolean }) {
       </div>
       <nav className="hidden items-center gap-6 text-muted-foreground md:flex">
         <a
-          aria-current={docs ? 'true' : undefined}
+          aria-current={pathname !== '/' && !isApi ? 'true' : undefined}
           className="hover:text-foreground aria-[current=true]:text-foreground"
           href="/getting-started/"
         >
           Docs
         </a>
         <a
-          aria-current={!docs ? 'page' : undefined}
+          aria-current={isApi ? 'page' : undefined}
           className="hover:text-foreground aria-[current=page]:text-foreground"
-          href="/"
+          href="/api/"
         >
-          Playground
+          API
         </a>
       </nav>
       <button
