@@ -1,5 +1,21 @@
 # quickjs-wasi
 
+## 4.0.0
+
+### Major Changes
+
+- [#89](https://github.com/vercel-labs/quickjs-wasi/pull/89) [`c0cbc11`](https://github.com/vercel-labs/quickjs-wasi/commit/c0cbc11ea3f01b3a973b9552c74b4b1c98cef3f0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Throw a `JSException` when guest code throws while the host reads a value. `getProp()`, `getPrototypeOf()`, `keys()`, `getOwnPropertyNames()`, `getOwnPropertyKeys()`, `hasOwnProperty()`, `propertyIsEnumerable()`, `length`, `constructorName`, `toString()` and `toNumber()` used to return a placeholder such as `[]`, `false` or `"<null>"` and leave the exception pending for `vm.getException()`. This includes `getProp()` on `undefined` or `null`.
+
+  `dump()` still does not throw. A value that cannot be enumerated becomes an `Error`, as values with a throwing getter already did, instead of `{}`.
+
+  An exception created during a host function call that then propagates out of it is now released once the guest receives it. Previously each one was kept until the VM was disposed. `dup()` its `handle` to keep the value.
+
+- [#99](https://github.com/vercel-labs/quickjs-wasi/pull/99) [`065536c`](https://github.com/vercel-labs/quickjs-wasi/commit/065536cfd472c378d759ad8a91bf715f9b50e581) Thanks [@TooTallNate](https://github.com/TooTallNate)! - The runtime and bundled extensions now use wasi-sdk 35 (previously 32) and Binaryen 134. If you ship custom native extensions, rebuild them with wasi-sdk 35 before loading them with this runtime. The runtime and extensions must use the same SDK version because the native ABI can change between versions.
+
+### Patch Changes
+
+- [#100](https://github.com/vercel-labs/quickjs-wasi/pull/100) [`80749db`](https://github.com/vercel-labs/quickjs-wasi/commit/80749db27ba13eaa39a333cab449439ccf492950) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Update the Web Crypto extension to Mbed TLS 4.3.0 and TF-PSA-Crypto 1.3.0.
+
 ## 3.12.0
 
 ### Minor Changes
